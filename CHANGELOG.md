@@ -16,10 +16,11 @@ metrics — see `.cursor/rules/behavioral-commits.mdc`.
 
 ## [Unreleased]
 
+## [0.49.0] — 2026-12-03
+
 Agent sessions are now captured as a side effect of using git, and a
 code sweep fixed several data-loss and security defects. No on-disk
-format change. The version is not bumped yet: on `main` a version bump
-cuts a release.
+format change.
 
 ### Added
 
@@ -1714,7 +1715,8 @@ Three coordinated changes to repo setup, adoption, and migration.
 - 15 new YAML acceptance spec cases in the default eval suite:
   `init_at_latest:*` ×4, `init_in_git_dir:*` ×6, `upgrade:*` ×5.
 
-[Unreleased]: https://github.com/r/morph/compare/v0.48.1...HEAD
+[Unreleased]: https://github.com/r/morph/compare/v0.49.0...HEAD
+[0.49.0]: https://github.com/r/morph/compare/v0.48.1...v0.49.0
 [0.48.1]: https://github.com/r/morph/compare/v0.48.0...v0.48.1
 [0.48.0]: https://github.com/r/morph/compare/v0.47.0...v0.48.0
 [0.47.0]: https://github.com/r/morph/compare/v0.46.0...v0.47.0

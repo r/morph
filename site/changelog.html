@@ -343,7 +343,97 @@
 
     <article class="release">
       <header>
-        <span class="version">0.48.1 <span class="latest">Latest</span></span>
+        <span class="version">0.49.0 <span class="latest">Latest</span></span>
+        <span class="date">2026-12-03</span>
+      </header>
+      <p class="summary">
+        <strong>Agent sessions as a side effect of using git.</strong>
+        Keep using <code>git commit</code>; Morph records the agent
+        sessions behind each commit without a Morph command in the
+        loop. A code sweep also fixed several data-loss and security
+        defects. No on-disk format changes.
+      </p>
+
+      <h3 class="added"><span class="marker"></span>Added</h3>
+      <ul>
+        <li><strong><code>morph capture claude-code</code></strong>
+          &mdash; a native hook entry point that reads the transcript
+          Claude Code already keeps and records the unread part as a
+          <code>Run</code> + <code>Trace</code>. It replaces the two
+          Python-in-bash hook scripts. Incremental, silent, and it
+          never fails the agent.</li>
+        <li><strong>Sessions ride on git commits.</strong> A plain
+          <code>git commit</code> (or <code>morph commit</code>)
+          attaches the sessions recorded since the previous commit as
+          <code>evidence_refs</code>. A commit the agent makes in the
+          middle of its own turn still carries the conversation behind
+          it.</li>
+        <li><strong><code>morph setup claude-code --scope
+          local|project|user</code></strong> and <code>--mcp</code>.
+          The default is <code>local</code>
+          (<code>.claude/settings.local.json</code>, kept out of git),
+          so teammates who do not use Morph see no change.
+          <code>user</code> scope records in every project that has a
+          <code>.morph/</code>.</li>
+        <li><strong><code>morph init</code> turns capture on</strong>
+          when the project already has a <code>.claude/</code>
+          directory or a <code>CLAUDE.md</code>.
+          <code>morph status</code> shows the sessions waiting for the
+          next commit.</li>
+      </ul>
+
+      <h3 class="changed"><span class="marker"></span>Changed</h3>
+      <ul>
+        <li><strong>Adopting an existing repository is cheap.</strong>
+          History older than <code>morph init</code> stays in git. The
+          first commit after init went from 5.07&nbsp;s and a 44&nbsp;MB
+          <code>.morph/</code> to 0.28&nbsp;s and 4.3&nbsp;MB on a
+          156-commit repository, and a fresh init no longer reports
+          drift.</li>
+        <li><strong><code>morph setup claude-code</code> installs hooks
+          only.</strong> No scripts, no MCP server unless you pass
+          <code>--mcp</code>. Run it again to migrate an older
+          install.</li>
+        <li><strong><code>morph gc</code> keeps recorded
+          evidence.</strong> Runs, traces, annotations, tombstones,
+          eval suites and prompts are never collected; only
+          <code>morph forget</code> removes a recorded session.</li>
+        <li>Git hook stubs can no longer change the exit status of
+          <code>git checkout</code>. Run
+          <code>morph install-hooks</code> to refresh them.</li>
+      </ul>
+
+      <h3 class="fixed"><span class="marker"></span>Fixed</h3>
+      <ul>
+        <li><strong>Claude Code traces were mislabeled.</strong> Prompts
+          were recorded as assistant text, edits as generic tool calls,
+          the model as <code>unknown</code>, and every turn repeated
+          the whole session.</li>
+        <li><strong><code>morph gc</code> hid every recorded
+          session</strong> on current repositories.</li>
+        <li><strong>Security:</strong> path traversal through ref names
+          and through fetched tree entries; ssh option injection in
+          <code>morph clone</code>; <code>morph serve</code> allowed
+          every web origin to read recorded prompts.</li>
+        <li><code>morph forget</code> left a forgotten prompt's text on
+          disk. A merge with a binary conflict emptied the file. A
+          commit on a detached git HEAD moved a branch ref.</li>
+        <li><code>morph policy init</code> erased the
+          <code>git-hook</code> exemption;
+          <code>morph certify --json</code> exited 0 on failure.</li>
+      </ul>
+
+      <h3 class="tests"><span class="marker"></span>Tests</h3>
+      <ul>
+        <li>1,282 tests pass; Cucumber 31 / 34 (3 skipped, 0 failed).
+          <code>cargo clippy --all-targets -- -D warnings</code> and
+          <code>cargo fmt -- --check</code> are clean.</li>
+      </ul>
+    </article>
+
+    <article class="release">
+      <header>
+        <span class="version">0.48.1</span>
         <span class="date">2026-05-02</span>
       </header>
       <p class="summary">
@@ -544,98 +634,6 @@
         <li>Workspace <strong>426 / 426 spec tests passing</strong>;
           unit tests across the workspace are green.
           Cucumber 34 / 37 (3 skipped, 0 failed) &mdash; no change.</li>
-      </ul>
-    </article>
-
-    <article class="release">
-      <header>
-        <span class="version">0.47.0</span>
-        <span class="date">2026-05-02</span>
-      </header>
-      <p class="summary">
-        <strong>Vocabulary unification, part 2.</strong> Fifth
-        release of the &ldquo;make morph intuitive&rdquo; effort.
-        The v0.45-deprecated <code>morph trace</code>,
-        <code>morph tap</code>, and <code>morph traces</code>
-        namespaces are <em>removed</em>; <code>morph inspect</code>
-        is the only spelling. New Rust-level type aliases
-        (<code>Session</code>, <code>SessionTrace</code>,
-        <code>SessionEvent</code>, <code>Eval</code>,
-        <code>EvalItem</code>) let newer call sites match the user
-        vocabulary without renaming the storage-layer structs &mdash;
-        on-disk objects stay byte-for-byte unchanged. The
-        v0.46-deprecated <code>morph run</code> and old
-        <code>morph eval</code> spellings continue to work through
-        v0.47 with their stderr deprecation notice.
-      </p>
-
-      <h3 class="added"><span class="marker"></span>Added</h3>
-      <ul>
-        <li>Rust type aliases in
-          <code>morph-core/src/objects.rs</code> and re-exported
-          from <code>morph_core</code>:
-          <code>pub type Session = Run;</code>,
-          <code>pub type SessionTrace = Trace;</code>,
-          <code>pub type SessionEvent = TraceEvent;</code>,
-          <code>pub type Eval = EvalSuite;</code>,
-          <code>pub type EvalItem = EvalCase;</code>. Pure type
-          renames; serialization, hashing, and
-          <code>MorphObject</code> dispatch all go through the
-          underlying struct.</li>
-        <li>New spec
-          <code>removed_inspect_aliases.yaml</code> (3 cases) pins
-          that <code>morph trace</code>, <code>morph tap</code>,
-          and <code>morph traces</code> exit with code 2 and
-          &ldquo;unrecognized subcommand&rdquo; after removal &mdash;
-          so a future re-introduction is intentional, not
-          accidental.</li>
-      </ul>
-
-      <h3 class="removed"><span class="marker"></span>Removed</h3>
-      <ul>
-        <li><code>morph trace show</code>,
-          <code>morph tap {summary, inspect, diagnose, export, trace-stats, preview}</code>,
-          <code>morph traces {summary, task-structure, target-context, final-artifact, semantics, verification}</code>
-          &mdash; use the corresponding <code>morph inspect</code>
-          subcommand. The companion <code>TraceCmd</code>,
-          <code>TapCmd</code>, <code>TracesCmd</code> enums and
-          dispatch arms in
-          <code>morph-cli/src/cli.rs</code> and
-          <code>morph-cli/src/main.rs</code> are gone.</li>
-        <li>Spec files <code>tap.yaml</code>,
-          <code>traces.yaml</code>, and
-          <code>inspect_deprecated_aliases.yaml</code> deleted; the
-          unified <code>inspect.yaml</code> covers every
-          subcommand.</li>
-      </ul>
-
-      <h3 class="changed"><span class="marker"></span>Changed</h3>
-      <ul>
-        <li><code>morph --help</code> Inspect docstring no longer
-          mentions the removed fall-back commands.</li>
-        <li>Doc + site sweep for the v0.45 removal:
-          <code>README.md</code>, <code>docs/v0-spec.md</code>,
-          and stale internal doc-comments in
-          <code>morph-core/src/store.rs</code> and
-          <code>structured.rs</code> rewritten to point at
-          <code>morph inspect</code>. Architectural prose
-          (&ldquo;the morph trace contract&rdquo;, &ldquo;morph
-          traces live in the commit graph&rdquo;) is left alone
-          per the dual-vocabulary rule for
-          <code>v0-spec.md</code>, <code>THEORY.md</code>, and
-          <code>morph-paper.tex</code>.</li>
-        <li>The <code>inspect::deprecation_notice</code> helper
-          now points at v0.48 so the v0.46-deprecated
-          <code>morph run</code> / <code>eval add-case</code>
-          aliases emit the right wording.</li>
-      </ul>
-
-      <h3 class="tests"><span class="marker"></span>Tests</h3>
-      <ul>
-        <li>Workspace <strong>1217 / 1217 passing</strong> (1244
-          minus 30 cases in the three deleted spec files plus 3
-          new removal-proof cases). Cucumber 34 / 37 (3 skipped,
-          0 failed) &mdash; no change.</li>
       </ul>
     </article>
 
