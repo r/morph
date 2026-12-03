@@ -1,40 +1,14 @@
-# Cursor Integration Scripts
+# Cursor hook scripts
 
-Hook scripts for recording Morph sessions from Cursor lifecycle events. **Canonical location:** `.cursor/` in your project (so the repo root stays Git-style: only `.cursor/`, `.morph/`, `.git/`). Run `morph setup cursor` to install them there.
+Reference copies of the four Cursor hook scripts. The copies that ship are in `morph-cli/assets/cursor/hooks/`; they are compiled into `morph`, and `morph setup cursor` writes them to `.cursor/` in a project. Edit those, then copy the change here. Nothing reads this directory.
 
-**Full setup guide:** [docs/CURSOR-SETUP.md](../docs/CURSOR-SETUP.md)
+Setup guide: [docs/CURSOR-SETUP.md](../docs/CURSOR-SETUP.md)
 
-## Files (installed under `.cursor/` by `morph setup cursor`)
-
-| File | Referenced by | Purpose |
+| File | Cursor event | Purpose |
 |------|--------------|---------|
-| `morph-record-prompt.sh` | `.cursor/hooks.json` (`beforeSubmitPrompt`) | Saves prompt + composer mode to `.morph/hooks/pending-<conversation_id>.jsonl` |
-| `morph-record-response.sh` | `.cursor/hooks.json` (`afterAgentResponse`) | Parses the agent transcript for structured events (tool calls, file reads/edits, shell commands), builds Run + Trace, calls `morph session import` |
-| `morph-record-stop.sh` | `.cursor/hooks.json` (`stop`) | Fallback: same structured parsing as response hook; fires if `afterAgentResponse` didn't |
+| `morph-record-prompt.sh` | `beforeSubmitPrompt` | Appends the prompt to `.morph/hooks/pending-<conversation_id>.jsonl` |
+| `morph-record-response.sh` | `afterAgentResponse` | Parses the transcript into structured events, builds a Run and Trace, stores them with `morph session import` |
+| `morph-record-stop.sh` | `stop` | Does the same if `afterAgentResponse` did not fire |
+| `morph-record-checks.sh` | `stop` | Runs `morph eval gaps --json` and prints gaps to stderr |
 
-The copies in this `cursor/` directory mirror `morph-cli/assets/cursor/hooks/` and are kept for reference when developing Morph.
-
-## What the hooks record
-
-When `transcript_path` is available in the Cursor payload (the JSONL file containing the full conversation), the hooks parse it to produce rich structured traces:
-
-- **`tool_use`** items (e.g. `Read`, `Grep`, `Glob`) → `file_read` events with tool name and path
-- **`tool_use`** items (e.g. `StrReplace`, `Write`) → `file_edit` events with tool name and path
-- **`tool_use`** items (e.g. `Shell`, `Task`, `CallMcpTool`) → `tool_call` events with tool name and input
-- **`tool_result`** items → `tool_result` events
-- **Text parts** → `user` / `assistant` events
-- **Token usage** (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`) → stored in `run.environment.parameters`
-
-If `transcript_path` is unavailable or unreadable, the hooks fall back to pending prompts + response text.
-
-## Related config
-
-| File | Purpose |
-|------|---------|
-| `.cursor/hooks.json` | Tells Cursor to run the scripts above on lifecycle events |
-| `.cursor/rules/morph-record.mdc` | Cursor rule for agent-driven recording via `morph_record_session` |
-| `.cursor/mcp.json` | MCP server config (optional `MORPH_WORKSPACE` env) |
-
-## Debug output
-
-Hook scripts write diagnostics to `.morph/hooks/logs/` and `.morph/hooks/debug/`. See [CURSOR-SETUP.md § Debugging hooks](../docs/CURSOR-SETUP.md#debugging-hooks) for details.
+The scripts need `python3` and `morph` on PATH. They log to `.morph/hooks/logs/` and `.morph/hooks/debug/`; see [Debugging hooks](../docs/CURSOR-SETUP.md#debugging-hooks).

@@ -1,48 +1,37 @@
-# Setting Up Morph with Cursor
+# Setting up Morph with Cursor
 
-This page is the full reference for using Morph in Cursor. For a single canonical installation flow (binaries, init, then IDE), see **[Installation](INSTALLATION.md)**.
+Morph runs alongside git. You keep committing with git; Cursor hooks record each agent turn into `.morph/` as a Run with a Trace (prompts, responses, tool calls, file reads and edits, shell commands, token usage). For installing the binaries and `morph init`, see [Installation](INSTALLATION.md).
 
-**What you get:** Rich structured traces of every agent interaction -- tool calls, file reads/edits, shell commands, prompts, and responses -- stored as immutable **Runs** with **Traces** in the Morph object store. File tree commits via MCP tools or CLI, independent of Git. **Always-on recording** via hooks so every turn is captured without relying on the agent.
+The next `git commit` attaches the Cursor sessions recorded since the previous commit, the same way it does for Claude Code. Cursor's hooks re-read the whole transcript on every turn, so each recorded session repeats the conversation so far, and a commit after several turns carries several overlapping sessions.
 
----
+## Quick start
 
-## Quick start (installation order)
-
-1. **Install the Morph binaries** -- see [Installation: Install the Morph binaries](INSTALLATION.md#1-install-the-morph-binaries).
-2. **Configure MCP** in Cursor so the morph server is connected (Section 1 below).
-3. **Initialize** a Morph repo *inside an existing git repo*: `morph init` -- see [Installation: Initialize a Morph repo](INSTALLATION.md#2-initialize-a-morph-repo). (If your project is not a git repo yet, `morph init` will offer to run `git init` for you.)
-4. **Enable hooks** so Cursor records every prompt and response automatically (Section 3 below).
-
-Or run `morph setup cursor` after `morph init` to install MCP config, hooks, and rules in one step.
-
----
-
-## 1. Configure the MCP Server in Cursor
-
-Open **Cursor Settings > MCP** and add the Morph server. If `morph-mcp` is on your PATH:
-
-```json
-{
-  "mcpServers": {
-    "morph": {
-      "command": "morph-mcp",
-      "args": []
-    }
-  }
-}
+```bash
+cd /path/to/your/project   # a git repo
+morph init
+morph setup cursor
 ```
 
-If Cursor can't find it, use the full path (e.g. `"/usr/local/bin/morph-mcp"`). Restart Cursor after changing MCP config.
+`morph setup cursor` requires `.morph/` and is safe to re-run. It writes or merges:
 
-### Setting a default workspace
+| Path | Content |
+|------|---------|
+| `.cursor/mcp.json` | The `morph` MCP server, with `MORPH_WORKSPACE` set to the project path |
+| `.cursor/hooks.json` | Hook entries for `beforeSubmitPrompt`, `afterAgentResponse` and `stop` |
+| `.cursor/morph-record-*.sh` | Four hook scripts (they need `python3` and `morph` on PATH) |
+| `.cursor/rules/*.mdc` | `morph-record`, `eval-driven-development`, `behavioral-commits`, `branch-merge-eval` |
 
-Cursor may start the MCP server with a cwd that isn't your project root, causing "not a morph repository" errors. Fix by setting `MORPH_WORKSPACE` in your **project-level** `.cursor/mcp.json`:
+Restart Cursor afterwards. The rest of this page describes what those files do and how to write them by hand.
+
+## 1. The MCP server
+
+Setup writes this to `.cursor/mcp.json`:
 
 ```json
 {
   "mcpServers": {
     "morph": {
-      "command": "morph-mcp",
+      "command": "/opt/homebrew/bin/morph-mcp",
       "args": [],
       "env": {
         "MORPH_WORKSPACE": "/absolute/path/to/your/project"
@@ -52,23 +41,15 @@ Cursor may start the MCP server with a cwd that isn't your project root, causing
 }
 ```
 
-Resolution order: tool call `workspace_path` argument > `MORPH_WORKSPACE` env > `CURSOR_WORKSPACE_FOLDER` env > process cwd.
+`command` is an absolute path because Cursor is launched from the GUI and does not inherit your shell PATH. Setup resolves it in this order: the `MORPH_MCP_PATH` environment variable, a `morph-mcp` next to the running `morph` binary, a `morph-mcp` on PATH, then the bare name. If it falls back to the bare name, set the path by hand (`which morph-mcp`).
 
----
+`MORPH_WORKSPACE` matters because Cursor may start the server in a directory that is not the project root. The server resolves the workspace in this order: the tool call's `workspace_path` argument, `MORPH_WORKSPACE`, `CURSOR_WORKSPACE_FOLDER`, `WORKSPACE_FOLDER`, then the process working directory.
 
-## 2. Initialize a Morph repo (if needed)
+## 2. Recording sessions
 
-If you haven't already, run `morph init` in your project root (see [Installation](INSTALLATION.md#2-initialize-a-morph-repo)). Then verify: Cursor Settings > MCP shows the morph server connected; you can ask the agent to call `morph_record_session` with test prompt/response and confirm files under `.morph/objects/`.
+### Hooks
 
----
-
-## 3. Recording sessions
-
-### Hook-based recording (recommended -- always-on)
-
-Cursor hooks run on lifecycle events; the agent cannot skip them. Use **beforeSubmitPrompt**, **afterAgentResponse**, and **stop** so every prompt and full response is recorded without any agent cooperation.
-
-Create or edit `.cursor/hooks.json` in your project (paths are relative to project root):
+Cursor runs hooks on lifecycle events, so recording does not depend on the agent. Setup writes this to `.cursor/hooks.json` (paths are relative to the project root):
 
 ```json
 {
@@ -84,141 +65,84 @@ Create or edit `.cursor/hooks.json` in your project (paths are relative to proje
 }
 ```
 
-- **beforeSubmitPrompt** -- Saves the prompt and composer mode to `.morph/hooks/pending-<conversation_id>.jsonl`.
-- **afterAgentResponse** -- Parses the agent's full transcript (from `transcript_path` in the payload) for structured events: tool calls (`Shell`, `Task`, `CallMcpTool`), file reads (`Read`, `Grep`, `Glob`), file edits (`StrReplace`, `Write`), and text. Builds a Run + Trace with these rich events, captures token usage (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`), runs `morph session import` (was `morph run record` pre-v0.48), then clears the pending file. Falls back to pending prompts + response text if the transcript is unavailable.
-- **stop** -- Fallback: same structured transcript parsing as `afterAgentResponse`; fires if the response hook didn't. Also runs `morph-record-checks.sh`, which calls `morph eval gaps --json` and prints any unaddressed behavioral-evidence gaps to stderr so the next agent turn sees them.
+- `beforeSubmitPrompt` appends the prompt to `.morph/hooks/pending-<conversation_id>.jsonl`.
+- `afterAgentResponse` parses the transcript at `transcript_path` into structured events (tool calls, file reads, file edits, text, token usage), builds a Run and a Trace, stores them with `morph session import`, and clears the pending file. Without a readable transcript it falls back to the pending prompts plus the response text.
+- `stop` does the same parsing if the response hook did not fire. `morph-record-checks.sh` then runs `morph eval gaps --json` and prints any gaps to stderr.
 
-Hook scripts live under `.cursor/` (same as `hooks.json` and `mcp.json`), so the project root stays clean. Run `morph setup cursor` to install them, or copy the scripts from the Morph repo's `.cursor/` into your project's `.cursor/` and make them executable: `chmod +x .cursor/morph-record-*.sh`.
+To install by hand, copy the scripts from `morph-cli/assets/cursor/hooks/` into `.cursor/` and run `chmod +x .cursor/morph-record-*.sh`.
 
-### Agent-driven recording (optional)
+### The agent rule
 
-You can also add a Cursor rule so the agent calls `morph_record_session` after a task. Useful if you want the agent to record explicitly or if hooks are not configured. Create `.cursor/rules/morph-record.mdc`:
+Setup also installs `.cursor/rules/morph-record.mdc`, which tells the agent to call the `morph_record_session` MCP tool at the end of a task. The hooks record every turn without it.
 
-```markdown
----
-description: Record Morph sessions with full prompt and response when a task is done
-globs: ["**/*"]
-alwaysApply: true
----
+### Reading sessions back
 
-When you complete a substantive task in this project and the project has a `.morph` directory:
-
-1. Call the MCP tool **morph_record_session** as the **last action** before you end your reply.
-2. **Parameters:** **prompt** = the user's exact request; **response** = your **entire** reply (do not truncate).
-
-Do not skip this step when the user asked for code or changes and you have finished the work.
+```bash
+morph session list
+morph inspect recent
+morph prompt show latest~1    # the prompt of the run before the latest
 ```
-
-Hooks and the rule can both be used; hooks guarantee recording even when the agent doesn't call the tool.
 
 ### Debugging hooks
 
-When hooks run, they write to `.morph/hooks/` for diagnostics:
-
-| File | What it proves |
+| File | What it shows |
 |------|---------------|
-| `.morph/hooks/logs/cursor-invoke.log` | Cursor is calling the hook scripts (one line per invocation) |
-| `.morph/hooks/logs/morph-record.log` | Morph stored the run (one line per successful record, with run hash) |
-| `.morph/hooks/debug/last-beforeSubmitPrompt.json` | Last payload from `beforeSubmitPrompt` |
-| `.morph/hooks/debug/last-afterAgentResponse.json` | Last payload from `afterAgentResponse` (response text truncated in file) |
-| `.morph/hooks/debug/last-stop.json` | Last payload from `stop` |
+| `.morph/hooks/logs/cursor-invoke.log` | One line each time Cursor calls a hook script |
+| `.morph/hooks/logs/morph-record.log` | One line per stored run, with its hash |
+| `.morph/hooks/debug/last-beforeSubmitPrompt.json` | Last `beforeSubmitPrompt` payload |
+| `.morph/hooks/debug/last-afterAgentResponse.json` | Last `afterAgentResponse` payload |
+| `.morph/hooks/debug/last-stop.json` | Last `stop` payload |
 
----
+## 3. Committing
 
-## 4. Cursor Marketplace (plugin packaging)
-
-The [Cursor Marketplace](https://cursor.com/marketplace) supports **plugins** that bundle rules, MCP config, and **hooks** (including scripts). A Morph plugin can provide rules (e.g. `morph-record.mdc`), `hooks.json`, and the three hook scripts so that "add Morph to Cursor" is one click after the plugin is installed.
-
-- **What the plugin ships:** Rules, hooks config, and hook scripts. Marketplace policy allows scripts but **no binaries**.
-- **What you still do:** Install the Morph binaries and run `morph init` (see [Installation](INSTALLATION.md)). The plugin only configures Cursor.
-- **Listing:** The marketplace is curated; plugins are submitted for review. When a Morph plugin is available, you can install it from the marketplace and then ensure binaries + init are done.
-
----
-
-## 5. Committing the filesystem
-
-When you want a snapshot:
-
-1. **Stage:** `morph add .` (CLI) or `morph_stage` (MCP tool)
-2. **Commit:** `morph commit -m "message"` (CLI) or `morph_commit` (MCP tool)
-
-By default a fresh repo's policy requires `tests_total` and `tests_passed` on every commit. The recommended flow is:
+Commit with git:
 
 ```bash
-morph eval run -- cargo test --workspace      # records a metric-bearing Run linked to HEAD
-morph commit -m "implement feature" --from-run <run_hash> --new-cases spec:my_case
+git add -A
+git commit -m "implement feature"
 ```
 
-For commits that genuinely have no test results (rebases, content-only changes), pass `--allow-empty-metrics` (or `morph_commit { allow_empty_metrics: true }`). The flag is audited in the trace.
+The post-commit hook that `morph init` installed mirrors the commit into Morph. `morph show HEAD` shows the result.
 
-`--pipeline` and `--eval-suite` remain optional. When no eval suite is supplied, Morph picks up `policy.default_eval_suite` so the suite registered by `morph eval add` (was `morph eval add-case` pre-v0.46; the alias was removed in v0.48) flows into every commit automatically.
+`morph commit -m "..."` is optional. It runs `git add -A` and `git commit`, and adds test evidence: it runs `commit.test_command` if one is configured, or takes a run you name:
 
----
+```bash
+morph eval run -- cargo test --workspace      # stores a Run with metrics, prints its hash
+morph commit -m "implement feature" --from-run <run_hash>
+```
 
-## 6. MCP tool reference
+After `morph init` the policy is relaxed and metrics are optional. `morph policy init` tightens it; `--allow-empty-metrics` then bypasses the requirement for one commit.
+
+Do not commit through the MCP tools. `morph_commit`, `morph_stage`, `morph_branch`, `morph_checkout`, `morph_merge` and `morph_init` do not call git, so `morph_commit` creates a Morph commit with no git commit behind it. The installed rule `behavioral-commits.mdc` tells the agent the same. A project set up before this release has the older rule, which says to call `morph_commit`; re-run `morph setup cursor` to replace it.
+
+## 4. MCP tool reference
+
+The same server and tools are used by every IDE. All tools accept an optional `workspace_path`.
+
+Read and record tools:
 
 | Tool | Purpose |
 |------|---------|
-| `morph_init` | Create a Morph repo |
-| `morph_record_session` | Record prompt + response as Run + Trace (one call, no files needed) |
-| `morph_record_run` | Ingest a Run from a JSON file (with optional trace/artifact files) |
-| `morph_record_eval` | Ingest metrics from a JSON file |
-| `morph_eval_from_output` | Parse captured test-runner stdout into the canonical metric map; `record=true` writes a Run linked to HEAD |
-| `morph_eval_run` | Execute a test command, parse output, and write a metric-bearing Run (composes with `morph_commit { from_run }`) |
-| `morph_add_eval_case` | Append YAML/Cucumber acceptance cases to the default eval suite |
-| `morph_eval_suite_from_specs` | Bulk-rebuild the default suite from a directory tree |
-| `morph_eval_suite_show` | Inspect the cases in a suite |
-| `morph_eval_gaps` | Structured list of unaddressed behavioral-evidence gaps |
-| `morph_stage` | Stage files into the object store (like `git add`) |
-| `morph_commit` | Create a commit. Supports `from_run`, `allow_empty_metrics`, `new_cases` |
-| `morph_annotate` | Attach metadata to any object |
-| `morph_branch` | Create a branch at HEAD |
-| `morph_checkout` | Switch HEAD and restore working tree |
-| `morph_status` | Working-space status plus an Evidence summary block |
-| `morph_log` | Show commit history from HEAD or a named ref |
-| `morph_show` | Show a stored object as pretty JSON |
-| `morph_diff` | Compare two commits/refs and show file-level changes |
-| `morph_merge` | Merge a branch (requires behavioral dominance) |
+| `morph_status` | Working-tree status and an evidence summary |
+| `morph_log`, `morph_head`, `morph_refs`, `morph_branch_list`, `morph_remote_list` | History and refs |
+| `morph_show`, `morph_identify`, `morph_diff` | Show an object, resolve a revision, compare two commits |
+| `morph_run_list`, `morph_get_recent_trace_summaries`, `morph_get_trace_*` | Read recorded sessions |
+| `morph_annotate`, `morph_annotations` | Attach and list metadata on an object |
+| `morph_record_session` | Record a prompt and response as a Run and Trace |
+| `morph_record_run` | Store a Run from a JSON file |
+| `morph_record_eval`, `morph_eval_from_output`, `morph_eval_run` | Store metrics from a file, from captured test output, or by running a test command |
+| `morph_add_eval_case`, `morph_eval_suite_from_specs`, `morph_eval_suite_show` | Edit and show the eval suite |
+| `morph_eval_gaps` | List missing behavioral evidence |
+| `morph_reference_sync` | Mirror the current git HEAD into Morph |
 
-All tools accept optional `workspace_path`. To get a run's prompt from the CLI, run **`morph prompt show [REF]`** in the repo (e.g. `morph prompt show latest~1`). Ref is like Git: **`latest`** (default), **`latest~N`** or **`latest-N`** (Nth run back), or a **64-char run hash**. If the trace is missing, pass **`--run-upgrade`** to run `morph upgrade` and retry once. If omitted, uses the resolved workspace (see section 2).
-
----
+Write tools that do not call git (see section 3): `morph_init`, `morph_stage`, `morph_commit`, `morph_branch`, `morph_checkout`, `morph_merge`.
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---------|-----|
-| "not a morph repository" | Run `morph init` in the project root, or set `MORPH_WORKSPACE` in `.cursor/mcp.json` |
-| MCP tools not available | Check Cursor Settings > MCP for server status. Fix `command` path. Restart Cursor. |
-| `spawn ... ENOENT` | Path in `mcp.json` doesn't exist. Run `which morph-mcp` to find it. |
-| Sessions not recorded | Use hook-based recording (Section 3): add `.cursor/hooks.json` with `beforeSubmitPrompt`, `afterAgentResponse`, and `stop`. Or add `.cursor/rules/morph-record.mdc` with `alwaysApply: true` so the agent calls `morph_record_session`. |
-| Empty `.morph/prompts/` | A successful `morph_record_session` writes to `prompts/`, `runs/`, `traces/`, and `objects/`. If all empty, the tool isn't being called. |
-| **Object not found** (trace hash) when running `morph prompt show` | Run `morph upgrade` or `morph prompt show --run-upgrade`; or try an older run (e.g. `latest~2`). See [Debugging Object not found](#debugging-object-not-found) below. |
-
-### Debugging Object not found
-
-When `morph prompt show` fails with **Object not found: \<hash\>** (a trace hash), the run file in `.morph/runs/` points to a trace that isn't in the store. That can happen if the run was recorded under an older store version and the trace lived under a different hash, or the run file was written without the trace ever being stored.
-
-**Steps:**
-
-1. **See which run is latest and which trace it wants:**
-   ```bash
-   ls -t .morph/runs/*.json | head -1 | xargs cat | jq -r '.trace'
-   ```
-   That prints the missing trace hash.
-
-2. **Check if the trace exists under objects or type-index:**
-   ```bash
-   test -f .morph/objects/<TRACE_HASH>.json && echo "in objects" || echo "not in objects"
-   ls .morph/traces/ | grep -F "<TRACE_HASH>" || echo "not in traces"
-   ```
-   Replace `<TRACE_HASH>` with the 64-char hash from step 1.
-
-3. **Use an older run** if a previous run's trace is present:
-   ```bash
-   morph prompt show latest~1
-   morph prompt show latest~2
-   ```
-   One of these may succeed if an earlier run was fully stored.
-
-4. **Run upgrade:** If the store was upgraded from an older version, run **`morph upgrade`** and retry. Or pass **`--run-upgrade`** to have the CLI run the upgrade and retry once: `morph prompt show --run-upgrade` (optionally with a ref, e.g. `morph prompt show latest --run-upgrade`).
+| "not a morph repository" | Run `morph init` in the project root, or set `MORPH_WORKSPACE` in `.cursor/mcp.json`. |
+| MCP tools not available | Check Cursor Settings > MCP for the server status. Fix the `command` path and restart Cursor. |
+| `spawn ... ENOENT` | The path in `mcp.json` does not exist. Run `which morph-mcp` and re-run `morph setup cursor`. |
+| Sessions not recorded | Check `.cursor/hooks.json` and the logs under `.morph/hooks/logs/`. Re-run `morph setup cursor`. |
+| `Object not found` from `morph prompt show` | The run in `.morph/runs/` names a trace that is not in the store. Run `morph prompt show --run-upgrade` (it runs `morph upgrade` and retries once), or read an older run: `morph prompt show latest~2`. |

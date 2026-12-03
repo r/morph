@@ -1,45 +1,50 @@
 # morph-e2e
 
-End-to-end tests for morph: **human-readable specs in Gherkin**, executed by **Cucumber**.
-
-You write `.feature` files (Given/When/Then); the harness runs the real `morph` CLI and asserts on exit codes, stdout/stderr, and filesystem.
+End-to-end tests for morph: Gherkin `.feature` files run by Cucumber. The harness runs the real `morph` CLI and asserts on exit codes, stdout, stderr and the filesystem. 16 features, 34 scenarios, 3 of them skipped (hosted service).
 
 ## Run
 
-From the **repo root** (morph-e2e is in the workspace):
+From the repo root:
 
 ```bash
-cargo test -p morph-e2e --test cucumber
+cargo build -p morph-cli && cargo test -p morph-e2e --test cucumber
 ```
 
-The workspace builds the `morph` binary from morph-cli when needed. To run from inside `morph-e2e/`, ensure `morph` is on PATH (e.g. `cargo build -p morph-cli` from root first).
+The scenarios locate the binary through `morph_e2e::morph_bin()`: `$MORPH_BIN` if set, otherwise the `morph` binary in the `target/<profile>/` directory above the test executable. A workspace-wide `cargo test` builds it. To test an installed build:
+
+```bash
+MORPH_BIN="$(command -v morph)" cargo test -p morph-e2e --test cucumber
+```
 
 ## Layout
 
-- **features/** — Gherkin specs (what we're testing, readable by anyone)
-  - `init_and_status.feature` — init repo, status, empty repo
-  - `add_and_commit.feature` — stage, commit with pipeline and eval suite
-  - `prompt_create_materialize.feature` — prompt blob create and materialize
-  - `run_record_session.feature` — single agent records a session
-  - `concurrent_agents.feature` — two agents record sessions at the same time
-  - `branch_and_checkout.feature` — branching and checkout
-  - `merge_workflow.feature` — behavioral merge with dominance
-  - `behavioral_merge_workflow.feature` — advanced merge scenarios
-  - `evidence_backed_commit.feature` — commits with `--from-run` provenance
-  - `rollup_workflow.feature` — squash/rollup of commit sequences
-  - `run_to_pipeline_extraction.feature` — extract pipelines from runs
-  - `remote_sync_workflow.feature` — push/fetch/pull across repos
-  - `hook_scripts.feature` — Cursor hook script integration
-  - `hosted_inspection_workflow.feature` — `morph serve` API
-  - `team_ci_workflow.feature` — certification and gating
-- **tests/cucumber.rs** — step definitions (run morph, assert output and paths)
+- **features/**: Gherkin specs
+  - `init_and_status.feature`: init, status, empty repo
+  - `add_and_commit.feature`: stage, commit with pipeline and eval suite
+  - `prompt_create_materialize.feature`: prompt blob create and materialize
+  - `run_record_session.feature`: one agent records a session
+  - `concurrent_agents.feature`: two agents record sessions at the same time
+  - `branch_and_checkout.feature`: branching and checkout
+  - `merge_workflow.feature`, `behavioral_merge_workflow.feature`: merges with metrics
+  - `evidence_backed_commit.feature`: commits with `--from-run` provenance
+  - `spec_first_workflow.feature`: `eval add`, commit with metrics, `eval gaps`
+  - `rollup_workflow.feature`: rollup of commit sequences
+  - `run_to_pipeline_extraction.feature`: extract pipelines from runs
+  - `remote_sync_workflow.feature`: push/fetch/pull across repos
+  - `hook_scripts.feature`: Cursor hook scripts
+  - `hosted_inspection_workflow.feature`: `morph serve` API
+  - `team_ci_workflow.feature`: certification and gating
+- **src/lib.rs**: `morph_bin()`
+- **tests/cucumber.rs**: step definitions
+
+Claude Code capture is tested by YAML specs, not here: `morph-cli/tests/specs/agent_capture.yaml` and `setup_claude_code.yaml`.
 
 ## Adding tests
 
-1. Add or edit a `.feature` file under `features/` using Given/When/Then.
-2. If you use new phrases, add matching step definitions in `tests/cucumber.rs` (e.g. `#[given(...)]`, `#[when(...)]`, `#[then(...)]`).
-3. Run `cargo test -p morph-e2e --test cucumber`.
+1. Add or edit a `.feature` file under `features/`.
+2. For new phrases, add step definitions in `tests/cucumber.rs` (`#[given(...)]`, `#[when(...)]`, `#[then(...)]`).
+3. Run the suite.
 
-## Concurrent agents (Phase 2)
+## Concurrent agents
 
-Gherkin is sequential; we simulate simultaneous agents by running multiple morph processes **inside one step** (e.g. "When 2 agents run record-session concurrently"). See `features/concurrent_agents.feature` and the matching step in `tests/cucumber.rs`.
+Gherkin is sequential. Simultaneous agents are simulated by running several morph processes inside one step (`When 2 agents run record-session concurrently`). See `features/concurrent_agents.feature`.

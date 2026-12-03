@@ -1,98 +1,48 @@
 # End-to-end testing plan
 
-## Vision
+## Phases
 
-An E2E harness that can grow from a single user in Cursor to full multi-instance sync:
+| Phase | Scope | What is tested | State |
+|-------|-------|----------------|-------|
+| **1** | Single user, single agent | One workspace, one agent; CLI flows; disk and CLI output. | Covered |
+| **2** | Multiple agents, concurrent | Same repo, several agents recording sessions; no corruption. | One step runs N morph processes in parallel (`features/concurrent_agents.feature`) |
+| **3** | Multiple repos | Several repos, push/fetch/pull between them. | `features/remote_sync_workflow.feature` |
+| **4** | Hosted service | `morph serve`, clients reading its API. | `features/hosted_inspection_workflow.feature` |
 
-| Phase | Scope | What we test |
-|-------|--------|----------------|
-| **1** | Single user, single agent (Cursor-like) | One workspace, one agent; CLI and MCP flows; disk and CLI output. |
-| **2** | Multiple agents, concurrent | Same repo, multiple agents recording runs/sessions; ordering, no corruption. *(Supported: one step runs N morph processes in parallel; see `features/concurrent_agents.feature`.)* |
-| **3** | Multiple instances, multiple agents | Several repos (or worktrees), each with agents; cross-repo consistency if applicable. |
-| **4** | Client–server sync protocol | Server process, clients push/pull; sync correctness and conflict handling. |
-
-We start with **Phase 1**: tests that mimic a single user working in Cursor with a single agent.
+The suite has 16 feature files and 34 scenarios. 3 hosted-service scenarios are skipped.
 
 ---
 
-## Phase 1: Single user, single agent
+## Harness
 
-### Goals
+- **End-to-end**: the scenarios drive the real `morph` CLI in a temp directory. `Given a morph repo` runs `morph init --git-init`, so every scenario works in a git repository.
+- **Specs**: `morph-e2e/features/*.feature`, in Gherkin (Given/When/Then).
+- **Step definitions**: `morph-e2e/tests/cucumber.rs`. They run the binary, manage the temp dir and assert. Placeholders like `<prog_hash>` are filled from an earlier `I capture the last output as "prog_hash"`.
+- **Binary**: `morph_e2e::morph_bin()` (`morph-e2e/src/lib.rs`) returns `$MORPH_BIN` if set, otherwise the `morph` binary in the `target/<profile>/` directory above the test executable.
+- **Run**: `cargo build -p morph-cli && cargo test -p morph-e2e --test cucumber`. A workspace-wide `cargo test` builds the binary itself.
 
-- **End-to-end**: drive the real `morph` CLI in a temp directory; no mocks.
-- **Human-readable**: describe tests in **Gherkin** (Given/When/Then) so anyone can read and understand what is being tested.
-- **Observable**: assert on CLI exit code, stdout/stderr, filesystem state.
-
-### Test format: Cucumber (Gherkin)
-
-All E2E tests are written in **Gherkin** (`.feature` files) and run by the **Cucumber** framework. No custom YAML or runner.
-
-- **Specs**: `morph-e2e/features/*.feature` — plain-language scenarios (Given a morph repo, When I run "morph status", Then stdout contains "new", etc.).
-- **Step definitions**: `morph-e2e/tests/cucumber.rs` — Rust that runs the morph binary (via `assert_cmd`), manages a temp dir, and asserts. Placeholders like `<prog_hash>` are filled from earlier "I capture the last output as \"prog_hash\"".
-- **Run**: `cargo test -p morph-e2e --test cucumber`.
-
-The harness is Cucumber; we only implement the steps that run morph and check results.
-
-### What we assert (Phase 1)
-
-- **CLI**: exit code, stdout/stderr content (substrings or regex).
-- **Disk**: presence and content of files under the workspace (including `.morph/objects/`, `.morph/refs/`, `.morph/prompts/`, `.morph/runs/`, etc.).
-- **Timing**: optional per-step `max_duration_secs` to catch hangs or severe regressions.
-
-### Example single-user flows to cover
-
-1. **Init and status**  
-   Init repo, create a file, `morph status` → file listed as new.
-
-2. **Stage and commit**  
-   Init, create file, `add`, `commit` with message and optional pipeline/eval_suite → `log` shows commit; `.morph/refs/heads/main` and objects exist.
-
-3. **Prompt create and materialize**  
-   Init, create `.morph/prompts/foo.txt`, `prompt create` → hash on stdout; `prompt materialize` → file content matches.
-
-4. **Session recording (simulate Cursor agent)**  
-   Init, `run record-session --prompt "user request" --response "agent reply"` → run hash on stdout; `.morph/objects/` and `.morph/runs/` (and traces) contain expected objects.
-
-5. **Run record from JSON**  
-   Init, write run.json + trace.json, `run record run.json --trace trace.json` → hash; disk has run and trace objects.
-
-6. **Eval record**  
-   Init, write metrics JSON, `eval record` → stdout contains metrics; evals or objects updated as designed.
-
-7. **Branch and checkout**  
-   Init, commit, `branch feat`, `checkout feat`, create file, commit → `log` and refs reflect branch.
-
-8. **Annotate and list**  
-   Init, create prompt, add, prompt create, `annotate` with kind/data, `annotations` → list shows annotation.
-
-These become the first set of E2E spec files; the harness runs them and reports success/failure and timing.
+Assertions cover the CLI (exit code, stdout and stderr content) and the disk (files under the workspace, including `.morph/objects/`, `.morph/refs/`, `.morph/prompts/`, `.morph/runs/`).
 
 ---
 
-## Later phases (outline)
+## Flows covered
 
-- **Phase 2**: Runner can spawn multiple processes (or threads) that each run morph in the same repo; steps can be interleaved (e.g. two “agents” each calling `run record-session`); assertions check object set and consistency.
-- **Phase 3**: Multiple temp dirs (or worktrees), each with morph; steps specify which “instance” and which “agent”; assertions can span instances.
-- **Phase 4**: Start a morph server (or use existing `morph-serve`), run clients that push/pull; assertions on server and client state and sync protocol behavior.
+1. **Init and status**: init, create a file, `morph status` lists it as new.
+2. **Stage and commit**: create a file, `add`, `commit`; `log` shows the commit.
+3. **Prompt create and materialize**: `prompt create` prints a hash; `prompt materialize` restores the content.
+4. **Session recording**: `morph session record --prompt "..." --response "..."` prints a run hash; runs and traces exist on disk.
+5. **Evidence-backed commit**: `commit --from-run`.
+6. **Branch and checkout**: `branch feat`, `checkout feat`, commit; `log` and refs reflect the branch.
+7. **Merge**: `merge_workflow.feature`, `behavioral_merge_workflow.feature`.
+8. **Spec-first workflow**: `eval add`, commit with metrics, `eval gaps`, `eval show`.
+9. **Rollup, pipeline extraction, team CI** (`certify`, `gate`).
+10. **Cursor hook scripts**: `hook_scripts.feature` pipes JSON into the scripts under `morph-cli/assets/cursor/hooks/`.
 
-The same **spec format** can be extended with `instance`, `agent_id`, and `sync` sections so one harness drives all phases.
-
-### Phase 3 multi-instance implementation
-
-Multi-instance E2E testing is supported through:
-
-- **Cucumber**: `Given a second morph repo at "<name>"` creates and initializes a subdirectory repo. `When I run "..." in directory "<name>"` runs morph in that subdirectory.
-- **YAML specs**: The `cwd` field on any step overrides the working directory, enabling multi-repo sequences within a single spec.
-- **Feature file**: `morph-e2e/features/remote_sync_workflow.feature`
-- **YAML specs**: `morph-cli/tests/specs/remote.yaml`, `morph-cli/tests/specs/push_pull.yaml`
+Claude Code capture has no hook scripts and no Cucumber scenarios. Its cases are YAML specs: `morph-cli/tests/specs/agent_capture.yaml` and `setup_claude_code.yaml`.
 
 ---
 
-## Implementation layout
+## Multi-repo steps
 
-- **Plan**: this document.
-- **Harness**: Cucumber (crate `cucumber`); step definitions in `morph-e2e/tests/cucumber.rs` use `assert_cmd` and `tempfile`.
-- **Specs**: `morph-e2e/features/*.feature` (Gherkin).
-- **Invocation**: `cargo build -p morph-cli && cargo test -p morph-e2e --test cucumber`.
-
-The morph binary is built first; Cucumber runs the integration test, which invokes `Command::cargo_bin("morph")` so we always exercise the real CLI.
+- **Cucumber**: `Given a second morph repo at "<name>"` initializes a repo in a subdirectory. `When I run "..." in directory "<name>"` runs morph there.
+- **YAML specs**: the `cwd` field on a step overrides the working directory (`morph-cli/tests/specs/remote.yaml`, `push_pull.yaml`).

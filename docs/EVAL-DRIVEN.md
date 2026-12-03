@@ -1,51 +1,45 @@
-# Eval-Driven Development with Morph
+# Eval-driven development with Morph
 
-Morph treats the **eval suite as the canonical specification** of what a
-project should do. Every commit carries an evaluation contract — the suite
-hash plus the metrics observed for that commit — and merges only succeed
-when the merged program **dominates** both parents on every metric. The
-suite is therefore not a CI nicety; it's the substrate that makes
-behavioral version control work.
+This layer is opt-in. The daily loop needs no morph command: a plain
+`git commit` is mirrored into Morph with the agent sessions recorded since
+the previous commit (see [MORPH-AND-GIT.md](MORPH-AND-GIT.md)). The commands
+here add test evidence to commits: an eval suite of acceptance cases, the
+metrics from each test run, and a comparison of those metrics at merge time.
 
-This document walks the spec-first workflow from a fresh repo to a merged
-feature branch.
+The merge comparison is the least finished part. Read
+[its limits](#6-merge) before relying on it.
 
-## 0. Initial setup
+## 0. Policy
 
-```bash
-morph init                          # writes a relaxed RepoPolicy:
-                                    #   required_metrics: []
-                                    #   merge_policy: dominance
-                                    #   exempt_origins: ["git-hook"]
+`morph init` writes a relaxed policy:
+
+```
+required_metrics: []
+merge_policy: dominance
+exempt_origins: ["git-hook"]
 ```
 
-Reference-mode `morph init` (the only working-tree mode in v0.40+)
-ships with a **relaxed** policy: commits without metrics are allowed
-to land, but the merge gate still requires evidence on each parent.
-This is the right default for getting started — you can run
-`morph commit -m "..."` immediately after init without having to
-attach metrics every time.
-
-When you're ready to enforce evidence on every commit, opt in:
+Commits without metrics are accepted. To require metrics on every
+`morph commit`:
 
 ```bash
-morph policy init                   # required_metrics = [tests_total, tests_passed]
+morph policy init --force           # required_metrics = [tests_total, tests_passed]
 # or set your own list:
 morph policy require-metrics tests_total tests_passed pass_rate
 ```
 
-`morph init --bare` (server-side bare repos) keeps the strict default
-because servers receive evidence-bearing commits, not author them.
+`morph policy init` without `--force` does nothing when a policy exists,
+which is the case after `morph init`. `morph policy show` prints the active
+policy. `morph init --bare` (a server-side repo) starts with the strict
+policy.
 
 ## 1. Write the acceptance case before the code
 
-User-visible behavior lives in the eval suite. Two formats are supported
-out of the box:
+Two formats are supported:
 
-- **YAML** — one case per top-level entry. A case minimally needs a
-  `name`; the rest is captured into `expected.raw` for human review.
-- **Cucumber `.feature`** — one case per `Scenario:`. The feature
-  background is preserved per case.
+- **YAML**: one case per top-level entry. A case needs a `name`; the rest
+  is kept in `expected.raw` for human review.
+- **Cucumber `.feature`**: one case per `Scenario:`.
 
 Example (`specs/login.yaml`):
 
@@ -63,161 +57,114 @@ Example (`specs/login.yaml`):
 morph eval add specs/login.yaml
 ```
 
-The first call creates a fresh `EvalSuite`, appends the case, and wires
-the suite hash into `policy.default_eval_suite`. Subsequent calls extend
-the same suite (deduping by case `id`).
+The first call creates an `EvalSuite`, appends the case, and records the
+suite hash in `policy.default_eval_suite`. Later calls extend the same suite
+and dedupe by case id.
 
-For bulk ingestion of an entire directory tree (mixed YAML + cucumber):
+To replace the suite with the contents of a directory (YAML and cucumber
+mixed):
 
 ```bash
 morph eval rebuild specs/
 ```
 
-`rebuild` rebuilds the suite from scratch — useful when the canonical
-spec lives in version control and you want the suite to track it
-exactly.
-
-Sanity-check the suite at any time:
+Inspect the suite:
 
 ```bash
 morph eval show          # human-readable
-morph eval show --json   # structured for tooling
+morph eval show --json
 ```
 
-> The older spellings `morph eval add-case`, `morph eval suite-from-specs`,
-> and `morph eval suite-show` were removed in v0.48; only the flat
-> `morph eval add` / `morph eval show` / `morph eval rebuild` work now.
+A suite built this way holds cases and declares no metrics
+(`morph eval show` prints `metrics: 0`). That matters at merge time.
 
-## 3. Watch the case fail
+## 3. Record a test run
 
-Run the eval suite via `morph eval run`. This shells out, captures stdout,
-parses the runner output (cargo / pytest / vitest / jest / go), and writes
-a `Run` object linked to HEAD with the parsed metrics.
+`morph eval run` runs a command, parses the runner output (cargo, pytest,
+vitest, jest, go), and stores a `Run` linked to HEAD with the parsed
+metrics. It prints the run hash.
 
 ```bash
 morph eval run -- cargo test --workspace
-# prints the new run hash; metrics are stored on the Run.
 ```
 
-A red run is a healthy starting point — it proves the spec is real.
-
-If you already have captured stdout (e.g. from CI logs), parse it without
-re-running. `from-output` takes a positional file argument; pass `-` to
-read from stdin:
+To parse output you already have, pass a file, or `-` for stdin:
 
 ```bash
 morph eval from-output --runner pytest --record ci-output.txt
-# or
 morph eval from-output --runner pytest --record - < ci-output.txt
 ```
 
-## 4. Implement until it goes green
+## 4. Implement
 
-Iterate. `morph eval run` after each change. Aim for `pass_rate: 1.0` in
-the latest run.
-
-Mid-task self-checks:
+Run `morph eval run` after each change. To see where evidence is missing:
 
 ```bash
-morph status                   # includes the Evidence: block
-morph eval gaps                # human-readable gap report
-morph eval gaps --json         # structured for tooling / hooks
+morph status                   # shows the eval suite size and metric warnings
+morph eval gaps                # gap report
+morph eval gaps --json
+morph eval gaps --fail-on-gap  # non-zero exit, for CI and hooks
 ```
 
-`morph_status` (MCP) and `morph_eval_gaps` (MCP) expose the same
-information to AI agents. The optional Cursor stop-hook
-(`~/.cursor/hooks/morph-record-checks.sh`, installed by `morph setup
-cursor`) prints any outstanding gaps to stderr at the end of every agent
-turn.
+The MCP tools `morph_status` and `morph_eval_gaps` return the same
+information to an agent. `morph setup cursor` installs a stop hook
+(`.cursor/morph-record-checks.sh`) that prints outstanding gaps at the end
+of each agent turn.
 
-## 5. Commit from the recorded run
+## 5. Commit with evidence
 
-The everyday flow is **one command**: tell Morph your test suite once,
-then plain `morph commit` runs it and attaches the metrics.
+`morph commit -m` wraps `git add -A` and `git commit`, then attaches test
+evidence to the Morph commit. Configure the test command once:
 
 ```bash
-# One-time per repo:
 morph config commit.test_command "cargo test --workspace"
 
-# Every commit thereafter:
 morph commit -m "implement login"
 # running configured test command: cargo test --workspace
-# attaching evidence from run a3f2c…: pass_rate=1, tests_passed=42, tests_total=42
+# attaching evidence from run a3f2c1d0: pass_rate=1, tests_passed=42, tests_total=42
 # [d4e5f6a7 (cli)] implement login
+#   git: 1b2c3d4e5f6a
 ```
 
-Behavior:
+- `commit.test_command` lives in `.morph/config.json`. It is split with
+  POSIX shell quoting.
+- A non-zero exit aborts the commit. The failing run is still stored, and
+  its breadcrumb stays: the next `morph commit` at the same HEAD attaches
+  that failing run unless you pass `--rerun`.
+- The run is recorded in `.morph/LAST_RUN.json`. A commit consumes and
+  clears it.
+- Cases the commit adds to the default suite are recorded as
+  `introduces_cases` and shown by `morph merge-plan`.
 
-- `commit.test_command` is read from `.morph/config.json` (set per
-  repo). The string is split with POSIX-shell quoting, so quoted
-  arguments survive (`"pytest -k 'fast and not slow'"`).
-- A failing test (non-zero exit) aborts the commit: a failing
-  suite is evidence the code is not in a committable state. The
-  failing run is still stored, accessible via `morph show <hash>`.
-- `morph commit` writes a fresh `LAST_RUN.json` breadcrumb after
-  the run and consumes it during the same commit. After success,
-  the breadcrumb is cleared so the next commit won't accidentally
-  re-attach stale metrics.
-- `morph commit` also auto-detects acceptance cases this commit
-  added to the default suite (vs HEAD's) and records them as
-  `introduces_cases` for `morph merge-plan` provenance.
+Flags:
 
-Flags that gate the auto-run:
+- `--no-test` skips the configured command for this commit. An existing
+  breadcrumb is still picked up.
+- `--rerun` runs the command even when a breadcrumb exists.
+- `--no-auto-run` ignores the breadcrumb. Metrics then come only from
+  `--metrics` or `--from-run`.
+- `--from-run <hash>` attaches a specific run.
+- `--new-cases <ids>` overrides case auto-detection. Pass `""` to suppress
+  it.
+- `--allow-empty-metrics` commits without metrics when the policy requires
+  them.
 
-- `--no-test` skips the configured command for this commit (audit
-  escape hatch when the suite is too slow or you've already
-  certified out-of-band).
-- `--rerun` forces a fresh test run even when an existing breadcrumb
-  is still current. Use after an external state change (env var,
-  fixture refresh) means the cached metrics no longer reflect
-  reality.
-- `--no-auto-run` disables both the configured command **and** the
-  breadcrumb pickup. The commit lands metrics-less unless
-  `--metrics` / `--from-run` is also supplied.
-
-### When you've already run the suite
-
-Skip the per-commit auto-run by either passing `--no-test` or by
-running the suite yourself first; the resulting breadcrumb is
-picked up the same way:
+If you run the suite yourself first, the commit uses that run and does not
+run the command again:
 
 ```bash
 morph eval run -- cargo test --workspace
 morph commit -m "implement login"
-# (no auto-run because breadcrumb is fresh; metrics come from
-#  the breadcrumb you already produced)
 ```
 
-The breadcrumb is single-use: after a successful commit it's cleared.
-If HEAD changes between the run and the commit, the breadcrumb is
-invalidated automatically.
+A plain `git commit` is mirrored without metrics. Attach them afterwards
+with `morph certify --metrics '{"tests_passed": 42, "tests_total": 42}'`.
 
-### When you need precision
+Commit with `git commit` or the `morph commit` CLI. The MCP tool
+`morph_commit` does not call git: it creates a Morph commit with no git
+commit behind it.
 
-Use the explicit form when you want to attach a specific run, override
-metrics, or commit without auto-pickup:
-
-```bash
-morph eval run -- cargo test --workspace
-# Note the printed run hash, e.g. 3a7b9c…
-
-morph commit \
-  -m "implement login" \
-  --from-run 3a7b9c… \
-  --new-cases login:user_can_login
-```
-
-- `--from-run <hash>` attaches that specific run.
-- `--new-cases <ids>` overrides the auto-detection. Pass `""` to
-  suppress entirely.
-- `--no-auto-run` disables the breadcrumb pickup so the commit is
-  metrics-less unless `--metrics` / `--from-run` is also passed.
-
-If repo policy requires metrics and you genuinely need to commit without
-them (rare — e.g. rebasing or backporting), use `--allow-empty-metrics`.
-That flag is audited; don't make it your default.
-
-## 6. Merge with case provenance
+## 6. Merge
 
 ```bash
 morph merge-plan feature
@@ -228,19 +175,19 @@ Merge plan: feature -> main
 
 Current branch (main):
   commit: ab12…
-  suite: 5abb5131…
-  metrics: tests_passed=812, tests_total=812
+  suite: 2e5d0eb8…
+  metrics: pass_rate=1, tests_passed=812, tests_total=812
 
 Other branch (feature):
   commit: cd34…
-  suite: 5abb5131…
-  metrics: tests_passed=825, tests_total=825
+  suite: 2e5d0eb8…
+  metrics: pass_rate=1, tests_passed=825, tests_total=825
 
-Union eval suite (3 metrics): …
+Union eval suite (0 metrics):
+  (none)
 
 Reference bar:
-  tests_passed >= 825 (maximize)
-  tests_total  >= 825 (maximize)
+  (none)
 
 Retired metrics: none
 
@@ -256,31 +203,36 @@ morph merge feature \
   --metrics '{"tests_passed": 825, "tests_total": 825, "pass_rate": 1.0}'
 ```
 
-If the merged metrics don't dominate both parents on every metric in the
-union suite, the merge is rejected with a per-metric explanation —
-analogous to a text conflict in Git, but at the semantic level.
+`morph merge` runs `git merge` and mirrors the result. What it checks:
 
-## Reference: relevant CLI / MCP surface
+- With `--metrics`, the supplied values are compared to both parents on
+  each metric the union suite declares. A regression rejects the merge
+  before `git merge` runs, with one line per metric.
+- The comparison covers only metrics the suite declares. A suite built by
+  `morph eval add` or `morph eval rebuild` declares none, so the reference
+  bar is empty and any `--metrics` value is accepted.
+- Without `--metrics`, nothing is compared. Morph prints a warning for each
+  side that has no evidence, and the merge commit records empty metrics.
+- `morph merge` does not run your tests. The `--metrics` values are what you
+  pass.
+
+`morph gate` checks a commit against `required_metrics` and thresholds in
+the policy, and is the check to run in CI. See [MERGE.md](MERGE.md) for the
+merge flow.
+
+## CLI and MCP surface
 
 | CLI | MCP tool | Purpose |
 |-----|----------|---------|
-| `morph eval add <file>...` | `morph_add_eval_case` | Add YAML/cucumber cases to the default suite (was `eval add-case`). |
-| `morph eval rebuild <dir>` | `morph_eval_suite_from_specs` | Rebuild the default suite from a directory (was `eval suite-from-specs`). |
-| `morph eval show [--suite H] [--json]` | `morph_eval_suite_show` | Print the cases in a suite (was `eval suite-show`). |
-| `morph eval run -- <cmd>` | `morph_eval_run` | Run a test command and record a metric-bearing `Run`. |
-| `morph eval from-output [--runner R] [--record] <file>` | `morph_eval_from_output` | Parse captured stdout into metrics; optional `--record` writes a `Run`. |
+| `morph eval add <file>...` | `morph_add_eval_case` | Add YAML or cucumber cases to the default suite. |
+| `morph eval rebuild <dir>` | `morph_eval_suite_from_specs` | Rebuild the default suite from a directory. |
+| `morph eval show [--suite H] [--json]` | `morph_eval_suite_show` | Print the cases in a suite. |
+| `morph eval run -- <cmd>` | `morph_eval_run` | Run a test command and record a `Run` with metrics. |
+| `morph eval from-output [--runner R] [--record] <file>` | `morph_eval_from_output` | Parse captured output into metrics; `--record` writes a `Run`. |
 | `morph eval record <file.json>` | `morph_record_eval` | Ingest precomputed `{"metrics": {...}}` JSON. |
-| `morph eval gaps [--json] [--fail-on-gap]` | `morph_eval_gaps` | Structured list of unaddressed evidence gaps. |
-| `morph policy require-metrics <name>...` | (no MCP yet) | Set or clear `policy.required_metrics`. |
-| `morph commit ... --from-run H --new-cases ids` | `morph_commit` (params `from_run`, `new_cases`) | Commit with run-derived metrics and case provenance. |
-| `morph status` | `morph_status` | Human-readable working-state plus an `Evidence:` block. |
-| `morph merge-plan <branch>` | (read-only via `morph_status`-adjacent tooling) | Pre-merge inspection including case provenance. |
-
-## Why this pipeline matters
-
-Behavioral merges require a comparison: the merged program must dominate
-both parents on every metric in the union of their suites. That
-comparison is only meaningful when each branch carries acceptance cases
-*and* metric-bearing runs. Spec-first development is the engineering
-practice that makes this guarantee possible. Skip the spec, and the merge
-gate has nothing to enforce.
+| `morph eval gaps [--json] [--fail-on-gap]` | `morph_eval_gaps` | List evidence gaps. |
+| `morph policy require-metrics <name>...` | none | Set or clear `policy.required_metrics`. |
+| `morph commit ... --from-run H --new-cases ids` | none (use the CLI) | Commit with run metrics and case provenance. |
+| `morph certify --metrics JSON` | none | Attach metrics to an existing commit. |
+| `morph status` | `morph_status` | Working state, eval suite size, metric warnings. |
+| `morph merge-plan <branch>` | none | Pre-merge view of both sides and case provenance. |

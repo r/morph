@@ -126,7 +126,7 @@ A Morph repository contains:
   index.json      # staging index: maps working-dir paths to blob hashes (cleared after commit)
 ```
 
-`morph init` creates only `.morph/` (like `git init`): `objects/`, `refs/heads/`, `runs/`, `traces/`, `prompts/`, `evals/`, `config.json`, and `refs/HEAD` (pointing at `heads/main`). The working directory — the user's project directory — is the working space. There are no top-level `prompts/`, `pipelines/`, or `evals/` directories.
+`morph init` runs inside a Git repository and creates only `.morph/` next to `.git/` (adding `.morph/` to `.git/info/exclude`): `objects/`, `refs/heads/`, `runs/`, `traces/`, `prompts/`, `evals/`, `config.json`, and `refs/HEAD` (pointing at `heads/main`). The working directory — the user's project directory — is the working space. There are no top-level `prompts/`, `pipelines/`, or `evals/` directories.
 
 ### `.morph/objects/`
 The single source of truth. Every object is stored here as `<sha256>.json` (content-addressed). Object types:
@@ -154,9 +154,9 @@ User-facing: optional prompt files (e.g. `.prompt`) and eval JSON files. When a 
 
 ### Working Space
 
-The **working directory** (the user's project directory) is the working space — analogous to Git's working tree. `morph add` works like `git add`: it stages any file from the working directory into the object store.
+The **working directory** (the user's project directory) is the working space — analogous to Git's working tree. `morph add` works like `git add`: it stages any file from the working directory into the object store, and runs `git add` on the same paths.
 
-`.morph/prompts/` and `.morph/evals/` are optional metadata directories for prompt and eval suite definitions. The `pipelines/` directory is eliminated: pipeline manifests are created via `morph pipeline create <file>` and exist only in the object store. Morph can be used as a plain VCS without prompts or evals.
+`.morph/prompts/` and `.morph/evals/` are optional metadata directories for prompt and eval suite definitions. The `pipelines/` directory is eliminated: pipeline manifests are created via `morph pipeline create <file>` and exist only in the object store. Prompts and evals are optional.
 
 Changes in working space are not versioned until committed.
 
@@ -422,7 +422,7 @@ A Commit stores the behavioral contract AND the file tree snapshot (paper Defini
 c = (tree_hash, pipeline_id, T, v, parents, env_constraints, evidence_refs)
 ```
 
-`pipeline` and `eval_contract` default to the identity pipeline and empty eval suite when not specified, making `morph commit -m 'message'` work as a plain VCS commit. (The JSON field accepts both `pipeline` and `program` for backward compatibility.)
+`pipeline` and `eval_contract` default to the identity pipeline and empty eval suite when not specified, so `morph commit -m 'message'` needs neither, and a commit mirrored from Git carries both defaults. (The JSON field accepts both `pipeline` and `program` for backward compatibility.)
 
 The `observed_metrics` field records the metrics achieved at commit time. This is critical for merge: the merge commit must dominate these observed values, not merely pass the suite's base thresholds.
 
@@ -614,7 +614,7 @@ morph status
 morph log
 ```
 
-`morph init` creates a working repo in `.morph/`. Fresh repos receive an opinionated default `RepoPolicy` that requires `tests_total` and `tests_passed` on every commit (see §11.1). The hidden `--no-default-policy` flag exists for the test harness; production use should rely on `morph policy require-metrics` to relax the gate when needed.
+`morph init` creates `.morph/` alongside an existing Git repository (it offers to run `git init` when there is none) and installs Git hooks that mirror every `git commit` into a Morph commit. Fresh working repos receive a relaxed `RepoPolicy` with no required metrics; `morph policy init --force` or `morph policy require-metrics` tightens it, and `morph init --bare` starts with `tests_total` and `tests_passed` required (see §11.1). The hidden `--no-default-policy` flag exists for the test harness.
 
 `morph status` prints the working tree, accumulated runs/traces, and an **Evidence** summary block: the most recent metric-bearing run, the registered default eval suite (or a hint to register one), and any unaddressed gaps. The same data is exposed structurally over MCP via `morph_status` and `morph_eval_gaps`.
 
@@ -656,9 +656,9 @@ morph commit -m "message" --allow-empty-metrics              # bypass policy.req
 morph commit -m "message" --new-cases id1,id2                # record introduced acceptance cases
 ```
 
-`morph add .` stages files and updates the staging index. `morph commit -m "message"` builds the tree from the index, creates the commit, and clears the index.
+`morph add .` stages files and updates the staging index. `morph commit -m "message"` runs `git add -A` and `git commit`, then mirrors the Git commit into a Morph commit and attaches evidence. Neither command is required: a plain `git commit` is mirrored by the post-commit hook.
 
-`--pipeline` and `--eval-suite` are optional flags. When omitted, the commit behaves as a plain VCS commit (identity pipeline, empty eval suite). When specified, `morph commit` validates:
+`--pipeline` and `--eval-suite` are optional flags. When omitted, the commit carries the identity pipeline and an empty eval suite. When specified, `morph commit` validates:
 
 - Pipeline graph integrity (DAG, valid node/edge kinds)
 - Eval suite presence and hash integrity
@@ -673,7 +673,7 @@ morph commit -m "message" --new-cases id1,id2                # record introduced
 - `contributors`: the run's agent (with role "primary") and any additional contributors
 - `observed_metrics`: copied from the Run when no explicit `--metrics` is given
 
-If the run hash points to a missing object, a non-Run object, or a Run whose trace cannot be resolved, commit creation fails with a clear error. When `--from-run` is omitted, provenance fields are absent (plain VCS commit).
+If the run hash points to a missing object, a non-Run object, or a Run whose trace cannot be resolved, commit creation fails with a clear error. When `--from-run` is omitted, provenance fields are absent.
 
 `--allow-empty-metrics` bypasses the commit-time policy gate. The default policy on a fresh repo requires `tests_total` and `tests_passed` (see §11.1); this flag is the documented escape hatch for genuinely metric-less commits (rebases, backports). It is recorded in the trace so reviewers can audit when the gate was skipped.
 
@@ -688,7 +688,7 @@ morph branch [<name>]
 morph checkout <name|hash>
 ```
 
-`morph branch` without arguments lists all branches. With a name, it creates a new branch at HEAD. Branches are pointers to commits. `morph checkout` accepts a branch name or a 64-char commit hash (detached HEAD). If the commit has a tree, the working directory is restored from it.
+`morph branch` without arguments lists all branches. With a name, it creates a new branch at HEAD. Branches are pointers to commits. `morph checkout` accepts a branch name or a 64-char commit hash (detached HEAD). In a Git working tree both commands drive the matching `git branch` / `git checkout`.
 
 ## 6.6 Session ingestion
 
@@ -782,7 +782,7 @@ This command does not create a commit. It is the inspection/planning step.
 
 ### Merge execution
 
-The `morph merge` command runs in two modes. The **stateful** form is the default and matches Git's three-step lifecycle; the **single-shot** form is a backwards-compatible shortcut for scripts that already have the merged metrics in hand.
+The `morph merge` command runs in two modes. The **stateful** form is the default and matches Git's three-step lifecycle; the **single-shot** form is a backwards-compatible shortcut for scripts that already have the merged metrics in hand. In a Git working tree `morph merge` runs `git merge` and mirrors the result (see [MERGE.md](MERGE.md)); the steps below describe the store-level engine in `morph-core`.
 
 #### Stateful flow
 
@@ -978,11 +978,11 @@ IDE must emit:
 - Filesystem diffs (working-space changes)
 - Environment descriptor
 
-**Primary write path:** Cursor MCP server. Cursor (or other IDEs) write to Morph via an MCP server that exposes morph-core operations as tools: record run, record eval, stage, commit, annotate. This is how the development environment reports execution evidence into Morph.
+**Primary write path:** Cursor MCP server. Cursor (or other IDEs) write to Morph via an MCP server that exposes morph-core operations as tools: record run, record eval, annotate. This is how the development environment reports execution evidence into Morph. The MCP `morph_stage` and `morph_commit` tools do not call Git; in a Git project, commit with `git commit` or the `morph commit` CLI.
 
 **Read path:** CLI. Users inspect history, status, annotations, and object contents via `morph log`, `morph status`, `morph annotations`, etc.
 
-Morph is the source of truth. The filesystem is a projection.
+Git is the source of truth for source history. Morph records evidence alongside it.
 
 ---
 

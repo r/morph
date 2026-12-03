@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "morph")]
-#[command(about = "Version control for transformation pipelines")]
+#[command(about = "Records agent sessions and test evidence alongside git")]
 #[command(version = long_version())]
 #[command(after_help = GROUPED_OVERVIEW)]
 pub struct Cli {
@@ -47,6 +47,8 @@ Run `morph <command> --help` for detail on any command.
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Set up Morph in a git repository.
+    ///
     /// Initialize a Morph repository alongside a Git repository.
     /// `morph init` always sets up reference mode (Morph wraps Git;
     /// `.morph/` is excluded from Git via `.git/info/exclude`; the
@@ -98,6 +100,8 @@ pub enum Command {
         #[arg(long)]
         no_agent_capture: bool,
     },
+    /// Mirror git commits Morph has not seen (the post-commit hook runs this).
+    ///
     /// Mirror the current Git HEAD into a Morph commit. Invoked by
     /// the installed post-commit hook after every `git commit`; you
     /// can also run it manually to recover from a missed sync.
@@ -114,6 +118,8 @@ pub enum Command {
         #[arg(long)]
         backfill: bool,
     },
+    /// Install or refresh the git hooks.
+    ///
     /// Idempotently (re-)install reference-mode git hooks. Skips
     /// hooks that already match the canonical script; refuses to
     /// clobber a hook with foreign content. The `--solo` /
@@ -179,6 +185,8 @@ pub enum Command {
         #[arg(long)]
         strict: bool,
     },
+    /// Print the version and build date.
+    ///
     /// Print version + build metadata. Like `--version` but also
     /// supports `--json` for scripts and CI smoke tests.
     Version {
@@ -224,7 +232,7 @@ pub enum Command {
         #[command(subcommand)]
         sub: PipelineCmd,
     },
-    /// Show changes relative to last commit (git-style status)
+    /// Show sessions waiting for the next commit, drift from git, and evidence gaps
     Status {
         /// Emit a structured JSON envelope instead of the human summary.
         #[arg(long)]
@@ -236,12 +244,12 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Stage working-space changes into the object store
+    /// Stage files (runs `git add`; plain git works too)
     Add {
         #[arg(default_value = ".")]
         paths: Vec<PathBuf>,
     },
-    /// Create a commit (snapshots the staged file tree; pipeline and eval suite are optional)
+    /// Commit through git and attach test evidence (plain `git commit` works too)
     Commit {
         #[arg(short, long)]
         message: String,
@@ -306,14 +314,18 @@ pub enum Command {
         /// Reference-mode only: pass `--allow-empty` to the underlying
         /// `git commit`. Lets you record an audit-only morph commit
         /// (e.g. a certification milestone) when there is no staged
-        /// diff. Ignored in standalone mode.
+        /// diff.
         #[arg(long)]
         allow_empty_commit: bool,
     },
+    /// Print a commit, session or other object as JSON.
+    ///
     /// Show a stored Morph object (commit, run, trace, etc.) as pretty JSON.
     /// Accepts a full hash, hash prefix (≥4 hex chars), `HEAD`, a branch
     /// name, or a tag name.
     Show { hash: String },
+    /// Show commit history.
+    ///
     /// Show commit history. Accepts `HEAD`, branches, tags, or hashes.
     /// Defaults to short hashes so output stays scannable; pass
     /// `--full-hash` to restore the long form.
@@ -339,6 +351,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Resolve a ref or hash prefix to a full hash and object type.
+    ///
     /// Resolve any revision (ref / hash / prefix) to the full hash and
     /// the type of object it points at. Useful for scripts that need
     /// to know "what does HEAD mean right now?".
@@ -362,6 +376,8 @@ pub enum Command {
     },
     /// Switch branch or detach to a commit
     Checkout { ref_name: String },
+    /// List, show, record and export agent sessions.
+    ///
     /// Record and inspect agent sessions (Phase 4.1, v0.46+:
     /// user-facing namespace for what's stored internally as a Run
     /// pointing at a Trace). Folds in `list`, `show`, `record`,
@@ -373,7 +389,7 @@ pub enum Command {
         #[command(subcommand)]
         sub: SessionCmd,
     },
-    /// Ingest evaluation results
+    /// Run tests through Morph and manage the eval suite
     Eval {
         #[command(subcommand)]
         sub: EvalCmd,
@@ -384,7 +400,7 @@ pub enum Command {
         #[arg(long)]
         retire: Option<String>,
     },
-    /// Merge a branch (behavioral dominance required by default).
+    /// Merge a branch through git and check its test metrics.
     ///
     /// Flow:
     ///   morph merge <branch>             # start a merge
@@ -431,9 +447,8 @@ pub enum Command {
         /// Eval suite hash override. Optional in every form.
         #[arg(long)]
         eval_suite: Option<String>,
-        /// Observed metrics as JSON object. Required for the
-        /// single-shot form. On `--continue` the merged metrics are
-        /// synthesized from both parents.
+        /// Observed metrics for the merged result, as a JSON object.
+        /// The dominance check runs only when this is given.
         #[arg(long)]
         metrics: Option<String>,
         /// Override the commit author for this merge.
@@ -481,6 +496,8 @@ pub enum Command {
         #[arg(long)]
         merge: bool,
     },
+    /// Bring the current branch up to date with its Morph upstream.
+    ///
     /// Fetch + pull --merge (or fast-forward) the current branch's
     /// configured upstream. Configure the upstream once with
     /// `morph branch --set-upstream origin/main`, then run
@@ -491,8 +508,7 @@ pub enum Command {
     },
     /// Read or write a configuration value in `.morph/config.json`.
     ///
-    /// Supported keys (PR 6 stage A): `user.name`, `user.email`.
-    /// Future PRs will add policy / agent / branch keys here.
+    /// Supported keys: `user.name`, `user.email`, `commit.test_command`.
     ///
     /// Forms:
     ///   morph config <key> <value>     # set
@@ -561,6 +577,8 @@ pub enum Command {
         #[arg(long)]
         author: Option<String>,
     },
+    /// List annotations on an object.
+    ///
     /// List annotations on an object. The target accepts `HEAD`, branches,
     /// tags, full hashes, or hash prefixes.
     Annotations {
@@ -573,7 +591,7 @@ pub enum Command {
     },
     /// Read a Morph object from JSON, store it, print its content hash
     HashObject { path: PathBuf },
-    /// Set up IDE integration
+    /// Set up session recording for an agent (claude-code, cursor, opencode, aoe)
     #[cfg(feature = "cursor-setup")]
     Setup {
         #[command(subcommand)]
@@ -610,6 +628,8 @@ pub enum Command {
     },
     /// Upgrade the repo store to the latest version
     Upgrade,
+    /// Permanently remove a recorded session, trace or prompt.
+    ///
     /// Permanently retire a `Run`, `Trace`, or prompt `Blob` from
     /// the local store and (optionally) propagate the retirement
     /// to a configured morph remote. Refuses to forget commits,
@@ -679,8 +699,10 @@ pub enum Command {
         #[arg(long)]
         repo_root: PathBuf,
     },
-    /// Remove unreachable objects from the store
+    /// Remove orphaned snapshot data (never recorded sessions)
     Gc,
+    /// Read recorded agent sessions.
+    ///
     /// Inspect recorded sessions (Run + Trace pairs). Phase 3
     /// (v0.45+) consolidated the older `morph trace`, `morph tap`,
     /// and `morph traces` namespaces into this single one;
@@ -689,7 +711,7 @@ pub enum Command {
         #[command(subcommand)]
         sub: InspectCmd,
     },
-    /// Browse repo in browser
+    /// Browse this repository in a browser
     #[cfg(feature = "visualize")]
     #[command(name = "visualize")]
     Visualize {
@@ -700,7 +722,7 @@ pub enum Command {
         #[arg(long, default_value = "127.0.0.1")]
         interface: String,
     },
-    /// Run the Morph hosted service
+    /// Serve one or more repositories as a JSON API and browser UI
     #[cfg(feature = "visualize")]
     Serve {
         #[arg(long = "repo", value_name = "NAME=PATH")]
@@ -921,7 +943,7 @@ pub enum SetupCmd {
     },
 }
 
-/// Phase 4.1 (v0.46+): user-facing wrapper around what the storage
+/// User-facing wrapper around what the storage
 /// layer calls a Run+Trace pair. Subsumes the most common
 /// `morph run` and `morph inspect export` operations under a single
 /// `morph session` namespace.
@@ -1036,7 +1058,7 @@ pub enum EvalCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Phase 4.1 (v0.46+): ingest one or more YAML specs / cucumber
+    /// Ingest one or more YAML specs / cucumber
     /// `.feature` files as acceptance cases. Updates the repo's
     /// default suite (or `--suite <hash>`) by appending and deduping
     /// by case id.
@@ -1087,7 +1109,7 @@ pub enum EvalCmd {
         #[arg(long)]
         no_set_default: bool,
     },
-    /// Phase 5b: report behavioral evidence gaps in this repo, in
+    /// Report behavioral evidence gaps in this repo, in
     /// the same form as the `morph_eval_gaps` MCP tool. Use this in
     /// stop-hooks to short-circuit a session that is about to
     /// commit without evidence.

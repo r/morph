@@ -154,6 +154,18 @@ marked "plausible".
 10. `policy.rs:387` the server-side push gate exempts a commit by its
     own `morph_origin` field, which the pusher writes.
 
+10a. Found during the documentation sweep, all on the git path that
+    `morph merge` takes in a real repository (`run_reference_merge`):
+    dominance is checked only when `--metrics` is passed
+    (`main.rs:1363`); `morph eval add` builds suites with no metrics, so
+    `check_parent_dominance` then skips every metric (parents at
+    `pass_rate` 1.0 and 0.75 merged with `--metrics '{"pass_rate":0.25}'`
+    and exit 0); `merge --continue` runs no dominance check;
+    `merge_policy: "none"` is never read; and a conflicted
+    `morph pull --merge` writes store-level merge state that
+    `morph merge --continue` does not look for. In practice the merge
+    gate does not gate today.
+
 ### Accuracy: evidence
 
 11. `record.rs:338`, `eval_parsers.rs:60` metrics come from whatever
@@ -205,6 +217,22 @@ marked "plausible".
     topologically; a `feature/x` branch aborts the migration midway.
 26. `tap.rs:341` tool and file events before the first prompt are
     dropped; non-string tool input becomes `None`.
+
+26a. Found during the documentation sweep:
+    - `morph clone <remote> <dir>` (not bare) creates a working
+      directory with `.morph/` and files but no `.git/`, the one place a
+      standalone repository can still appear.
+    - Each machine's mirror of the same git commit hashes differently
+      (`morph_instance` and `morph_version` are in the commit), so
+      `git pull` followed by `morph pull` reports `Diverged`.
+    - `morph forget <run>` leaves the run's trace, and so the text, in
+      the store. Forget the trace.
+    - A `commit.test_command` run that exits non-zero leaves a
+      breadcrumb that the next `morph commit` may reuse as fresh
+      (seen once, not isolated).
+    - `write_agents_md` skips an `AGENTS.md` that already has a Morph
+      section, so a project set up before 0.49.2 keeps the old agent
+      instructions.
 
 ### Efficiency
 

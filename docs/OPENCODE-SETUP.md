@@ -1,36 +1,31 @@
-# Setting Up Morph with OpenCode
+# Setting up Morph with OpenCode
 
-This page is the full reference for using Morph in [OpenCode](https://open-code.ai). For a single canonical installation flow (binaries, init, then IDE), see **[Installation](INSTALLATION.md)**.
+Morph runs alongside git. You keep committing with git; a plugin records each [OpenCode](https://open-code.ai) turn into `.morph/` as a Run with a Trace. For installing the binaries and `morph init`, see [Installation](INSTALLATION.md).
 
-**What you get:** Prompts and model replies stored as immutable **Runs** with **Traces** in the Morph object store. File tree commits via MCP tools or CLI, independent of Git. **Agent-driven recording** via `AGENTS.md` instructions, plus an optional **plugin** for always-on recording.
+The next `git commit` attaches the OpenCode sessions recorded since the previous commit, the same way it does for Claude Code. The plugin records the whole conversation each time the session goes idle, so a commit after several turns carries several overlapping sessions.
 
----
-
-## Quick start (installation order)
-
-1. **Install the Morph binaries** — see [Installation § Install the Morph binaries](INSTALLATION.md#1-install-the-morph-binaries).
-2. **Initialize** a Morph repo *inside an existing git repo*: `morph init` — see [Installation § Initialize a Morph repo](INSTALLATION.md#2-initialize-a-morph-repo). (If your project is not a git repo yet, `morph init` will offer to run `git init` for you.)
-3. **Run setup** to install MCP config, agent instructions, and the recording plugin:
+## Quick start
 
 ```bash
+cd /path/to/your/project   # a git repo
+morph init
 morph setup opencode
 ```
 
-This writes (or merges into) `opencode.json`, `AGENTS.md`, and `.opencode/plugins/morph-record.ts` in your project. Then open the project in OpenCode; ensure `morph` and `morph-mcp` are on your PATH. No manual MCP or agent config needed.
+`morph setup opencode` requires `.morph/` and is safe to re-run. It writes or merges `opencode.json`, `AGENTS.md` and `.opencode/plugins/morph-record.ts`. The plugin calls `morph`, so `morph` must be on the PATH that OpenCode runs with.
 
----
+## 1. The MCP server
 
-## 1. Configure the MCP Server in OpenCode
-
-OpenCode connects to tools via [MCP](https://open-code.ai/docs/en/mcp-servers). `morph setup opencode` adds the Morph server automatically. If you prefer to do it manually, add the following to `opencode.json` in your project root:
+OpenCode connects to tools over [MCP](https://open-code.ai/docs/en/mcp-servers). Setup writes this to `opencode.json`:
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
+  "instructions": ["AGENTS.md"],
   "mcp": {
     "morph": {
       "type": "local",
-      "command": ["morph-mcp"],
+      "command": ["/opt/homebrew/bin/morph-mcp"],
       "environment": {
         "MORPH_WORKSPACE": "/absolute/path/to/your/project"
       }
@@ -39,139 +34,76 @@ OpenCode connects to tools via [MCP](https://open-code.ai/docs/en/mcp-servers). 
 }
 ```
 
-If OpenCode can't find `morph-mcp`, use the full path (e.g. `["/usr/local/bin/morph-mcp"]` or `["/Users/you/.cargo/bin/morph-mcp"]`).
+`command` is an absolute path. Setup resolves it in this order: the `MORPH_MCP_PATH` environment variable, a `morph-mcp` next to the running `morph` binary, a `morph-mcp` on PATH, then the bare name.
 
-### Setting a default workspace
+`MORPH_WORKSPACE` tells the server where `.morph/` is. The server resolves the workspace in this order: the tool call's `workspace_path` argument, `MORPH_WORKSPACE`, `CURSOR_WORKSPACE_FOLDER`, `WORKSPACE_FOLDER`, then the process working directory.
 
-`MORPH_WORKSPACE` tells the MCP server where your `.morph/` directory lives. Without it, the server uses its working directory, which may not be your project root.
+## 2. Recording with the plugin
 
-Resolution order: tool call `workspace_path` argument → `MORPH_WORKSPACE` env → process cwd.
+OpenCode loads [plugins](https://open-code.ai/docs/en/plugins) from `.opencode/plugins/` at startup. `morph-record.ts` does three things:
 
----
+- On `session.idle` it fetches the session's messages, turns each message part into a trace event (`user`, `assistant`, `reasoning`, `file_read`, `file_edit`, `tool_call`, `tool_result`, `error`, `usage`), and stores them with `morph session record --messages`.
+- When a `bash` tool call runs a known test runner, it calls `morph eval from-output --record`, which stores a Run with the parsed metrics.
+- It blocks the agent from calling the `morph_record_session` MCP tool. The plugin is the only recording path.
 
-## 2. Agent instructions (AGENTS.md)
+Read sessions back with `morph session list` and `morph inspect recent`.
 
-OpenCode uses `AGENTS.md` for project-level instructions (similar to Cursor rules or Claude Code's `CLAUDE.md`). `morph setup opencode` writes an `AGENTS.md` that tells the agent to:
+## 3. Agent instructions (AGENTS.md)
 
-- Call `morph_record_session` after every substantive task
-- Include metrics when committing
-- Follow eval-driven development practices
+Setup writes an `AGENTS.md`, or appends a Morph section to an existing one (once; a re-run does not duplicate it). It tells the agent to commit with git, not to call the MCP write tools, and how to add test evidence. Setup also adds `AGENTS.md` to the `instructions` array in `opencode.json`.
 
-If you already have an `AGENTS.md`, the Morph section is appended (not duplicated on re-run).
+Setup does not replace a Morph section that an earlier release wrote. That older section says to commit through `morph_commit`; delete it from `AGENTS.md` and re-run setup.
 
-To reference it from `opencode.json`, ensure the instructions array includes it:
+## 4. Committing
 
-```json
-{
-  "instructions": ["AGENTS.md"]
-}
+Commit with git:
+
+```bash
+git add -A
+git commit -m "implement feature"
 ```
 
-`morph setup opencode` adds this automatically.
+The post-commit hook that `morph init` installed mirrors the commit into Morph. `morph commit -m "..."` is optional: it runs `git add -A` and `git commit`, and adds test evidence (it runs `commit.test_command` if one is configured). See [MORPH-AND-GIT.md](MORPH-AND-GIT.md).
 
----
+Do not commit through the MCP tools. `morph_commit`, `morph_stage`, `morph_branch`, `morph_checkout`, `morph_merge` and `morph_init` do not call git, so `morph_commit` creates a Morph commit with no git commit behind it. The read tools (`morph_status`, `morph_log`, `morph_show`, `morph_diff`) are safe.
 
-## 3. Always-on recording with the plugin
-
-OpenCode supports [plugins](https://open-code.ai/docs/en/plugins) that hook into session lifecycle events. `morph setup opencode` installs a plugin at `.opencode/plugins/morph-record.ts` that:
-
-- Tracks prompts and responses via `message.updated` events
-- On `session.idle`, calls `morph session record` to persist the turn as a Morph Run + Trace (was `morph run record-session` pre-v0.46; the v0.46 alias was removed in v0.48)
-
-This is **best-effort** supplementary recording. The primary recording path is agent-driven (the agent calls `morph_record_session` via MCP as instructed in `AGENTS.md`). The plugin catches turns where the agent doesn't call the tool.
-
----
-
-## 4. Initialize a Morph repo (if needed)
-
-If you haven't already, run `morph init` in your project root (see [Installation](INSTALLATION.md#2-initialize-a-morph-repo)). Then verify: ask the agent to call `morph_record_session` with a test prompt/response and confirm files under `.morph/objects/`.
-
----
-
-## 5. Committing the filesystem
-
-When you want a snapshot:
-
-1. **Stage:** `morph add .` (CLI) or `morph_stage` (MCP tool)
-2. **Commit:** `morph commit -m "message"` (CLI) or `morph_commit` (MCP tool)
-
-`--pipeline` and `--eval-suite` are optional; they default to the identity pipeline and empty eval suite, making Morph work as a plain VCS.
-
----
-
-## 6. MCP tool reference
-
-| Tool | Purpose |
-|------|---------|
-| `morph_init` | Create a Morph repo |
-| `morph_record_session` | Record prompt + response as Run + Trace (one call, no files needed) |
-| `morph_record_run` | Ingest a Run from a JSON file (with optional trace/artifact files) |
-| `morph_record_eval` | Ingest metrics from a JSON file |
-| `morph_stage` | Stage files into the object store (like `git add`) |
-| `morph_commit` | Create a commit (file tree + optional pipeline/eval contract) |
-| `morph_annotate` | Attach metadata to any object |
-| `morph_branch` | Create a branch at HEAD |
-| `morph_checkout` | Switch HEAD and restore working tree |
-| `morph_status` | Show working-space status (new/tracked files) |
-| `morph_log` | Show commit history from HEAD or a named ref |
-| `morph_show` | Show a stored object as pretty JSON |
-| `morph_diff` | Compare two commits/refs and show file-level changes |
-| `morph_merge` | Merge a branch (requires behavioral dominance) |
-
-All tools accept optional `workspace_path`.
-
----
+The full tool list is in [CURSOR-SETUP.md](CURSOR-SETUP.md#4-mcp-tool-reference); the server is the same.
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---------|-----|
 | "not a morph repository" | Run `morph init` in the project root, or set `MORPH_WORKSPACE` in `opencode.json` under `mcp.morph.environment`. |
-| MCP tools not available | Check `opencode mcp list` for server status. Ensure `morph-mcp` is on PATH or use the full path in `opencode.json`. |
-| Sessions not recorded | See [Debugging: nothing recorded](#debugging-nothing-recorded) below. |
-| Plugin not loaded | Ensure `.opencode/plugins/morph-record.ts` exists. OpenCode loads plugins from `.opencode/plugins/` at startup; restart if you added the file after launch. |
+| MCP tools not available | Check `opencode mcp list`. Use the full path to `morph-mcp` in `opencode.json`. |
+| Plugin not loaded | Check that `.opencode/plugins/morph-record.ts` exists, then restart OpenCode. |
+| Sessions not recorded | Work through the checks below. |
 
-### Debugging: nothing recorded
+### Nothing recorded
 
-If OpenCode detects the MCP server but `.morph/runs/` stays empty after a prompt, work through these checks:
+1. Check that the repo is initialized. `ls .morph/` shows `objects/`, `runs/`, `traces/` and `prompts/`. If not, run `morph init`.
 
-1. **Verify the repo is initialized:**
-   ```bash
-   ls .morph/
-   ```
-   You should see `objects/`, `runs/`, `traces/`, `prompts/`, and `version`. If missing, run `morph init`.
-
-2. **Test recording manually from the project root:**
+2. Record by hand from the project root:
    ```bash
    morph session record --prompt "test" --response "test"
    ```
-   This should print a 64-character hash. If it errors, fix the reported issue first (usually a missing `.morph/` directory or `morph` not on PATH).
+   It prints a 64-character hash. If it fails, fix that error first.
 
-3. **Check the plugin log.** After at least one OpenCode prompt+response cycle, check:
+3. After one prompt and response in OpenCode, read the plugin log:
    ```bash
    cat .morph/hooks/logs/opencode-plugin.log
    ```
-   - **"plugin loaded"** — confirms OpenCode loaded the plugin.
-   - **"captured prompt" / "captured response"** — the plugin saw `message.updated` events.
-   - **"recorded session via CLI"** — the CLI call succeeded.
-   - **"error recording session: ..."** — the CLI call failed; the error message tells you why.
-   - **"session.idle fired but no pending prompt/response"** — the plugin received the idle event but had no prompt/response to record. This means `message.updated` events aren't arriving as expected; check that `.opencode/plugins/morph-record.ts` is up to date (`morph setup opencode` to refresh).
+   - `plugin loaded` means OpenCode loaded the plugin.
+   - `session.idle: recording for <id>` and `fetched N raw messages` mean the turn was captured.
+   - `session.idle: no messages found` or `session.idle: no session ID` mean the event arrived without usable data.
+   - `session.idle error: ...` gives the reason a recording failed.
 
-4. **Reinstall the plugin** if the log file doesn't appear at all:
-   ```bash
-   morph setup opencode
-   ```
-   Then restart OpenCode. The setup command overwrites `.opencode/plugins/morph-record.ts` with the latest version.
+   The last recorded payload is in `.morph/hooks/debug/last-record.json`.
 
-5. **Check the agent-driven path.** The plugin is a fallback; the primary recording path is the agent calling `morph_record_session` via MCP as instructed in `AGENTS.md`. If the agent model isn't following those instructions, rely on the plugin. If both fail, test the MCP tool directly by asking the agent: *"Call morph_record_session with prompt 'test' and response 'test' and tell me what it returns."*
-
----
+4. If the log file does not exist, run `morph setup opencode` again and restart OpenCode. Setup overwrites the plugin with the current version.
 
 ## Reference
 
-- [OpenCode MCP Servers](https://open-code.ai/docs/en/mcp-servers) — MCP setup and management.
-- [OpenCode Rules (AGENTS.md)](https://open-code.ai/docs/en/rules) — Custom instructions.
-- [OpenCode Plugins](https://open-code.ai/docs/en/plugins) — Plugin system and events.
-- [Installation](INSTALLATION.md) — Canonical install flow for all IDEs.
-- [CURSOR-SETUP.md](CURSOR-SETUP.md) — Cursor-specific setup (same binaries and MCP server).
-- [CLAUDE-CODE-SETUP.md](CLAUDE-CODE-SETUP.md) — Claude Code-specific setup.
+- [OpenCode MCP servers](https://open-code.ai/docs/en/mcp-servers)
+- [OpenCode rules (AGENTS.md)](https://open-code.ai/docs/en/rules)
+- [OpenCode plugins](https://open-code.ai/docs/en/plugins)
+- [Installation](INSTALLATION.md), [Cursor setup](CURSOR-SETUP.md), [Claude Code setup](CLAUDE-CODE-SETUP.md)

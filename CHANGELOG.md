@@ -15,7 +15,35 @@ metrics — see `.cursor/rules/behavioral-commits.mdc`.
 
 ## [Unreleased]
 
+### Added
+
+- **Cursor and OpenCode sessions reach the next commit too.** Sessions
+  recorded through `morph session record`, `morph session import`,
+  `morph_record_session` and `morph_record_run` are queued like Claude
+  Code's, so a plain `git commit` attaches them. Before, only
+  `morph capture claude-code` fed the queue.
+
 ### Changed
+
+- **The agent instructions Morph installs no longer make eval-first
+  development mandatory.** `morph setup cursor` and `morph setup
+  opencode` wrote rules and an `AGENTS.md` that told the agent every
+  change must start as an acceptance case, stated that a fresh repo
+  requires test metrics (it does not), and told it to commit through
+  `morph_commit`, which creates no git commit. They now say: commit
+  with git, recording is automatic, and attach test evidence with the
+  `morph` command line when the project asks for it. The eval and merge
+  rules are no longer `alwaysApply`.
+- **Documentation sweep.** Every guide now leads with the git loop and
+  presents Morph commands as what you add when you want more. The
+  24 rewritten files went from 4,374 lines to 2,780. Removed:
+  instructions for commands that no longer exist, "independent of
+  Git" framing, invented command output, and claims the code does not
+  back (among them that the merge gate blocks regressions).
+- `morph --help` describes Morph as "Records agent sessions and test
+  evidence alongside git", and every command has a one-line summary.
+- An explicit `--from-run` role wins when the same agent is also
+  attached automatically.
 
 - **The website is one page.** `site/index.html` went from 2,861 words
   to 285: what Morph is, how to install it, and one real session. The

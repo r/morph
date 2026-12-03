@@ -122,6 +122,8 @@ impl MorphServer {
         let refs: Vec<&std::path::Path> = artifact_paths.iter().map(PathBuf::as_path).collect();
         let hash = morph_core::record_run(&store, &run_path, trace_path.as_deref(), &refs)
             .map_err(mcp_err)?;
+        morph_core::capture::append_pending_session(&repo_root.join(".morph"), &hash)
+            .map_err(mcp_err)?;
         Ok(CallToolResult::success(vec![Content::text(
             hash.to_string(),
         )]))
@@ -134,10 +136,10 @@ impl MorphServer {
         &self,
         params: Parameters<RecordSessionParams>,
     ) -> Result<CallToolResult, McpError> {
-        let (_repo_root, store) = self
+        let (repo_root, store) = self
             .repo_store(params.0.workspace_path.as_deref())
             .map_err(mcp_err)?;
-        if let Some(ref msgs) = params.0.messages {
+        let hash = if let Some(ref msgs) = params.0.messages {
             let conversation: Vec<morph_core::ConversationMessage> = msgs
                 .iter()
                 .map(|m| morph_core::ConversationMessage {
@@ -153,7 +155,7 @@ impl MorphServer {
                 params.0.model_name.as_deref(),
                 params.0.agent_id.as_deref(),
             )
-            .map_err(mcp_err)?;
+            .map_err(mcp_err)?
         } else {
             morph_core::record_session(
                 &store,
@@ -162,8 +164,11 @@ impl MorphServer {
                 params.0.model_name.as_deref(),
                 params.0.agent_id.as_deref(),
             )
+            .map_err(mcp_err)?
+        };
+        // Queue the session so the next commit carries it.
+        morph_core::capture::append_pending_session(&repo_root.join(".morph"), &hash)
             .map_err(mcp_err)?;
-        }
         Ok(CallToolResult::success(vec![Content::text(
             "Session recorded.",
         )]))

@@ -4,7 +4,7 @@
 //! with `morph_origin = Some("git-hook")` and `git_origin_sha` set to
 //! the source git SHA. The mirror happens via `morph reference-sync`,
 //! either invoked manually or triggered by the post-commit hook
-//! installed by `morph init --reference`.
+//! installed by `morph init`.
 //!
 //! Mirrored commits start with empty inline `observed_metrics`. Late
 //! certification (the unified model from PR 1) attaches evidence after
@@ -25,7 +25,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// Embedded post-commit hook script. Installed at `.git/hooks/post-commit`
-/// by `morph init --reference` and `morph install-hooks`. Mirrors every
+/// by `morph init` and `morph install-hooks`. Mirrors every
 /// git commit into a Morph commit with `morph_origin = "git-hook"` and
 /// empty inline metrics. Late certification via `morph certify`
 /// attaches evidence afterwards.
@@ -43,7 +43,7 @@ use std::process::Command;
 /// the hook's exit status, which git reports as the exit status of
 /// `git checkout`.
 pub const POST_COMMIT_HOOK_SCRIPT: &str = r#"#!/bin/sh
-# Installed by morph (`morph init --reference` / `morph install-hooks`).
+# Installed by morph (`morph init` / `morph install-hooks`).
 # Mirrors every git commit into a Morph commit with morph_origin=git-hook.
 [ "$MORPH_INTERNAL" = "1" ] && exit 0
 morph hook post-commit >/dev/null 2>&1 || true
@@ -115,7 +115,7 @@ exec morph hook pre-merge-commit "$@"
 "#;
 
 /// Stowaway hooks: passive observers only. Mirror after the fact;
-/// never block git. Installed by default for `morph init --reference`.
+/// never block git. Installed by default for `morph init`.
 const STOWAWAY_HOOKS: &[(&str, &str)] = &[
     ("post-commit", POST_COMMIT_HOOK_SCRIPT),
     ("post-checkout", POST_CHECKOUT_HOOK_SCRIPT),
@@ -125,7 +125,7 @@ const STOWAWAY_HOOKS: &[(&str, &str)] = &[
 
 /// Solo hooks: Stowaway plus an active `pre-merge-commit` gate that
 /// blocks regressing merges. Installed when the user opts into Solo
-/// submode via `morph init --reference --solo` or
+/// submode via `morph init --solo` or
 /// `morph install-hooks --solo`.
 const SOLO_HOOKS: &[(&str, &str)] = &[
     ("post-commit", POST_COMMIT_HOOK_SCRIPT),
@@ -137,7 +137,7 @@ const SOLO_HOOKS: &[(&str, &str)] = &[
 
 /// Filename → contents for every reference-mode hook this binary
 /// installs, scoped by submode. Iterating this list keeps
-/// `install_reference_hooks`, `morph init --reference`, and the
+/// `install_reference_hooks`, `morph init`, and the
 /// spec-test assertions in lock-step without copy/paste.
 ///
 /// Solo submode adds one extra hook (`pre-merge-commit`) on top of
@@ -1744,7 +1744,7 @@ pub struct DriftSummary {
     pub git_head: Option<String>,
     /// Most recent ancestor of `git_head` that already has a morph
     /// counterpart. `None` when no ancestor is mirrored (a fresh
-    /// `morph init --reference` with `init_at_git_sha` set but no sync
+    /// `morph init` with `init_at_git_sha` set but no sync
     /// yet — common for late adoption).
     pub last_mirrored_git_sha: Option<String>,
     /// Number of git commits between `last_mirrored_git_sha` and

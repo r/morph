@@ -584,7 +584,7 @@ Conceptually:
 \mathrm{Commit} = (\mathrm{tree\_hash},\; \mathrm{pipeline\_id},\; T,\; v,\; \mathrm{parents},\; \mathrm{env\_constraints},\; \mathrm{evidence\_refs})
 \]
 
-A Morph commit is both a file snapshot (like Git) AND a behavioral certificate. The pipeline and eval contract default to the identity pipeline and empty suite when unspecified, making Morph usable as a plain VCS. When the pipeline and evaluation suite are unspecified, Morph degrades gracefully to a plain VCS.
+A Morph commit is both a file snapshot (like Git) AND a behavioral certificate. The pipeline and eval contract default to the identity pipeline and empty suite when unspecified. A commit mirrored from Git has exactly that shape: the file snapshot of the Git commit, with no behavioral claim until evidence is attached.
 
 Commits are claims. Runs are receipts. History is immutable and verifiable.
 
@@ -825,7 +825,7 @@ Morph is not:
 - A centralized audit database
 - A replacement for Git
 
-It complements Git: Git remains ideal for deterministic source snapshots; Morph versions transformation behavior and its certified guarantees.
+It runs alongside Git: Git holds the source history; Morph mirrors each Git commit and versions transformation behavior and its certified guarantees.
 
 ---
 

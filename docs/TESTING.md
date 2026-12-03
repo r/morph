@@ -4,56 +4,63 @@
 
 | Crate | Tests | Location |
 |-------|-------|----------|
-| **morph-core** | 659 unit tests across the lib's modules | `#[cfg(test)]` blocks in each source file |
-| **morph-cli** | 426 YAML-driven CLI specs + 39 unit tests + 20 dedicated integration tests (8 `remote_helper_integration`, 10 `ssh_fetch_integration`, 2 `status_merge_integration`) | YAML specs in `morph-cli/tests/specs/*.yaml`, compiled by `build.rs`; unit tests in `main.rs` + `setup.rs`; dedicated integration files under `morph-cli/tests/`. |
-| **morph-e2e** | Cucumber scenarios (16 features, 37 scenarios; 3 hosted-service scenarios skipped in CI) | `morph-e2e/features/*.feature`, step defs in `morph-e2e/tests/cucumber.rs` |
+| **morph-core** | 707 unit tests | `#[cfg(test)]` blocks in each source file |
+| **morph-cli** | 445 YAML-driven CLI specs, 45 unit tests, 20 integration tests (8 `remote_helper_integration`, 10 `ssh_fetch_integration`, 2 `status_merge_integration`) | Specs in `morph-cli/tests/specs/*.yaml`, compiled by `build.rs`; unit tests in `main.rs`, `setup.rs`, `setup_claude.rs`; integration files under `morph-cli/tests/` |
 | **morph-mcp** | 31 integration tests | `#[cfg(test)]` in `morph-mcp/src/main.rs` |
-| **morph-serve** | 37 unit/API tests (views, service, handlers, org policy, multi-repo) | `morph-serve/src/tests.rs` + `org_policy::tests` |
+| **morph-serve** | 40 unit and API tests | `morph-serve/src/tests.rs`, `org_policy.rs`, `graph.rs` |
+| **morph-e2e** | 3 unit tests for the binary lookup; Cucumber suite of 16 features and 34 scenarios, 3 of them skipped (hosted service) | `morph-e2e/src/lib.rs`; `morph-e2e/features/*.feature`, step definitions in `morph-e2e/tests/cucumber.rs` |
 
-Totals: **1212 Rust tests** plus the Cucumber suite (37 scenarios, 34 passing / 3 skipped), all green. Reproduce the count locally with `cargo test --workspace 2>&1 | rg "^test result:" | rg "passed" | awk '{s+=$4} END {print s}'`.
+Total: 1,293 tests in `cargo test --workspace`, plus the Cucumber suite.
+Reproduce the count with:
 
-### morph-core unit test highlights
+```bash
+cargo test --workspace 2>&1 | rg "^test result:" | awk '{s+=$4} END {print s}'
+```
 
-The lib's 659 unit tests cover the core object/storage/merge layers. Notable areas (non-exhaustive):
+### morph-core
 
-- **Object model**: hash determinism, paper-aligned commit fields (review nodes, per-node `env`, set-valued attribution, `morph_instance`, `morph_version`), legacy compatibility (`from-run` provenance, `pipeline`/`program` aliases).
-- **Storage**: `FsStore` in legacy, Git-format flat, and Git-format fan-out modes; ref read/write/delete; type-index directories; collision detection.
-- **Migration**: `0.0 → 0.2` hash rewriting, `0.2 → 0.3` version bump, `0.3 → 0.4` fan-out move, `0.4 → 0.5` config-only bump; idempotency, empty/missing objects dir.
-- **Working tree**: `working_tree_clean`, `checkout_tree`, `restore_tree`, `apply_workdir_ops`.
-- **Index**: staging entries, `unmerged_entries` for merge in progress.
-- **Merge**: LCA, `prepare_merge`, `execute_merge`, dominance with direction and retirement, evidence union, `merge_policy: "none"` opt-out, `start_merge`/`continue_merge`/`abort_merge`/`resolve_node`, structural conflicts on tree/pipeline/eval suite, textual fallback via `git merge-file`.
-- **Metrics**: aggregation (`mean`, `min`, `p95`, `lower_ci_bound`), direction-aware thresholds, dominance with metric retirement.
-- **Sync**: remote config round-trip, reachable closure, ancestry checks, push/fetch/pull scenarios, evidence-backed sync, `verify_closure`, schema handshake, branch upstreams, `clone_repo`.
-- **SSH transport**: `SshUrl` parsing (URL + scp shorthand), `validate_hello`, error mapping, protocol-version mismatch.
-- **Policy**: round-trip, certification pass/fail, gate pass/fail, `push_gated_branches` glob matching (`*` / `?` / literal), `enforce_push_gate`.
-- **Tap & traces**: event grouping, task extraction, diagnostics, trace stats, eval export modes, kind normalization.
-- **Eval ingestion** (`eval_suite`): YAML and Cucumber → `EvalCase` round-trip, directory walk, dedupe-by-id when extending a suite, `compute_eval_gaps` covering `empty_head_metrics`, `empty_default_suite`, and `no_recent_run` signals.
-- **Eval parsers** (`eval_parsers`): cargo / pytest / vitest / jest / go output parsing, multi-binary aggregation, ANSI-escape robustness, hint vs. content auto-detection, `parse_with_runner` dispatch.
-- **Record / annotate**: `record_eval_run` writes both Run and Trace with the captured stdout, `run_test_command` exec→parse→record helper, `parse_introduces_cases_arg` whitespace handling, `build_introduces_cases_annotation` skips empty case lists.
-- **Misc**: `morphignore` matching, `diff` between commits, `tag` / `stash` / `revert` / `gc` lifecycles, pipeline extraction from runs.
+- **Object model**: hash determinism, commit fields (review nodes, per-node `env`, attribution, `morph_instance`, `morph_version`), legacy aliases.
+- **Storage**: `FsStore` in legacy, Git-format flat and fan-out modes; refs; type-index directories.
+- **Migration**: `0.0 → 0.2` through `0.4 → 0.5`, idempotency.
+- **Working tree and index**: `working_tree_clean`, `checkout_tree`, `apply_workdir_ops`, staging entries, `unmerged_entries`.
+- **Reference mode**: git hooks, mirroring git commits, merge breadcrumb.
+- **Merge**: LCA, `prepare_merge`, `execute_merge`, dominance with direction and retirement, evidence union, `merge_policy: "none"`, `start_merge` / `continue_merge` / `abort_merge` / `resolve_node`, tree, pipeline and eval-suite conflicts, `git merge-file` fallback.
+- **Metrics and policy**: aggregation, thresholds, certification, gate, `push_gated_branches`.
+- **Sync and SSH transport**: remotes, reachable closure, push/fetch/pull, `verify_closure`, schema handshake, `clone_repo`, `SshUrl` parsing, protocol-version mismatch.
+- **Sessions**: capture, event grouping, task extraction, trace stats.
+- **Eval**: YAML and Cucumber ingestion, `compute_eval_gaps`, cargo / pytest / vitest / jest / go output parsers, `record_eval_run`, `run_test_command`.
+- **Misc**: `morphignore`, `diff`, `tag`, `stash`, `revert`, `gc`, `forget`, pipeline extraction.
 
-### morph-cli integration tests
+### morph-cli
 
-YAML specs in `morph-cli/tests/specs/` cover every user-facing CLI command. Categories: repository lifecycle (`init`, `status`, `add`, `gc`), prompts/pipelines (`prompt create/materialize/show`, `pipeline create/show/extract`), commits (`commit`, `log`, `--from-run` provenance, `commit_runs_configured_test_command`), evidence (`session list/show/record/import`, `inspect summary/show/recent/task/target/artifact/semantics/verification`; v0.46+ replacements for the removed `run`/`trace`/`tap`/`traces` namespaces), branching (`branch`, `checkout`, `tag`, `stash`, `revert`, `diff`, `rollup`), merging (`merge_plan`, `merge` single-shot, `merge --continue`, `merge --abort`, `merge resolve-node`, textual conflict drop-into-continue flow), remotes (`remote`, `push_pull`, `clone`, `sync`, `branch --set-upstream`), policy (`policy`, `certify_gate`, push-gated branches), reference mode (init/sync/install-hooks/post-commit/post-merge/post-checkout/post-rewrite/pre-merge-commit), eval (`eval add` / `eval show` / `eval rebuild` flat surface, `eval gaps`, `eval run`, `eval from-output`), and misc (`upgrade`, `morphignore`, error paths, `removed_inspect_aliases` and `removed_session_eval_aliases` regression specs that pin the v0.47/v0.48 deletions). Three dedicated Rust integration files exercise the SSH server (`remote_helper_integration`, `ssh_fetch_integration`) and the merge state machine surfaced in `status` (`status_merge_integration`).
+The YAML specs in `morph-cli/tests/specs/` run the built CLI. They cover repository lifecycle, commits (`commit`, `--from-run`, `commit.test_command`), sessions (`session`, `inspect`), agent capture and Claude Code setup (`agent_capture.yaml`, `setup_claude_code.yaml`), Cursor and AOE setup, branching, merging, remotes, policy and gate, reference mode (`reference_mode*.yaml`: init, sync, hooks), eval (`eval add` / `show` / `rebuild` / `gaps` / `run` / `from-output`), and error paths. `removed_inspect_aliases.yaml` and `removed_session_eval_aliases.yaml` pin the commands removed in v0.47 and v0.48.
 
-### morph-mcp integration tests
+The three Rust integration files exercise the SSH server (`remote_helper_integration`, `ssh_fetch_integration`) and merge state in `status` (`status_merge_integration`).
 
-All primary MCP tools have integration coverage: **init**, **record_session**, **record_eval**, **eval_from_output**, **eval_run**, **add_eval_case**, **eval_suite_from_specs**, **eval_suite_show**, **eval_gaps**, **stage**, **commit** (basic, with metrics, with `--from-run` provenance, `--new-cases` annotation, `--allow-empty-metrics` policy bypass), **branch**, **checkout**, **annotate**, **status** (with the Evidence summary block), **log**, **show**, **diff**, **merge** (behavioral dominance), the `get_trace_*` family, and **repo_store** (not-found errors, store version compatibility). Read-only inspection helpers (`record_run`, `head`, `identify`, `annotations`, `run_list`, `branch_list`, `refs`, `remote_list`, `reference_sync`) are exercised primarily via the CLI YAML specs since the wire format is identical. Note: the MCP wire names (`morph_run_list`, `morph_record_run`, `morph_eval_suite_show`, `morph_eval_suite_from_specs`, `morph_add_eval_case`) are deliberately stable across the v0.46–v0.48 CLI rename sweep so existing IDE/MCP clients keep working without migration.
+### morph-mcp
+
+The integration tests cover the MCP tools: init, record_session, record_eval, eval_from_output, eval_run, add_eval_case, eval_suite_from_specs, eval_suite_show, eval_gaps, stage, commit, branch, checkout, annotate, status, log, show, diff, merge, and the `get_trace_*` family. The MCP tool names did not change when the CLI commands were renamed in v0.46 to v0.48.
+
+These tests run the tools against a Morph store without git. The MCP write tools do not call git, so they are not the way to commit in a git project.
 
 ---
 
 ## Running tests
 
 ```bash
-cargo test                    # all workspace tests (unit + integration)
-cargo test -p morph-core      # core library only
-cargo test -p morph-cli       # CLI integration tests only
+cargo test --workspace        # everything, including the Cucumber suite
+cargo test -p morph-core      # core library
+cargo test -p morph-cli       # CLI specs, unit and integration tests
 cargo test -p morph-mcp       # MCP server tests
-cargo test -p morph-e2e --test cucumber   # e2e (Cucumber; runs real morph CLI)
-cargo test --lib              # unit tests only (no integration)
+cargo test --lib              # unit tests only
 ```
 
-E2E tests require the `morph` binary; from the repo root the workspace builds it when you run `cargo test -p morph-e2e --test cucumber`.
+The Cucumber suite drives a built `morph` binary. `morph_e2e::morph_bin()` uses `$MORPH_BIN` if set, otherwise the `morph` binary in the `target/<profile>/` directory above the test executable. To run the suite alone:
+
+```bash
+cargo build -p morph-cli && cargo test -p morph-e2e --test cucumber
+MORPH_BIN=/path/to/morph cargo test -p morph-e2e --test cucumber   # test an installed build
+```
 
 ---
 
@@ -66,8 +73,6 @@ rustup component add llvm-tools-preview
 cargo install cargo-llvm-cov
 ```
 
-Generate reports:
-
 ```bash
 cargo llvm-cov -p morph-core --html    # core library
 cargo llvm-cov --html                  # full workspace
@@ -77,25 +82,23 @@ Open `target/llvm-cov/html/index.html`.
 
 ---
 
-## Test architecture notes
+## Test architecture
 
-Each morph-core module owns its tests in a `#[cfg(test)] mod tests` block. Tests use `tempfile::tempdir()` for filesystem isolation. Common test patterns:
+Each morph-core module owns its tests in a `#[cfg(test)] mod tests` block and uses `tempfile::tempdir()` for isolation. Common helpers:
 
-- **setup_repo()**: Creates a temp dir with `init_repo`, returns `(TempDir, FsStore)`.
-- **make_store()**: Creates a bare store (no repo init) for lower-level store tests.
-- **store_blob()**: Helper to create and store a blob, returning its hash.
+- `setup_repo()`: a temp dir with `init_repo`, returns `(TempDir, FsStore)`.
+- `make_store()`: a bare store for lower-level store tests.
+- `store_blob()`: stores a blob and returns its hash.
 
-CLI integration tests are defined as YAML specs in `morph-cli/tests/specs/*.yaml`. At build time, `morph-cli/build.rs` reads these specs and generates Rust test functions into `$OUT_DIR/spec_tests.rs`, which is `include!`'d from `morph-cli/tests/spec_tests.rs`. The generated code uses `assert_cmd` and `predicates` under the hood.
+`morph-cli/build.rs` reads the YAML specs and generates Rust test functions into `$OUT_DIR/spec_tests.rs`, which `morph-cli/tests/spec_tests.rs` includes. The generated code uses `assert_cmd` and `predicates`.
 
-Each YAML spec supports: file/directory setup (`files`, `dirs`), sequenced CLI commands (`morph` steps), variable capture from stdout (`capture`, `capture_first_line`), variable interpolation (`${var}`), hash computation (`compute_hash`), dynamic file creation (`write_file`), per-step working directory override (`cwd` for multi-repo tests), and assertions on exit code, stdout/stderr content, and filesystem state. See any spec file for examples.
+A spec supports file and directory setup (`files`, `dirs`), sequenced `morph` steps, `shell` steps (used to set up git repos), variable capture (`capture`, `capture_first_line`) and interpolation (`${var}`), `compute_hash`, `write_file`, `delete_file`, a per-step `cwd`, a `skip` reason, and assertions on exit code, stdout, stderr and filesystem state.
 
 ---
 
 ## Known gaps
 
-- **Git-format hash paths**: `status()` and `record_session()` are backend-aware (use `store.hash_object()`), but explicit integration tests for Git-format hashing (via `FsStore::new_git()`) would catch hash-mode-specific regressions.
-- **proptest**: In dev-dependencies but not yet used. Good candidate for property-based tests on hash determinism and serialization round-trips.
-- **Network transport**: Phase 5 sync uses local filesystem paths only. Network transport (HTTP, SSH) tests will be needed when that transport is added.
-- **MCP certification/gating**: The certification and gate flows are available via CLI only. MCP exposure would allow IDE-driven certification workflows.
-- **`morph blame`**: Per-file/per-line attribution showing which commit/agent modified each part. Planned but not yet implemented.
-- **E2E hosted service**: 3 Cucumber scenarios are skipped due to server binding constraints in CI.
+- **Git-format hash paths**: no integration tests for Git-format hashing (`FsStore::new_git()`).
+- **proptest**: in morph-core's dev-dependencies, not used yet.
+- **MCP certification and gating**: `certify` and `gate` are CLI only.
+- **Hosted service e2e**: 3 Cucumber scenarios are skipped.

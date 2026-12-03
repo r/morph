@@ -1,44 +1,30 @@
-# Setting Up Morph with Agent of Empires
+# Setting up Morph with Agent of Empires
 
-This page is the full reference for using Morph alongside [Agent of Empires (AoE)](https://github.com/njbrake/agent-of-empires) — the multi-agent session manager that runs Claude Code, OpenCode, Cursor CLI, and other coding agents in `tmux` panes (and optionally Docker sandboxes) on top of git worktrees. For a single canonical installation flow, see **[Installation](INSTALLATION.md)**.
+[Agent of Empires (AoE)](https://github.com/njbrake/agent-of-empires) runs Claude Code, OpenCode, Cursor CLI and other coding agents in `tmux` panes, optionally in Docker sandboxes, on git worktrees. `morph setup aoe` adds Morph lifecycle hooks to AoE and installs session recording for the agents Morph supports. For installing the binaries and `morph init`, see [Installation](INSTALLATION.md).
 
-**What you get:** every AoE session — across every agent AoE can launch — is wrapped by Morph lifecycle hooks. Session creation snapshots a Morph commit, every launch records a `Run` + `Trace`, every destroy commits a final snapshot. When AoE's per-task agent (Claude Code, OpenCode, or Cursor CLI) is one Morph already supports, in-session prompt/response recording also lands.
-
----
-
-## Quick start (installation order)
-
-1. **Install the Morph binaries** — see [Installation § Install the Morph binaries](INSTALLATION.md#1-install-the-morph-binaries).
-2. **Initialize** a Morph repo *inside an existing git repo*: `morph init` — see [Installation § Initialize a Morph repo](INSTALLATION.md#2-initialize-a-morph-repo). (If your project is not a git repo yet, `morph init` will offer to run `git init` for you.)
-3. **Install the AoE integration:**
+## Quick start
 
 ```bash
+cd /path/to/your/project   # a git repo
+morph init
 morph setup aoe
 ```
 
-This writes (or merges into):
+`morph setup aoe` requires `.morph/`. It writes or merges:
 
-| Path | Purpose |
+| Path | Content |
 | --- | --- |
-| `.agent-of-empires/config.toml` | morph lifecycle hooks (`on_create`/`on_launch`/`on_destroy`) plus `[sandbox].environment` and `[sandbox].extra_volumes` entries |
-| `.agent-of-empires/Dockerfile.morph-aoe` | reference image template for baking morph + morph-mcp into the sandbox |
-| `AGENTS.md` | morph guidance picked up by AoE-launched agents |
-| `.cursor/`, `.claude/`, `opencode.json`, `.opencode/plugins/morph-record.ts` | per-agent recording for any agent AoE may launch (skip with `--skip-agents`) |
+| `.agent-of-empires/config.toml` | Morph hooks (`on_create`, `on_launch`, `on_destroy`) and `[sandbox]` `environment` and `extra_volumes` entries |
+| `.agent-of-empires/Dockerfile.morph-aoe` | Template for a sandbox image with `morph` and `morph-mcp` built in (skip with `--no-dockerfile`) |
+| `AGENTS.md` | Morph guidance for agents that read it |
+| `.claude/settings.json` | Claude Code capture hooks, `project` scope |
+| `.cursor/`, `opencode.json`, `.opencode/plugins/morph-record.ts` | Cursor and OpenCode recording |
 
-Then run AoE as normal:
-
-```bash
-aoe init      # one-time per machine, optional
-aoe add .     # creates a session in this repo
-```
-
-The first time AoE sees the morph hooks it will prompt you to trust them — that's [AoE's hook trust system](https://www.agent-of-empires.com/guides/repo-config/#hook-trust-system) doing its job.
-
----
+Then use AoE as usual (`aoe add .`). AoE asks you to trust the new hooks the first time it sees them; see [AoE's hook trust system](https://www.agent-of-empires.com/guides/repo-config/#hook-trust-system). It asks again whenever `config.toml` changes, including after a re-run of `morph setup aoe`.
 
 ## 1. What the hooks do
 
-`morph setup aoe` writes a deterministic, idempotent block into `.agent-of-empires/config.toml`:
+Setup writes these entries into `.agent-of-empires/config.toml`:
 
 ```toml
 [hooks]
@@ -55,25 +41,17 @@ on_destroy = [
 ]
 ```
 
-- **`on_create`** snapshots the worktree as a morph commit at session birth. AoE aborts session creation if a hook fails, so we tolerate a missing morph repo (`morph init --quiet ... || true`) and an empty-metrics policy (`--allow-empty-metrics`). The trailing `|| true` keeps the session creating even if the morph commit can't run for any reason.
-- **`on_launch`** writes a `Run` with a tiny trace marking the session start. Failures are warnings only in AoE.
-- **`on_destroy`** runs *before* AoE tears the worktree down, so it has one last chance to capture state — first as a final commit, then as a closing trace event.
+- `on_create` and `on_destroy` commit the worktree. `morph commit` runs `git add -A` and `git commit`, so each one is a real git commit on the session's branch, named `aoe-create: <id>` or `aoe-destroy: <id>`, and it includes every uncommitted file. Remove those two lines if you do not want AoE sessions to commit for you.
+- `on_launch` and the second `on_destroy` line store a marker Run for the session start and end.
+- Every line ends in `|| true`, so a Morph failure does not fail the AoE hook.
 
-Re-running `morph setup aoe` only rewrites morph-owned lines (matched by command prefix); your own `on_launch = ["npm install"]`-style entries stay put.
+`${AOE_INSTANCE_ID}` is the session identifier that AoE sets in the hook environment.
 
-`${AOE_INSTANCE_ID}` is the per-session identifier AoE injects into hook environments — see the AoE config reference.
+## 2. Sandboxes
 
----
-
-## 2. Sandbox: bind-mount vs. baked image
-
-If you run AoE with Docker sandboxes (`[sandbox].enabled_by_default = true`), the hooks run *inside* the container — which means `morph` and `morph-mcp` need to exist in the container.
-
-`morph setup aoe` ships **two ways** to make that happen, and writes the simpler one by default.
+With Docker sandboxes the hooks run inside the container, so `morph` and `morph-mcp` must exist there. In both setups below, setup adds `MORPH_WORKSPACE` and `AOE_INSTANCE_ID` to `[sandbox].environment` so AoE forwards them into the container.
 
 ### Default: bind-mount the host binaries
-
-The default config writes:
 
 ```toml
 [sandbox]
@@ -84,13 +62,9 @@ extra_volumes = [
 ]
 ```
 
-This works with `ghcr.io/njbrake/aoe-dev-sandbox:latest` (the AoE default image) without any image build step. The downside is that you need `morph` + `morph-mcp` at exactly `/usr/local/bin/morph{,-mcp}` on the host (typical for `cargo install --path morph-cli` followed by `mv` to /usr/local/bin, or for a Homebrew install). If your binaries live elsewhere, edit the paths or switch to a baked image (next section).
+This needs no image build. The host paths are fixed: the binaries must be at `/usr/local/bin/morph` and `/usr/local/bin/morph-mcp` on the host. If they are elsewhere, edit the left side of each entry. On a macOS host the binaries are macOS builds and do not run in the Linux container; use the image below.
 
-The `environment` block makes AoE forward `MORPH_WORKSPACE` and `AOE_INSTANCE_ID` from your host shell into the sandbox so the hooks can find the morph repo and tag commits with the session id.
-
-### Alternative: bake morph into a custom sandbox image
-
-For air-gapped or repeatable deployments, build a sandbox image that bundles morph:
+### Alternative: build Morph into the sandbox image
 
 ```bash
 # From a checkout of the morph repo:
@@ -99,151 +73,59 @@ docker build \
   -f /path/to/your/repo/.agent-of-empires/Dockerfile.morph-aoe \
   -t aoe-morph:latest \
   .
+```
 
-# Then in your repo's .agent-of-empires/config.toml:
+Then set the image in `.agent-of-empires/config.toml`:
+
+```toml
 [sandbox]
 default_image = "aoe-morph:latest"
-# (and remove the morph entries from extra_volumes)
 ```
 
-`Dockerfile.morph-aoe` documents both a `COPY target/release/...` path and a `curl <release-url>` path — pick whichever fits your release workflow.
+`Dockerfile.morph-aoe` also has a commented block that downloads release binaries instead of copying a local build. Run `morph setup aoe --no-bind-mount` to leave out the `extra_volumes` entries.
 
-To suppress the default bind-mount entries entirely:
+## 3. Per-agent recording
+
+By default setup also installs recording for all three supported agents:
+
+- **Claude Code**: four hook entries in `.claude/settings.json` that run `morph capture claude-code`. No scripts and no MCP server. Setup uses the `project` scope because AoE runs agents in worktrees and containers, which see tracked files only. Commit `.claude/settings.json`.
+- **Cursor**: the same files as `morph setup cursor` ([CURSOR-SETUP.md](CURSOR-SETUP.md)).
+- **OpenCode**: the same files as `morph setup opencode` ([OPENCODE-SETUP.md](OPENCODE-SETUP.md)).
+
+A commit carries the agent sessions recorded since the previous commit, whichever agent AoE launched.
 
 ```bash
-morph setup aoe --no-bind-mount
+morph setup aoe --agent claude-code   # only one agent; repeat --agent for more
+morph setup aoe --skip-agents         # hooks, sandbox entries, Dockerfile and AGENTS.md only
 ```
 
-The morph `[sandbox].environment` entries are written either way, since they're needed regardless of how the binaries get into the container.
+`AGENTS.md` is written in every case.
 
----
-
-## 3. Per-agent recording: cursor / opencode / claude-code
-
-AoE can launch any of `claude`, `opencode`, `cursor`, `gemini`, `codex`, `copilot`, `droid`, or `mistral` per session. Out of these, Morph ships first-class recording for **Cursor CLI**, **OpenCode**, and **Claude Code**.
-
-By default `morph setup aoe` invokes all three:
-
-```text
-Per-agent setups: cursor, opencode, claude-code
-```
-
-so a session running any of those agents gets prompt/response recording in addition to the lifecycle hooks. This is equivalent to running:
-
-```bash
-morph setup cursor
-morph setup opencode
-morph setup claude-code
-```
-
-If you want only one (e.g., your team only ever uses Claude Code through AoE):
-
-```bash
-morph setup aoe --agent claude-code
-```
-
-If you don't want any per-agent recording (for example, you're running Codex CLI through AoE and there's no per-agent integration yet):
-
-```bash
-morph setup aoe --skip-agents
-```
-
-`AGENTS.md` is seeded either way, so AoE-launched agents that read `AGENTS.md` (OpenCode, Cursor CLI, Codex CLI, …) still see morph guidance.
-
----
-
-## 4. Trusting the hooks
-
-The first time you `aoe add` or `aoe ls` a repo with new hook commands, AoE prompts:
-
-```
-This repo has unreviewed hooks. Trust them?
-  on_create:
-    morph init --quiet 2>/dev/null || true
-    morph add . && morph commit -m "aoe-create: ..." ...
-  on_launch:
-    morph session record --prompt "aoe-launch ..." ...
-  on_destroy:
-    morph add . && morph commit -m "aoe-destroy: ..." ...
-    morph session record --prompt "aoe-destroy ..." ...
-[T]rust / [r]eject?
-```
-
-Type `T` once and AoE remembers the decision globally. To skip the prompt in CI:
-
-```bash
-aoe add --trust-hooks .
-```
-
-If a teammate updates `.agent-of-empires/config.toml` (including via `morph setup aoe`), AoE re-prompts — that's the trust system catching the change.
-
----
-
-## 5. Verifying it works
+## 4. Verifying
 
 After `morph setup aoe` and `aoe add .`:
 
 ```bash
-# Confirm the hooks ran on session creation:
-morph log --limit 5
-# Expect to see "aoe-create: <instance-id>" in the latest commit.
-
-# Confirm at least one session was recorded on launch:
-morph session list | head
-# Expect a recent session with prompt starting "aoe-launch instance=...".
-
-# When you tear the session down with `aoe rm`, expect another commit
-# ("aoe-destroy: ...") followed by an "aoe-destroy" Run.
+git log --oneline -3      # "aoe-create: <instance-id>" is the latest commit
+morph log -n 3            # the same commit, mirrored
+morph session list        # includes the "aoe-launch" marker run
 ```
 
-Inside an AoE session you can also call any of the morph MCP tools directly via the agent (for example, `morph_status`, `morph_record_session`, `morph_eval_gaps`). The MCP server config landed via `morph setup cursor` / `morph setup opencode` / `morph setup claude-code`, so the per-agent integration plus the AoE lifecycle hooks reinforce each other.
+`aoe rm` adds an `aoe-destroy: <id>` commit and a marker run.
 
----
+## 5. Re-running setup
 
-## 6. Re-running setup
+`morph setup aoe` is safe to re-run:
 
-`morph setup aoe` is idempotent. Running it again:
+- It rewrites only its own hook lines, sandbox environment keys and bind-mount entries. Your own `[session]`, `[worktree]`, hook commands, `default_image` and volumes stay.
+- It overwrites `Dockerfile.morph-aoe`. Copy your edits elsewhere first.
+- It leaves an `AGENTS.md` that already has the Morph section unchanged.
 
-- Rewrites only morph-owned hook lines, sandbox env keys, and bind-mount volumes (matched by content prefix).
-- Preserves anything you've added by hand: `[session]`, `[worktree]`, your own `on_launch`, your `default_image`, your `extra_volumes` for `/data:/data:ro`, etc.
-- Re-emits `Dockerfile.morph-aoe` and `AGENTS.md` deterministically; if you edited them, your changes will be overwritten — copy them somewhere else first.
-
-To preview the diff without writing:
-
-```bash
-git diff -- .agent-of-empires AGENTS.md .cursor .opencode .claude opencode.json
-```
-
----
-
-## 7. CLI reference
-
-```text
-$ morph setup aoe --help
-Install Agent of Empires (`aoe`) integration: per-repo
-`.agent-of-empires/config.toml` with morph lifecycle hooks +
-sandbox env/volume entries, a baked-image Dockerfile reference,
-AGENTS.md guidance, and (by default) per-agent recording for any
-of cursor/opencode/claude-code that AoE may launch.
-
-Usage: morph setup aoe [OPTIONS]
-
-Options:
-      --path <PATH>      [default: .]
-      --agent <AGENT>    Per-agent integrations to install. Repeatable.
-                         One of: cursor, opencode, claude-code.
-      --skip-agents      Skip per-agent delegation entirely.
-      --no-bind-mount    Don't seed [sandbox].extra_volumes with bind-mounts
-                         for the host morph binaries.
-      --no-dockerfile    Don't write `.agent-of-empires/Dockerfile.morph-aoe`.
-  -h, --help             Print help
-```
-
----
+Review what changed with `git status` and `git diff`.
 
 ## See also
 
+- [Claude Code setup](CLAUDE-CODE-SETUP.md)
 - [Cursor setup](CURSOR-SETUP.md)
 - [OpenCode setup](OPENCODE-SETUP.md)
-- [Claude Code setup](CLAUDE-CODE-SETUP.md)
-- [Agent of Empires repo-config docs](https://www.agent-of-empires.com/guides/repo-config/)
+- [AoE repo-config docs](https://www.agent-of-empires.com/guides/repo-config/)

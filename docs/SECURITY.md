@@ -1,384 +1,209 @@
-# Security & privacy
+# Security and privacy
 
-> **Morph records everything.** That is the design point —
-> reviewability, replay, attribution, prompt-as-spec, and merge-aware
-> behavioral context all depend on it (see
-> [`SESSION-TRACKING.md`](SESSION-TRACKING.md) for the why). The
-> tradeoff is that traces contain whatever happened in your agent
-> session — prompts, model responses, file contents the agent read,
-> shell stdout/stderr — and you should know that before you let any
-> of it leave your laptop.
->
-> This document is the plain answer to "is morph safe?" — what
-> morph records, what crosses the wire when, what is and isn't yet
-> built, and what to do before you share traces with a team.
+Morph records agent sessions. A recorded session contains what the
+agent was told, what it said, and what its tools read and returned.
+This document says what is recorded, where it is stored, what
+`git push` and `morph push` carry, and how to remove something.
 
----
+## What is recorded
 
-## What morph records, said plainly
+Each agent session is stored as a `Run` (metadata and pointers) and a
+`Trace` (the event log). A trace holds:
 
-When you run morph alongside an agent (Cursor, Claude Code, OpenCode,
-AoE, or anything that talks to `morph-mcp`), morph captures every
-agent session as an immutable `Run` + `Trace` pair. A typical trace
-includes:
+- The **prompts** you sent, in full.
+- The agent's **reply text**, in full.
+- Every **tool call**: tool name and input. Shell commands are tool
+  calls.
+- Every **tool result**: file contents the agent read, command output,
+  search results.
+- The **model id**, the agent version and token counts.
 
-- The **prompt** you (or the rule/hook) sent the agent — verbatim.
-- The agent's **responses** — verbatim.
-- Every **tool call** the agent made — name, arguments, return value.
-  This includes `read(<path>)` calls whose return value is *the file
-  contents the agent read*.
-- Every **file edit** — old and new contents, or a diff.
-- Every **shell command** the agent ran, plus its **stdout and
-  stderr** — verbatim, including secrets the program may have
-  leaked there.
-- The **environment** — current working directory, git branch, host
-  OS, model id, model version, tokenizer, token counts.
-- A timestamped sequence so the trace can be replayed.
+Limits of the Claude Code capture (`morph capture claude-code`):
 
-Plus on top of that, the morph commit itself stores:
+- A tool input or tool result larger than 16 KiB is cut to 16 KiB. The
+  event is marked `truncated: true` and records the original size.
+  Prompts and reply text are never cut.
+- The model's thinking blocks are never recorded. Images are not
+  recorded either.
 
-- The **file tree snapshot** that git would store (the same
-  content-addressed tree).
-- An **evaluation contract** — which pipeline ran, which suite, what
-  metrics were observed, in which environment.
-- **Evidence references** — pointers from the commit back to the
-  Run and Trace objects above.
+Truncation is a size limit, not redaction. Morph does not scan for
+secrets and does not redact. If the agent read your `.env`, the first
+16 KiB of it are in the trace. If a command printed a token, the token
+is in the trace. If you pasted production data into a prompt, it is in
+the trace.
 
-Translation: **everything the agent saw, did, or said** is recorded.
-If the agent read your `.env`, the contents of `.env` are in the
-trace. If the agent ran `aws sts get-caller-identity`, the AWS
-account id is in the trace. If you pasted production data into a
-prompt, the production data is in the trace. Morph does not redact;
-morph records.
+A Morph commit also stores a snapshot of the file tree, the metrics
+attached to it, and `evidence_refs`: the hashes of the Runs and Traces
+behind it.
 
-We are explicit about this so you can make an informed choice
-before you point morph at sensitive code.
+If something must not be recorded, do not show it to an agent that
+Morph is recording.
 
-## Where it lives, and what's in scope
-
-Inside any morph repo, the layout is:
+## Where it is stored
 
 ```
 your-project/
-  .git/                  # git's objects, refs, config
+  .git/
   .morph/
-    objects/             # commits, blobs, pipelines, eval suites
-    runs/                # one JSON per agent run (metrics + pointers)
-    traces/              # one JSON per trace (the event log)
-    prompts/             # prompts referenced from traces
-    refs/                # branches, tags
-    config.json          # repo-local config (repo_version, repo_submode, init_at_git_sha, policy, …)
-  src/
-  ...
+    objects/            # every object, by hash
+    runs/ traces/ prompts/ ...   # per-type indexes; these hold copies
+    refs/               # branches, tags, remote-tracking refs
+    config.json         # policy, submode, instance id
+    hooks/sessions/     # capture cursors: how far each transcript was read
+    hooks/logs/         # capture.log
+    forgotten/          # markers left by `morph forget`
 ```
 
-Two facts you should hold in your head about this layout:
+- `.morph/` is never tracked by git. `morph init` adds it to
+  `.git/info/exclude`.
+- `.morph/` is plain JSON and is not encrypted. Any process running as
+  you can read it, and so can anyone with a backup of the directory.
+  The agent's own transcripts have the same exposure. Use disk
+  encryption if you need encryption at rest.
+- The Claude Code hooks are written to `.claude/settings.local.json` by
+  default, which is kept out of git. `--scope project` writes them to
+  `.claude/settings.json`, which teammates receive.
 
-1. **`.morph/` is *never* tracked by git.** `morph init` adds
-   `.morph/` to `.git/info/exclude` automatically. Even if you
-   never read this doc, an unrelated teammate cloning your git
-   repo will not see your runs and traces.
-2. **`.morph/` is *not encrypted at rest*.** It's plain JSON. A
-   process running as your user can read it. Anyone with a backup
-   of your home directory can read it. We made the same call your
-   agent's on-disk transcripts already made — `~/.claude/projects/...`
-   on Claude Code, Cursor's session JSONL, OpenCode's session log,
-   AoE's per-task journals — all are unencrypted on disk by
-   default. If your threat model needs encryption at rest, use
-   FileVault / dm-crypt / a similarly hardened laptop; morph
-   inherits whatever protection your filesystem already provides.
+## What crosses the wire
 
-If you have something morph absolutely must not record, the answer
-is **don't put it in front of an agent that morph is observing.**
-Hooks and the MCP record what the agent sees; they cannot redact
-what they're not aware is sensitive.
+### `git push`: code only
 
-## What crosses the wire when
+`.morph/` is not tracked, so `git push` cannot carry runs, traces or
+prompts. A teammate's `git pull` gives them ordinary git commits.
 
-This is the most important section for teams.
-
-### `git push` — code only, never traces
+### `morph push`: opt-in, a separate remote
 
 ```
-$ git push origin main
+morph remote add team you@server:repos/project.morph
+morph push team main
 ```
 
-Pushes the git tree to your git remote (GitHub, GitLab,
-self-hosted). **`.morph/` is excluded from git tracking, so the git
-push physically cannot include runs, traces, or prompts.** Your
-teammate's `git pull` gives them an ordinary git working tree.
+No Morph remote exists until you add one. `morph push <remote>
+<branch>` sends everything reachable from the branch tip:
 
-This is the safety net: even if you ignore everything else in this
-doc, your git workflow does not leak agent state.
+- the commits and their file tree snapshots (so the remote holds the
+  code as well),
+- pipelines and eval suites,
+- every Run and Trace named in a commit's `evidence_refs`.
 
-### `morph push` — opt-in, separate channel
+A session that no commit on the branch references is not sent. There
+is no filter: a session attached to a commit on the branch goes with
+it. To keep a trace off the remote, `morph forget` it before you push.
 
-```
-$ morph remote add team /path/to/shared/morph-repo
-$ morph push team main
-```
+### `morph fetch` and `morph pull`
 
-Pushes the morph DAG (commits, pipelines, suites, **runs, traces,
-prompts**) to a *morph remote*. Morph remotes are independent from
-git remotes; they are configured separately, named separately,
-and authenticated separately. The default install does not
-configure a morph remote. Behavioral history goes nowhere unless
-you explicitly point it somewhere.
-
-When you do push, you are pushing whatever was in `.morph/runs/`
-and `.morph/traces/` for the commits in scope. Specifically:
-prompts you sent, responses you got back, file contents the agent
-read, shell stdout/stderr, and the model parameters used. **There
-is no client-side filter today.** If you don't want a trace going
-to the remote, you must remove it before push. (See "Things morph
-does not yet do" below.)
-
-### `morph fetch` / `morph pull` — symmetric
-
-A teammate running `morph fetch team` pulls the runs and traces
-you pushed. They land in their `.morph/`, addressable by hash. The
-teammate can `morph inspect show <hash>` and read your prompts,
-responses, and shell output verbatim.
-
-### Two-channel model, drawn
-
-```
-                      git remote (GitHub/GitLab)
-                               ▲       ▲
-              git push only    │       │   ordinary teammates
-              ──────────────── │       │ ────────────────────
-                     code      │       │      git pull
-                               │       │
-              ┌────────────────┴───────┴─────────────────┐
-              │                                          │
-              │  your laptop                             │
-              │  ┌────────┐  ┌──────────────────────┐    │
-              │  │  .git  │  │  .morph              │    │
-              │  └────────┘  │  objects/            │    │
-              │              │  runs/   traces/     │    │
-              │              │  prompts/            │    │
-              │              └──────────────────────┘    │
-              └─────────────────────────┬────────────────┘
-                                        │
-                                        │  morph push (opt-in)
-                                        ▼
-                              morph remote (separate)
-                              ▲          ▲
-              morph fetch     │          │   trusted teammates only
-              ─────────────── │          │ ────────────────────────
-                runs+traces   │          │   morph fetch
-```
-
-Think of git as the public commons and morph as the private
-working notebook. Sharing the notebook is intentional, not silent.
+`morph fetch <remote>` downloads every branch on the remote with the
+same closure. A teammate can then run `morph inspect show <hash>` and
+read your prompts, replies and tool output.
 
 ## Recommended team setup
 
-For a team that wants the benefits of shared traces without the
-"oops, my prompts went to the contractor" failure mode:
-
-1. **Code goes through your existing git remote.** No change.
-2. **Behavioral history goes through a *separate* morph remote**,
-   accessible only to people you'd trust to read your IDE history.
-   For most teams this means full-time staff; for some it means a
-   subset of full-time staff. Set the remote up explicitly:
-   ```
-   morph remote add team ssh://team-server/morph/repo
-   morph push team main
-   ```
-3. **Agree on what gets pushed.** If your traces routinely include
-   environment variables, customer data, or proprietary prompts,
-   either don't `morph push` automatically, or restrict the remote
-   to a small group, or use a per-feature branch you only push when
-   you've eyeballed it.
-4. **Treat the morph server like a code-search index, not like a
-   public README.** Access controls on the morph remote should be
-   at least as tight as access controls on your AWS account; the
-   trace data is at least as sensitive.
+1. Code goes through your existing git remote.
+2. Sessions go through a separate Morph remote. Give access only to
+   people you would let read your editor history.
+3. Agree on what gets pushed. If your traces often contain customer
+   data or credentials, do not push automatically.
+4. Protect the Morph remote at least as well as your secrets manager.
 
 ## `morph forget`
 
-*Introduced in v0.41.0.*
+`morph forget <hash>` permanently removes a `Run`, a `Trace` or a
+prompt `Blob` from the local store. Use it when a session captured a
+credential, a sensitive file, or data you are obliged to delete.
 
-`morph forget <hash>` is the first-class way to permanently retire
-a `Run`, `Trace`, or prompt `Blob` from your local store and
-propagate the deletion to teammates who pull from the same morph
-remote. It is the answer to "I leaked a secret into a trace; what
-do I do?"
+Forget removes one object. The text of a session is in its **Trace**.
+Forgetting only the Run leaves the Trace, and the text, in the store.
+`morph session show <run-hash>` prints the trace hash. A session
+recorded with `morph session record` also has a prompt blob that holds
+the prompt and response; forget that too.
 
-### When to use it
+What it does:
 
-- A prompt or response captured an API key, password, or other
-  credential that you don't want sitting in `.morph/`.
-- An agent's `read(<file>)` call slurped a sensitive file
-  whose contents are now in the trace.
-- A shell stdout/stderr leaked production data.
-- Compliance or DPA obligations require explicit deletion of
-  named-entity content.
+1. Deletes the object and its copies in the per-type indexes.
+2. Writes a `Tombstone` object (who, when, why) and a marker in
+   `.morph/forgotten/`. The bytes are gone; the record of the deletion
+   stays.
+3. With `--remote <name>`, reminds you to push. The next successful
+   `morph push <name> <branch>` sends the tombstone. The remote then
+   deletes its copy, and each teammate's next `morph fetch` deletes
+   theirs.
 
-### How it works
+A commit whose `evidence_refs` names a forgotten hash stays valid. The
+merge gate reads that reference as "no claim" and prints a warning.
 
-1. **Local retirement.** `morph forget <hash>` writes an
-   immutable `Tombstone` object recording the actor / reason /
-   timestamp, deletes the original `objects/<hash>.json`, scrubs
-   the per-type index entries, and writes a
-   `.morph/forgotten/<hash>.txt` marker pointing at the tombstone.
-2. **Audit trail preserved.** The tombstone is itself a
-   content-addressed object — `morph show <tombstone-hash>`
-   returns who retired what, when, and why. The original bytes are
-   gone; the *fact* of the deletion is permanent.
-3. **Remote propagation.** With `--remote <name>`, the next
-   `morph push <name> <branch>` ships the tombstone alongside any
-   normal objects. A teammate's `morph fetch <name>` automatically
-   applies the tombstone on receipt: it deletes the original
-   locally if present, scrubs the indexes, and writes the same
-   `.morph/forgotten/<hash>.txt` marker.
-4. **Merge gate is tolerant.** If a commit's `evidence_refs`
-   names a tombstoned hash, `morph merge` reads that reference as
-   "no claim" rather than a hard error and emits a one-line
-   warning. Forgetting evidence does not retroactively break
-   commits.
+What it refuses:
 
-### Refusals — what `morph forget` will not do
+- Any other kind of object (commits, trees, file blobs, pipelines, eval
+  suites, artifacts, trace rollups, annotations).
+- A hash named in a commit's `evidence_refs`, unless you pass
+  `--force`. It lists the commits first.
+- A non-interactive call without `--yes`. Interactively you type
+  `forget` to confirm. `--dry-run` shows the plan and deletes nothing.
 
-- **Forget a `Commit`, `Tree`, regular `Blob`, `Pipeline`,
-  `EvalSuite`, `Artifact`, `TraceRollup`, or `Annotation`.**
-  These all carry structural meaning the version-control DAG
-  depends on. The CLI refuses with a clear "not a forgettable
-  kind" message.
-- **Forget a hash that's named in a commit's `evidence_refs`,
-  unless `--force` is set.** The default refuses and lists the
-  referencing commits so the operator can audit the impact
-  first. `--force` opts past the check; the merge gate then
-  treats those refs as "no claim".
-- **Run non-interactively without `--yes`.** A non-TTY caller
-  must opt in to silent mode explicitly; this stops a runaway
-  script from forgetting the wrong hash. Interactive callers
-  type `forget` to confirm.
+What it does not do:
 
-### What forget still does *not* cover
+- **Reach copies already fetched.** A teammate who fetched the trace
+  keeps it until their next `morph fetch` applies the tombstone.
+  Backups and machines that never fetch again keep it.
+- **Travel over SSH.** Tombstones propagate to Morph remotes addressed
+  by filesystem path. A push to an SSH remote skips them with a
+  warning. For an SSH remote, log in to the server and run
+  `morph forget` there as well.
+- **Edit a trace.** Forget is whole-object. You cannot remove one line.
+- **Run through MCP.** It is a CLI command only.
 
-- **Already-fetched copies on other laptops.** A teammate who
-  pulled the trace before your `morph forget --remote` push still
-  has the bytes. The next `morph fetch` from the remote will
-  apply the tombstone, but **data on disk before the fetch is
-  the teammate's choice to delete**. Out-of-band ask remains the
-  honest answer for "deleted data on N already-cloned machines."
-- **Partial redaction.** `morph forget` is whole-object only.
-  You cannot edit out a single secret from a trace and keep the
-  rest — the resulting "trace" would have a different hash and
-  would be indistinguishable from a fabrication.
-- **Forgetting commits / blobs / trees / pipelines / suites /
-  artifacts / rollups / annotations.** See above.
-- **SSH transport does not yet carry tombstones.** Tombstones
-  travel through filesystem morph remotes (the common bare-repo
-  / shared-filesystem case) but the SSH remote-helper protocol
-  does not yet ship them. Until that protocol extension lands,
-  the recipe for SSH-served remotes is "ssh into the remote
-  and run `morph forget` there too." The morph-core unit tests
-  pin the local + apply-tombstone round-trip; the SSH path will
-  inherit it once the protocol upgrade ships.
-- **MCP tool.** `morph forget` is CLI-only today; an
-  `morph_forget` MCP tool is on the roadmap.
+`morph gc` is not a way to delete sessions. It removes unreachable
+commits, trees, file blobs, pipelines and artifacts, and it never
+deletes runs, traces, prompts or annotations.
 
-### Recipe — "I leaked a secret"
+### If a secret leaked into a trace
 
 ```
-# 1. find the run/trace that holds the secret:
-morph session list                   # newest sessions first; copy a hash
-morph inspect show <run-hash>        # see the prompts/tool calls/files in that run
+# 1. find the session and its trace
+morph session list
+morph session show <run-hash> --with-trace     # prints the trace hash
 
-# 2. forget it locally and queue for the team remote:
-morph forget <run-or-trace-hash> \
-    --remote team \
-    --reason "leaked db password; rotated"
+# 2. forget the trace (and the run, if you want the record gone)
+morph forget <trace-hash> --remote team --reason "leaked db password; rotated"
+morph forget <run-hash>   --remote team --reason "leaked db password; rotated"
 
-# 3. ship the tombstone:
+# 3. send the tombstones (filesystem remotes only; see above for SSH)
 morph push team main
 
-# 4. rotate the secret. (this is the only step that actually
-#    saves you — once a secret is shared, deletion alone is
-#    never enough.)
-
-# 5. teammates pull and the tombstone is applied automatically:
-#    (no action needed on their side beyond the next fetch)
-morph fetch team
+# 4. rotate the secret
 ```
 
-## Things morph does *not* yet do (everything else)
+Step 4 is the one that protects you. Once a credential has been
+shared, deleting it is not enough.
 
-The following are honest gaps. Some are queued for the next
-release line; some are roadmap for later.
+## What Morph does not do
 
-- **No client-side redaction filter on `morph push`.** Today push
-  is "send everything that's reachable from this commit". A
-  redaction-on-push hook is a roadmap item.
-- **No selective fetch.** `morph fetch team` pulls the full DAG.
-  We don't yet have "fetch only this commit, not the trace
-  attached".
-- **No encryption at rest in `.morph/`.** Same posture as every
-  agent tool's on-disk transcripts. Use disk encryption.
-- **No transport-layer guarantees other than what your remote
-  gives you.** SSH morph remotes inherit OpenSSH's security; a
-  bare-repo morph remote on a shared filesystem inherits that
-  filesystem's posture. There's no morph-specific PKI.
-- **No automatic secret scanning.** Morph does not look at the
-  trace bytes for tokens, API keys, or PII before recording or
-  pushing. Use the agent-level guardrails your IDE provides.
-- **`morph forget` SSH propagation.** Local-filesystem remotes
-  carry tombstones today; SSH-served remotes will once the
-  remote-helper protocol upgrade ships (see *`morph forget`*
-  above for the workaround).
+- No redaction or secret scanning, at record time or at push time.
+- No selective fetch. `morph fetch` downloads full branches, traces
+  included.
+- No encryption at rest.
+- No transport security of its own. An SSH remote has OpenSSH's; a
+  filesystem remote has that filesystem's permissions.
+- No tombstones over SSH.
 
-We say this loud so you don't have to figure it out by reading
-the source.
+## Before you share traces with a team
 
-## Before you share traces with a team — a checklist
+1. Is the Morph remote separate from the git remote, with tighter
+   access?
+2. Have you looked at the sessions on the commits you are about to
+   push? `morph show <commit>` lists them; `morph inspect show <hash>`
+   prints one.
+3. Do you accept that prompts, replies and tool output in those traces
+   will be on every teammate's machine after `morph fetch`?
+4. When someone leaves the project, their fetched copy stays with
+   them. `morph forget` cannot recall it.
 
-1. Have you set up a *separate* morph remote that is **not** the
-   same as your git remote?
-2. Is access to the morph remote at least as tight as access to
-   your secrets manager / cloud provider?
-3. Have you at least browsed `.morph/traces/` for the commits
-   you're about to push? `morph inspect show <run-hash>` is the
-   built-in viewer.
-4. Are you comfortable that any prompts, responses, file contents,
-   or shell output in those traces *can* end up on every teammate's
-   laptop after `morph fetch`?
-5. If a teammate later leaves the project, what's your plan for
-   their already-fetched copy of the trace data? (Today the
-   honest answer is "you can't get it back"; `morph forget`
-   makes the *future* sharing answer "tombstone propagates on
-   next fetch", but already-cloned data stays cloned.)
-
-If you can answer those, you're in good shape. If you can't,
-keep `morph push` to a private remote-of-one until you can.
-
-## If you leak a secret into a trace
-
-The recipe lives in *`morph forget`* above. In short:
-
-```
-morph forget <run-or-trace-hash> --remote team --reason "leaked db password"
-morph push team main
-# teammates fetch from the remote; the tombstone is applied
-# automatically:
-morph fetch team
-```
-
-…then **rotate the secret** — that step is the one that actually
-saves you. Once a credential is in someone else's hands (or in a
-mirror you don't control), deletion alone is never enough.
-
----
+If you cannot answer these, keep the Morph remote private to yourself.
 
 ## See also
 
-- [`SESSION-TRACKING.md`](SESSION-TRACKING.md) — why morph records
-  every agent session, why the alternatives can't deliver the same
-  contract, and the seven first-class things traces unlock.
-- [`MORPH-AND-GIT.md`](MORPH-AND-GIT.md) — how morph wraps git in
-  reference mode (the only mode since v0.40.0), and why `.morph/`
-  is excluded from git automatically.
-- [`MULTI-MACHINE.md`](MULTI-MACHINE.md) — sharing a morph repo
-  across machines: bare server, SSH transport, push/pull/sync.
+- [`SESSION-TRACKING.md`](SESSION-TRACKING.md): what a session is and
+  how it reaches a commit.
+- [`MORPH-AND-GIT.md`](MORPH-AND-GIT.md): how Morph runs alongside git.
+- [`MULTI-MACHINE.md`](MULTI-MACHINE.md): Morph remotes, push, fetch,
+  sync.

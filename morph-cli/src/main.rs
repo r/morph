@@ -415,10 +415,11 @@ fn do_session_import(
         })
         .collect();
     let refs: Vec<_> = artifact_paths.iter().map(|p| p.as_path()).collect();
-    println!(
-        "{}",
-        morph_core::record_run(&store, &full_run, trace_opt.as_deref(), &refs)?
-    );
+    let hash = morph_core::record_run(&store, &full_run, trace_opt.as_deref(), &refs)?;
+    // Hook scripts (Cursor) record through this path: queue the
+    // session so the next commit carries it.
+    morph_core::capture::append_pending_session(&repo_root.join(".morph"), &hash)?;
+    println!("{}", hash);
     Ok(())
 }
 
@@ -510,7 +511,7 @@ fn do_session_record(
     model_name: Option<String>,
     agent_id: Option<String>,
 ) -> anyhow::Result<()> {
-    let (_repo_root, store) = get_store(verbose)?;
+    let (repo_root, store) = get_store(verbose)?;
     let hash = if let Some(ref json) = messages {
         let msgs: Vec<morph_core::ConversationMessage> = serde_json::from_str(json)
             .map_err(|e| anyhow::anyhow!("invalid --messages JSON: {}", e))?;
@@ -524,6 +525,9 @@ fn do_session_record(
             agent_id.as_deref(),
         )?
     };
+    // Recording plugins (OpenCode) use this path: queue the session so
+    // the next commit carries it.
+    morph_core::capture::append_pending_session(&repo_root.join(".morph"), &hash)?;
     println!("{}", hash);
     Ok(())
 }
@@ -1169,9 +1173,13 @@ fn run_reference_commit(
         }
         if let Some(contributors) = &commit_contributors {
             let merged = new_commit.contributors.get_or_insert_with(Vec::new);
+            // The same agent can arrive twice: queued by its recording
+            // hook (role `agent`) and named by `--from-run`. The
+            // explicit run states the more specific role, so it wins.
             for c in contributors {
-                if !merged.iter().any(|m| m.id == c.id) {
-                    merged.push(c.clone());
+                match merged.iter_mut().find(|m| m.id == c.id) {
+                    Some(existing) => existing.role = c.role.clone(),
+                    None => merged.push(c.clone()),
                 }
             }
         }

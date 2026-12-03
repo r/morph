@@ -1,36 +1,25 @@
 ---
-description: "Include evaluation metrics when committing to Morph so commits become behavioral certificates"
+description: "How to commit in a project that uses Morph."
 globs: ["**/*"]
 alwaysApply: true
 ---
 
-# Behavioral Commits
+# Committing in a Morph project
 
-When committing to Morph, include metrics from recent test/eval runs. A Morph commit is not just a snapshot — it is a certified behavioral claim.
+Morph runs beside git. Git stays the source of truth for code.
 
-## When committing via MCP
+- **Commit with git, as usual.** `git add` and `git commit` work as they
+  always did. A hook mirrors the commit into Morph and attaches the agent
+  sessions that led to it.
+- **Do not commit through the MCP write tools.** `morph_commit`,
+  `morph_stage`, `morph_branch`, `morph_checkout` and `morph_merge` do not
+  run git, so they leave git and Morph out of step.
+- **To attach test results, use the `morph` command line:**
 
-Call `morph_commit` with the `metrics` parameter set to a JSON object of metric name/value pairs from the most recent test run. Example:
+  ```bash
+  morph commit -m "message" --metrics '{"tests_passed": 42, "tests_total": 42}'
+  ```
 
-```json
-{"tests_passed": 42, "tests_total": 42, "pass_rate": 1.0}
-```
-
-If an eval suite has been recorded (check `.morph/evals/`), pass its hash as `eval_suite`.
-
-## When committing via CLI
-
-```
-morph commit -m "message" --metrics '{"tests_passed": 42, "pass_rate": 1.0}'
-```
-
-## What to include
-
-- **tests_passed / tests_total / pass_rate** — basic correctness.
-- **build_time_secs** — if available, tracks build performance.
-- **coverage_pct** — if a coverage tool is configured.
-- **Any domain-specific metric** relevant to the change.
-
-## Why this matters
-
-A commit with metrics enables Morph's behavioral merge gating. When merging, the merged program must be at least as good as both parents on every metric. Commits without metrics bypass this protection — so always include them when evidence is available.
+  `morph commit` runs `git add -A` and `git commit` for you. Do this when
+  the user asks for test evidence, or when `morph policy show` lists
+  `required_metrics`.

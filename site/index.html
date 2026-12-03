@@ -107,9 +107,9 @@ $ morph inspect recent                <span class="c"># read the sessions back</
   <ul>
     <li><strong>Test evidence on a commit.</strong> <code>morph commit</code> runs
       the test command you configure and attaches the result.</li>
-    <li><strong>A merge gate.</strong> <code>morph merge</code> can refuse a merge
-      whose test metrics are worse than either parent's. This is the least
-      finished part.</li>
+    <li><strong>A merge gate, in outline.</strong> <code>morph merge</code> can
+      compare test metrics across a merge. It does not reliably block a
+      regression yet.</li>
     <li><strong>A separate remote.</strong> Sessions stay on your machine until
       you <code>morph push</code> them somewhere you chose.</li>
   </ul>

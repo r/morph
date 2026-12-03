@@ -1,92 +1,66 @@
 # Running Morph alongside Git
 
-## What Morph actually tracks
+Morph does not replace Git. It runs in the same working directory as
+your git repository, mirrors each git commit into its own store, and
+keeps what git has no place for: agent sessions, test metrics, and the
+links from a commit to the evidence behind it.
 
-Morph is not a replacement for Git. Morph **wraps** Git: it runs in
-the same working directory as your existing git repo, mirrors every
-git commit into its own behavioral DAG, and adds the layer git can't
-represent — runs, traces, prompts, evaluation contracts, evidence.
+Git stays the source of truth for code. Morph records how the code got
+there and what was measured about it:
 
-A Morph commit is a git commit plus everything else: a tree hash plus
-a pipeline, an evaluation contract (which tests ran, what scores were
-achieved), environment constraints, and evidence references to the
-runs and traces that back up the claim. The file tree is the same
-content-addressed snapshot git would see; the behavioral record on
-top is what git cannot represent.
+1. **The code**: a file tree snapshot per commit, mirrored from git.
+2. **The process**: runs and traces of the agent sessions that produced
+   the commit (prompts, responses, tool calls, file reads and edits).
+3. **The outcome**: test and evaluation metrics attached to the commit.
 
-So Morph tracks three layers:
+## How the two fit together
 
-1. **The codebase** — file tree snapshots, mirrored from git.
-2. **The process** — runs and traces recording how the code got
-   there (prompts, tool calls, file edits, shell stdout/stderr,
-   model + token usage).
-3. **The outcome** — evaluation scores certifying that it works.
+- `.morph/` sits next to `.git/` and is never tracked by git.
+  `morph init` adds it to `.git/info/exclude`.
+- `morph init` installs git hooks. A plain `git commit` is mirrored into
+  Morph by the post-commit hook. Details:
+  [`reference-mode.md`](reference-mode.md).
+- Teammates who pull from your git remote see ordinary git commits.
+  Sessions and metrics travel only through a separate Morph remote that
+  you set up yourself (see "Sharing behavioral history").
+- History older than `morph init` stays in git. The first commit after
+  init mirrors the commit init was bound to, plus the new one.
 
-Morph does not aspire to replace git. Git is the source-of-truth for
-code; Morph is the source-of-truth for *why* the code looks the way
-it does.
-
-## Reference mode (the only mode)
-
-Since v0.40.0, Morph runs in **reference mode** unconditionally.
-There is no "standalone mode" any more, and `.morph/` is **never
-checked into git**.
-
-What this means concretely:
-
-- Every `.morph/` directory in the world sits next to a `.git/` and
-  is automatically added to `.git/info/exclude` by `morph init`.
-- Teammates pulling from your git remote see ordinary git commits
-  and a clean working tree. They do not see your prompts, traces,
-  or runs unless they pull from a **morph remote** (a separate,
-  opt-in channel — see "Sharing behavioral history" below).
-- `morph commit` is a behavioral wrapper around `git commit`: it
-  runs `git add -A`, performs the underlying git commit (with
-  `--allow-empty --allow-empty-message` so empty behavioral
-  checkpoints are legal), and records the metrics / evidence /
-  contributors that justify the change.
-- `morph branch` and `morph checkout` mirror to git, so the git
-  working tree and the morph view of "current branch" never drift.
+This arrangement is called reference mode. It has been the only mode
+since v0.40.0.
 
 ## Day one
 
-You need a git repo. If you don't have one yet, `morph init` will
-prompt you:
+`morph init` needs a git repository. Without one it asks:
 
 ```
 $ morph init
 morph requires a git repository here. Run `git init` for you? [y/N]
 ```
 
-Pressing Enter (or running non-interactively) exits non-zero with
-the recipe `not a git repository at <path>; run \`git init\` first
-or pass \`--git-init\` to morph init.`. For scripted setups:
+Answering no, or running non-interactively, exits non-zero. For scripts:
 
-- `morph init --git-init` — always run `git init` first, then
-  initialize morph.
-- `morph init --no-git-init` — never prompt, never init git; fail
-  fast if `.git/` is missing.
+- `morph init --git-init` runs `git init` first, without asking.
+- `morph init --no-git-init` never asks and fails if `.git/` is missing.
 
-Once initialized, your directory looks like this:
+When the project has a `.claude/` directory or a `CLAUDE.md`,
+`morph init` also sets up Claude Code session capture
+(`--no-agent-capture` skips it). For other agents, run
+`morph setup cursor` or `morph setup opencode`.
 
 ```
 your-project/
-  .git/           # git's objects, refs, config
-  .morph/         # morph's objects, refs, config, runs, traces
-  .gitignore
-  src/            # your code — shared working tree
+  .git/         # git's objects, refs, config
+  .morph/       # Morph's objects, refs, config; excluded from git
+  .morphignore  # optional: Morph-only ignore rules, .gitignore syntax
+  src/          # your code, one shared working tree
 ```
-
-`.morph/` is excluded from git automatically; you don't need to
-touch `.gitignore`.
 
 ## Daily workflow
 
 ### The default: keep using git
 
-You do not have to run a Morph command to get a record. After
-`morph init` (and `morph setup claude-code`, which init runs for you
-when the project already uses Claude Code):
+You do not have to run a Morph command to get a record.
 
 ```bash
 # you and your agent write code, then:
@@ -105,108 +79,98 @@ morph status       # Agent sessions: 2 recorded since the last commit
 morph show HEAD    # evidence_refs: the sessions behind this commit
 ```
 
-Three rules keep this honest:
+Three rules apply:
 
 - Only a commit you make in this working tree takes the waiting
   sessions. A pull or a merge of other people's commits does not.
 - A session that never gets a commit stays in the store. `morph gc`
   does not remove recorded sessions; `morph forget` does.
 - The mirror carries no test metrics. `morph status` reports that as an
-  evidence gap. Close it with `morph commit` (below) or `morph certify`
-  when you want the behavioral layer.
+  evidence gap. Close it with `morph commit` (below) or `morph certify`.
 
 ### When you want test evidence on the commit
 
-You don't do everything twice. Tell Morph what your test suite is
-once:
+Tell Morph once what your test suite is:
 
 ```bash
 morph config commit.test_command "cargo test --workspace"
 ```
 
-After that, the common path is one command:
+Then commit through Morph:
 
 ```bash
-# you write code (or an agent does), then:
 morph commit -m "add retry logic to auth service"
 # running configured test command: cargo test --workspace
 # attaching evidence from run a3f2c…: pass_rate=1, tests_passed=42, tests_total=42
 git push origin main
 ```
 
-Behind the scenes `morph commit` runs your configured suite, parses
-the metrics, then does the `git add -A` and `git commit` for you and
-mirrors a behavioral commit on top of the git commit it just
-produced. Both worlds stay in sync without you having to keep two
-commit messages aligned. If a test fails, the commit is aborted —
-Morph treats a red suite as evidence the code is not in a committable
-state. Pass `--no-test` to skip the auto-run for a specific commit
-(e.g. a quick chore) and `--rerun` to force a fresh run when the
-breadcrumb is stale.
+`morph commit` runs the suite, parses the metrics, runs `git add -A`
+and `git commit`, and records a Morph commit that carries the metrics.
+If the test command exits non-zero, nothing is committed. `--no-test`
+skips the test run for one commit. `--rerun` forces a fresh run when a
+recent result would otherwise be reused.
 
-`morph commit` also carries the waiting agent sessions, exactly as a
-plain `git commit` does.
+`morph commit` also carries the waiting agent sessions, as a plain
+`git commit` does. Two differences from `git commit`: it always passes
+`--allow-empty` to git, and it sets the git author from Morph's
+identity (`--author`, `MORPH_AUTHOR_NAME`/`MORPH_AUTHOR_EMAIL`, then
+`morph config user.name`/`user.email`).
 
-### Branching
+If your agent has the `morph-mcp` server, do not commit through its
+write tools. `morph_commit` creates a Morph commit with no git commit
+behind it. Commit with `git commit` or the `morph commit` CLI.
+
+### Branching and merging
+
+Use git. The hooks keep Morph's branch and HEAD in step.
+
+`morph branch`, `morph checkout` and `morph merge` also work and drive
+git for you. `morph merge` adds a metrics comparison between the two
+parents before it runs `git merge`; see [`MERGE.md`](MERGE.md). This
+merge gate is the least finished part of Morph. After `morph init` the
+policy is relaxed and metrics are optional.
+
+## Sharing behavioral history
+
+Code goes through your git remote. Sessions and metrics go through a
+Morph remote, which you configure separately:
 
 ```bash
-morph branch feature/new-retrieval
-morph checkout feature/new-retrieval
-```
-
-These commands drive both Morph's refs and the underlying git
-branch / checkout, so the git working tree always matches the
-branch you think you're on. Same for `morph merge`.
-
-## Sharing behavioral history (opt-in)
-
-Code goes through your **git remote** (GitHub, GitLab, etc.), as
-always. Behavioral history goes through a separate **morph remote**.
-Both channels are intentional choices the team makes; neither one
-is silent.
-
-```bash
-morph remote add team /path/to/shared/morph-repo
+morph remote add team you@server:repos/project.morph
 morph push team main
 morph fetch team
 ```
 
-This separation exists so the team can have different access
-policies on each — e.g. the git remote may be open to contractors
-while the morph remote is restricted to full-time staff. The
-sharing model and the privacy implications are written up in detail
-in [`SECURITY.md`](SECURITY.md), including the `morph forget`
-flow that lands tombstones on every configured morph remote.
+Nothing is pushed until you do this. The two remotes can have different
+access rules. Read [`SECURITY.md`](SECURITY.md) before the first push,
+and [`MULTI-MACHINE.md`](MULTI-MACHINE.md) for the setup and the order
+of `morph sync` and `git pull`.
 
 ## Reference
 
-### Directory layout
+### Upgrading a pre-0.40 repository
 
-```
-your-project/
-  .git/         # git's objects, refs, config
-  .morph/       # morph's objects, refs, config, runs, traces
-                # — auto-excluded from git via .git/info/exclude
-  .gitignore    # git ignore rules
-  .morphignore  # optional: morph-only ignore rules (same syntax)
-  src/          # shared working tree
-```
-
-`.morph/` is **never** tracked by git. If you have an old
-Standalone-mode repo where `.morph/` was checked in, run
-`morph upgrade` and then:
+Before v0.40 a repository could track `.morph/` in git. `morph upgrade`
+migrates such a repository, adds `.morph/` to `.git/info/exclude` and
+installs the hooks. Then stop tracking the directory:
 
 ```bash
 git rm -r --cached .morph
 git commit -m "stop tracking .morph/"
 ```
 
-### CI integration
+### CI
 
-In CI, clone the git repo as usual, then use Morph for behavioral
-gating against the freshly produced metrics:
+Clone the git repository as usual. A fresh clone has no `.morph/`, so
+create one and mirror HEAD, then attach the metrics your CI produced
+and check them against the policy:
 
 ```yaml
+- name: Set up morph
+  run: morph init --no-agent-capture && morph reference-sync
+
+
 - name: Run tests
   run: cargo test --workspace 2>&1 | tee test-output.txt
 
@@ -223,24 +187,21 @@ gating against the freshly produced metrics:
   run: morph gate
 ```
 
-Both `certify` and `gate` support `--json` for machine-readable
-output. Gate exit code `0` = pass, `1` = fail.
-
-If your CI also pushes behavioral history to a team morph remote,
-add `morph push team main` after `morph certify`.
+`certify` and `gate` accept `--json`. `morph gate` exits `0` on pass
+and `1` on fail. To publish the result, add `morph push team main`
+after `morph certify`.
 
 ### Policy
 
 ```bash
-morph policy set policy.json    # set behavioral policy
-morph policy show               # inspect current policy
+morph policy show               # current policy
+morph policy init               # require tests_total and tests_passed
+morph policy set policy.json    # replace the policy from a file
 ```
 
-### Hosted service
+### Browsing
 
 ```bash
-morph serve                     # browse morph state in a browser
+morph visualize                 # browse this repository in a browser
+morph serve                     # the same service for several repositories
 ```
-
-Complements git hosting (GitHub, GitLab) — a behavioral evidence
-dashboard alongside your code review tool.

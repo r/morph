@@ -208,3 +208,35 @@
     - morph: [status]
       stdout_contains:
         - "drift:           up to date"
+
+# ── every recording path feeds the next commit ────────────────────────
+#
+# Cursor's hooks record through `morph session import`, the OpenCode
+# plugin through `morph session record`. Those sessions reach the next
+# git commit the same way Claude Code's do.
+
+- name: session_record_is_attached_to_the_next_git_commit
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && git commit --allow-empty -q -m first"
+    - morph: [init, "${repo}"]
+    - shell: "morph session record --prompt 'add a file' --response 'done' --agent-id opencode --model-name m1 > .git/run_hash.txt"
+    - morph: [status]
+      stdout_contains:
+        - "Agent sessions: 1 recorded since the last commit"
+    - shell: "echo hi > a.txt && git add a.txt && git commit -q -m 'add a'"
+    - morph: [show, HEAD]
+      stdout_contains:
+        - '"evidence_refs"'
+        - '"id": "opencode"'
+    - shell: "morph show HEAD | grep -q \"$(cat .git/run_hash.txt)\""
+
+- name: eval_runs_are_not_queued_as_agent_sessions
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && git commit --allow-empty -q -m first"
+    - morph: [init, "${repo}"]
+    - shell: "morph eval run -- true >/dev/null 2>&1 || true"
+    - morph: [status]
+      stdout_not_contains:
+        - "Agent sessions:"
