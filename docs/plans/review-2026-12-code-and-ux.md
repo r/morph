@@ -231,7 +231,7 @@ marked "plausible".
       breadcrumb that the next `morph commit` may reuse as fresh
       (seen once, not isolated).
     - `write_agents_md` skips an `AGENTS.md` that already has a Morph
-      section, so a project set up before 0.49.2 keeps the old agent
+      section, so a project set up before 0.50 keeps the old agent
       instructions.
 
 ### Efficiency

@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "morph-cli"
-version = "0.49.1"
+version = "0.50.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "morph-core"
-version = "0.49.1"
+version = "0.50.0"
 dependencies = [
  "base64",
  "chrono",
@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "morph-e2e"
-version = "0.49.1"
+version = "0.50.0"
 dependencies = [
  "assert_cmd",
  "cucumber",
@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "morph-mcp"
-version = "0.49.1"
+version = "0.50.0"
 dependencies = [
  "morph-core",
  "rmcp",
@@ -1151,7 +1151,7 @@ dependencies = [
 
 [[package]]
 name = "morph-serve"
-version = "0.49.1"
+version = "0.50.0"
 dependencies = [
  "axum",
  "http-body-util",

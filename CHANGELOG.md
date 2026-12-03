@@ -15,6 +15,12 @@ metrics — see `.cursor/rules/behavioral-commits.mdc`.
 
 ## [Unreleased]
 
+## [0.50.0] — 2026-12-03
+
+Every agent's sessions now reach the next commit, the instructions
+Morph installs stop mandating eval-first development, and the docs and
+website were rewritten around running beside git.
+
 ### Added
 
 - **Cursor and OpenCode sessions reach the next commit too.** Sessions
@@ -1858,7 +1864,8 @@ Three coordinated changes to repo setup, adoption, and migration.
 - 15 new YAML acceptance spec cases in the default eval suite:
   `init_at_latest:*` ×4, `init_in_git_dir:*` ×6, `upgrade:*` ×5.
 
-[Unreleased]: https://github.com/r/morph/compare/v0.49.1...HEAD
+[Unreleased]: https://github.com/r/morph/compare/v0.50.0...HEAD
+[0.50.0]: https://github.com/r/morph/compare/v0.49.1...v0.50.0
 [0.49.1]: https://github.com/r/morph/compare/v0.49.0...v0.49.1
 [0.49.0]: https://github.com/r/morph/compare/v0.48.3...v0.49.0
 [0.48.3]: https://github.com/r/morph/compare/v0.48.2...v0.48.3
