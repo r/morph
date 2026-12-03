@@ -229,11 +229,13 @@ fn remove_legacy(claude_dir: &Path) -> anyhow::Result<Vec<String>> {
                 }
             }
             if let Some(Value::Object(servers)) = root.get_mut("mcpServers") {
+                // 0.48.2 and later wrote an absolute path to the binary.
                 let ours = servers
                     .get("morph")
                     .and_then(|s| s.get("command"))
                     .and_then(|c| c.as_str())
-                    == Some("morph-mcp");
+                    .and_then(|c| Path::new(c).file_stem())
+                    .is_some_and(|stem| stem == "morph-mcp");
                 if ours {
                     servers.remove("morph");
                     dropped.push(format!(".claude/{name}: mcpServers.morph"));
@@ -509,7 +511,7 @@ mod tests {
             claude.join("settings.json"),
             r#"{
               "mcpServers": {
-                "morph": {"command": "morph-mcp", "args": [], "env": {"MORPH_WORKSPACE": "/x"}},
+                "morph": {"command": "/opt/homebrew/bin/morph-mcp", "args": [], "env": {"MORPH_WORKSPACE": "/x"}},
                 "other": {"command": "other-mcp"}
               },
               "hooks": {
