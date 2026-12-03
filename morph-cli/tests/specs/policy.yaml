@@ -36,3 +36,23 @@
   steps:
     - morph: [policy, show]
       stdout_contains: "required_metrics"
+
+# `morph init` recommends `morph policy init` to tighten the gate. It
+# must change the required metrics only: the `git-hook` exemption that
+# `morph init` wrote is what lets `morph gate` pass a freshly mirrored
+# git commit.
+- name: policy_init_keeps_the_git_hook_exemption_and_other_settings
+  init: false
+  files:
+    policy.json: '{"exempt_origins":["git-hook"],"merge_policy":"none","push_gated_branches":["main"]}'
+  steps:
+    - morph: [init, --git-init, "${repo}"]
+    - morph: [policy, set, policy.json]
+    - morph: [policy, init]
+      stdout_contains: "required_metrics=[tests_total, tests_passed]"
+    - morph: [policy, show]
+      stdout_contains:
+        - "git-hook"
+        - "tests_total"
+        - '"merge_policy": "none"'
+        - '"push_gated_branches"'

@@ -82,6 +82,41 @@ touch `.gitignore`.
 
 ## Daily workflow
 
+### The default: keep using git
+
+You do not have to run a Morph command to get a record. After
+`morph init` (and `morph setup claude-code`, which init runs for you
+when the project already uses Claude Code):
+
+```bash
+# you and your agent write code, then:
+git commit -am "add retry logic to auth service"
+git push origin main
+```
+
+The post-commit hook mirrors the git commit into Morph. It also
+attaches the agent sessions recorded since the previous commit: their
+Runs and Traces become the commit's `evidence_refs`, and the agent
+becomes a contributor. It works the same when the agent runs
+`git commit` itself.
+
+```bash
+morph status       # Agent sessions: 2 recorded since the last commit
+morph show HEAD    # evidence_refs: the sessions behind this commit
+```
+
+Three rules keep this honest:
+
+- Only a commit you make in this working tree takes the waiting
+  sessions. A pull or a merge of other people's commits does not.
+- A session that never gets a commit stays in the store. `morph gc`
+  does not remove recorded sessions; `morph forget` does.
+- The mirror carries no test metrics. `morph status` reports that as an
+  evidence gap. Close it with `morph commit` (below) or `morph certify`
+  when you want the behavioral layer.
+
+### When you want test evidence on the commit
+
 You don't do everything twice. Tell Morph what your test suite is
 once:
 
@@ -109,11 +144,8 @@ state. Pass `--no-test` to skip the auto-run for a specific commit
 (e.g. a quick chore) and `--rerun` to force a fresh run when the
 breadcrumb is stale.
 
-If you want to make a pure git commit (no behavioral evidence,
-e.g. for a quick chore), `git commit` directly still works — the
-git post-commit hook will mirror it into Morph as a commit with
-empty metrics. `morph status` will surface that as a metrics gap
-the next time you check.
+`morph commit` also carries the waiting agent sessions, exactly as a
+plain `git commit` does.
 
 ### Branching
 

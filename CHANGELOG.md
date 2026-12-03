@@ -16,6 +16,128 @@ metrics — see `.cursor/rules/behavioral-commits.mdc`.
 
 ## [Unreleased]
 
+Agent sessions are now captured as a side effect of using git, and a
+code sweep fixed several data-loss and security defects. No on-disk
+format change. The version is not bumped yet: on `main` a version bump
+cuts a release.
+
+### Added
+
+- **`morph capture claude-code`**: a native hook entry point. It reads
+  a Claude Code hook payload on stdin and records the unread part of
+  the session transcript as a `Run` + `Trace`. It replaces the two
+  Python-in-bash hook scripts. Capture is incremental (a per-session
+  byte cursor under `.morph/hooks/sessions/`), silent, and never fails
+  the agent; failures go to `.morph/hooks/logs/capture.log`.
+- **Sessions ride on git commits.** Sessions recorded since the last
+  commit wait in `.morph/PENDING_SESSIONS`. A plain `git commit` (the
+  post-commit mirror) or a `morph commit` attaches them to the new
+  commit as `evidence_refs` plus a `contributors` entry. A commit made
+  in the middle of an agent turn first reads the unread tail of every
+  known session, so it still carries the conversation behind it.
+- **`morph setup claude-code --scope local|project|user`** and
+  **`--mcp`**. The default scope is `local`
+  (`.claude/settings.local.json`, added to `.git/info/exclude`), so
+  teammates who do not use Morph see no change. `user` scope records
+  in every project that has a `.morph/`.
+- **`morph init` turns capture on** when the project already has a
+  `.claude/` directory or a `CLAUDE.md`. `--no-agent-capture` skips it.
+- **`morph status`** shows `Agent sessions: N recorded since the last
+  commit`; `status --json` gains `agent_sessions.pending`.
+- `morph_core::capture` (agent-neutral cursor, journal and segment
+  recording; `capture::claude_code` for the transcript format),
+  `sync_to_head_with` + `SyncOpts`, `path_spellings`,
+  `FsStore::list_prompt_blobs`.
+
+### Changed
+
+- **`morph setup claude-code` installs hooks only.** It no longer
+  writes `.claude/hooks/*.sh` or an `mcpServers` key into
+  `.claude/settings.json`; Claude Code reads project MCP servers from
+  `.mcp.json` and never read that key. A re-run removes what older
+  releases installed. `morph setup aoe` uses the `project` scope.
+- **`morph gc` keeps recorded evidence.** Runs, traces, trace rollups,
+  annotations, tombstones, eval suites, prompts, and blobs named by the
+  staging index or a stash are now roots. Only `morph forget` removes a
+  recorded session. gc still collects orphaned commits, trees, file
+  blobs, pipelines and artifacts, and now removes their type-index
+  entries too.
+- Passive git hook stubs call `morph hook ...` without `exec`. Run
+  `morph install-hooks` to refresh the stubs in an existing repo.
+- **History older than `morph init` stays in git.** The first `git
+  commit` after init mirrors the commit init was bound to plus the new
+  one, the same bound `reference-sync --backfill` always used. It used
+  to mirror every ancestor with a full tree snapshot: 5.07 s and a
+  44 MB `.morph/` on a 156-commit repository, now 0.28 s and 4.3 MB.
+- `morph status` no longer counts pre-init history as drift, so a fresh
+  `morph init` reports `drift: up to date` instead of `N unmirrored git
+  commits`.
+- Morph's ignore rules include `.git/info/exclude`, so `morph status`
+  agrees with `git status` about clone-local excludes (including
+  `.claude/settings.local.json`). `.morphignore` can still re-include.
+
+### Fixed
+
+- **Claude Code traces were wrong in four ways.** The old Stop script
+  labeled every prompt as `assistant`, recorded Claude Code's
+  bookkeeping entries as conversation, classified `Edit`/`Write` as
+  generic tool calls with an empty path, and recorded the model as
+  `unknown`. It also re-read the whole transcript every turn, so each
+  `Run` repeated the conversation so far, and it never recorded a turn
+  the user interrupted.
+- **`morph gc` hid every recorded session on current repos.** It opened
+  a 0.5 store with the legacy layout, saw no objects, and emptied the
+  `runs/`, `traces/`, `prompts/` and `evals/` indexes.
+  `FsStore::from_store_version` is now the one place that maps a store
+  version to a backend.
+- **Path traversal through ref names.** A ref name with `..`, an
+  absolute path, or an empty component could read or overwrite files
+  outside `refs/`, from the CLI (`morph branch ../../config.json`), a
+  fetched branch name, or a `remote-helper` request.
+- **Path traversal through tree entries.** A fetched tree could write
+  outside the working directory, or into `.git/hooks/`, on clone,
+  checkout or merge.
+- **ssh option injection.** `morph clone 'ssh://-oProxyCommand=.../x'`
+  ran a local command. A user or host that starts with `-` is no
+  longer an ssh URL.
+- **`morph serve` allowed every web origin.** Any page the user opened
+  could read recorded prompts and traces from `127.0.0.1`. The CORS
+  layer is removed; the UI is same-origin.
+- **`morph forget <prompt>` left the prompt text on disk** in the
+  `prompts/` index. A failed delete now fails the forget instead of
+  recording a tombstone for bytes that are still there.
+- **A commit on a detached git HEAD moved a branch ref** to a commit
+  that branch does not contain. Morph's HEAD now detaches instead.
+- **A merge with a binary conflict emptied the file.** `git
+  merge-file` exits 255 on binary input; that was read as 255
+  conflicts with empty content. Binary conflicts now keep our side.
+- **`morph policy init` erased `exempt_origins`**, `thresholds`,
+  `directions`, `merge_policy` and `push_gated_branches`. After it,
+  `morph gate` failed every mirrored git commit.
+- **`morph certify --json` exited 0 on a failed certification.**
+- **A git hook stub could fail `git checkout`** when `morph` was
+  missing or errored.
+- **Tool results were paired with the wrong tool call** in `morph
+  inspect` and exported eval cases when an agent ran tools in parallel.
+  Pairing now uses `call_id`.
+- **Mixed-authorship attribution blamed the human** for a file the
+  agent changed with an in-place edit (`human_edits: no-trace-record`).
+- `morph serve` panicked on a prompt with a multi-byte character at
+  byte 24 of its first line.
+
+### Removed
+
+- `claude-code/` and `morph-cli/assets/claude-code/` (the hook
+  scripts), the unused `anyhow` dependency of `morph-mcp`, and the
+  `tower-http` dependency of `morph-serve`.
+
+### Tests
+
+- The suite is hermetic again: specs no longer write to fixed `/tmp`
+  paths, and `morph-e2e` finds the `morph` binary without the
+  deprecated `assert_cmd::Command::cargo_bin`, which fails under
+  cargo's new build-directory layout.
+
 ## [0.48.1] — 2026-05-02
 
 Senior-engineer cleanup pass — small reliability + readability

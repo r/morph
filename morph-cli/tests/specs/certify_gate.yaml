@@ -153,3 +153,18 @@
       stdout_contains:
         - "passed"
         - "true"
+
+# A CI step that reads the JSON must still go red on a failed
+# certification: the exit code is the same in both output modes.
+- name: certify_json_exits_nonzero_when_certification_fails
+  files:
+    a.txt: "hello"
+    policy.json: '{"required_metrics":["acc","f1"]}'
+    metrics.json: '{"acc": 0.95}'
+  steps:
+    - morph: [policy, set, policy.json]
+    - morph: [add, a.txt]
+    - morph: [commit, -m, "initial", --allow-empty-metrics]
+    - morph: [certify, --metrics-file, metrics.json, --json]
+      expect_exit: 1
+      stdout_contains: '"passed": false'

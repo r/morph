@@ -122,11 +122,11 @@
       path: opencode.json
     - kind: file_exists
       path: .opencode/plugins/morph-record.ts
-    # Claude Code delegate: settings + hooks land under .claude/.
-    - kind: file_exists
+    # Claude Code delegate: capture hooks in the shared settings file
+    # (AoE runs agents in worktrees, which see tracked files only).
+    - kind: file_contains
       path: .claude/settings.json
-    - kind: file_exists
-      path: .claude/hooks/morph-record-prompt.sh
+      contents: "morph capture claude-code"
 
 - name: setup_aoe_skip_agents_does_not_delegate
   init: false

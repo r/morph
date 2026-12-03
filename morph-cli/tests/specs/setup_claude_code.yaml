@@ -1,97 +1,87 @@
-# Acceptance cases for `morph setup claude-code`.
+# Acceptance cases for `morph setup claude-code` and for the capture
+# setup that `morph init` does on its own.
 #
-# Mirrors the OpenCode + Cursor setup flows: drop the agent's settings file
-# (`.claude/settings.json`) into the project pre-wired with the morph MCP
-# server and the UserPromptSubmit/Stop recording hooks, and ship the hook
-# scripts under `.claude/hooks/`. Idempotent and merges into existing
-# configuration without clobbering user state.
+# Contract:
+#  - Setup installs lifecycle hooks that run `morph capture claude-code`
+#    and nothing else: no hook scripts, no MCP server unless `--mcp`.
+#  - The default scope is `local` (`.claude/settings.local.json`),
+#    which is also excluded from git, so a teammate who does not use
+#    morph sees no change. `--scope project` writes the shared file.
+#  - Idempotent; the user's own settings and hooks are kept.
+#  - A re-run removes what releases before 0.49 installed.
+#  - `morph init` turns capture on by itself when the project already
+#    uses Claude Code (a `.claude/` directory or a `CLAUDE.md`).
 
-- name: setup_claude_code_creates_settings_json
+- name: setup_claude_code_installs_local_capture_hooks_only
   init: false
   steps:
     - morph: [init, --git-init, "${repo}"]
     - morph: [setup, claude-code, --path, "${repo}"]
-      stdout_contains: "Claude Code integration installed"
+      stdout_contains:
+        - "Claude Code sessions are now recorded."
+        - "settings.local.json"
+        - "kept out of git"
+    # Git does not see the file.
+    - shell: "test -z \"$(git status --porcelain)\""
   assert:
-    - kind: file_exists
+    - kind: file_contains
+      path: .claude/settings.local.json
+      contents: "morph capture claude-code"
+    - kind: file_contains
+      path: .claude/settings.local.json
+      contents: '"SessionStart"'
+    - kind: file_contains
+      path: .claude/settings.local.json
+      contents: '"Stop"'
+    - kind: file_contains
+      path: .claude/settings.local.json
+      contents: '"SubagentStop"'
+    - kind: file_contains
+      path: .claude/settings.local.json
+      contents: '"SessionEnd"'
+    - kind: file_contains
+      path: .git/info/exclude
+      contents: ".claude/settings.local.json"
+    - kind: file_not_exists
       path: .claude/settings.json
-    - kind: dir_exists
+    - kind: dir_not_exists
       path: .claude/hooks
-    - kind: file_exists
-      path: .claude/hooks/morph-record-prompt.sh
-    - kind: file_exists
-      path: .claude/hooks/morph-record-stop.sh
+    - kind: file_not_exists
+      path: .mcp.json
 
-- name: setup_claude_code_settings_has_mcp_morph
+- name: setup_claude_code_hook_command_is_safe_without_morph_installed
   init: false
   steps:
     - morph: [init, --git-init, "${repo}"]
-    - morph: [setup, claude-code, --path, "${repo}"]
-  assert:
-    # Use file_contains so we don't pin exact JSON formatting.
-    - kind: file_contains
-      path: .claude/settings.json
-      contents: '"morph"'
-    - kind: file_contains
-      path: .claude/settings.json
-      contents: '"morph-mcp"'
-    - kind: file_contains
-      path: .claude/settings.json
-      contents: 'MORPH_WORKSPACE'
-
-- name: setup_claude_code_settings_has_hooks
-  init: false
-  steps:
-    - morph: [init, --git-init, "${repo}"]
-    - morph: [setup, claude-code, --path, "${repo}"]
+    - morph: [setup, claude-code, --path, "${repo}", --scope, project]
+      stdout_contains: "shared with the team"
+    # Run the installed command the way a teammate without morph would:
+    # with a PATH that has no morph on it. It must exit 0 and stay quiet.
+    - shell: "cmd=$(sed -n 's/.*\"command\": \"\\(.*\\)\".*/\\1/p' .claude/settings.json | head -1) && test -n \"$cmd\" && test -z \"$(echo '{}' | PATH=/usr/bin:/bin sh -c \"$cmd\" 2>&1)\""
   assert:
     - kind: file_contains
       path: .claude/settings.json
-      contents: 'UserPromptSubmit'
-    - kind: file_contains
-      path: .claude/settings.json
-      contents: 'Stop'
-    - kind: file_contains
-      path: .claude/settings.json
-      contents: 'morph-record-prompt.sh'
-    - kind: file_contains
-      path: .claude/settings.json
-      contents: 'morph-record-stop.sh'
-
-- name: setup_claude_code_hook_scripts_have_shebang
-  init: false
-  steps:
-    - morph: [init, --git-init, "${repo}"]
-    - morph: [setup, claude-code, --path, "${repo}"]
-  assert:
-    - kind: file_contains
-      path: .claude/hooks/morph-record-prompt.sh
-      contents: "#!/usr/bin/env bash"
-    - kind: file_contains
-      path: .claude/hooks/morph-record-stop.sh
-      contents: "#!/usr/bin/env bash"
+      contents: "command -v morph"
+    - kind: file_not_exists
+      path: .claude/settings.local.json
 
 - name: setup_claude_code_requires_morph_init
   init: false
   steps:
     - morph: [setup, claude-code, --path, "${repo}"]
       expect_exit: 1
-      stderr_contains: ".morph"
+      stderr_contains: "morph init"
 
 - name: setup_claude_code_idempotent
   init: false
   steps:
     - morph: [init, --git-init, "${repo}"]
     - morph: [setup, claude-code, --path, "${repo}"]
+    - shell: "cp .claude/settings.local.json .git/first.json"
     - morph: [setup, claude-code, --path, "${repo}"]
-      stdout_contains: "Claude Code integration installed"
-  assert:
-    - kind: file_exists
-      path: .claude/settings.json
-    - kind: file_exists
-      path: .claude/hooks/morph-record-prompt.sh
-    - kind: file_exists
-      path: .claude/hooks/morph-record-stop.sh
+      stdout_contains: "Claude Code sessions are now recorded."
+    - shell: "cmp .claude/settings.local.json .git/first.json"
+    - shell: "test \"$(grep -c 'morph capture claude-code' .claude/settings.local.json)\" = 4"
 
 - name: setup_claude_code_preserves_existing_settings
   init: false
@@ -99,13 +89,8 @@
     .claude/settings.json: |
       {
         "model": "opus",
-        "mcpServers": {
-          "other-server": {
-            "command": "other-mcp"
-          }
-        },
         "hooks": {
-          "UserPromptSubmit": [
+          "Stop": [
             {
               "hooks": [
                 {"type": "command", "command": ".claude/hooks/my-existing.sh"}
@@ -115,28 +100,102 @@
         }
       }
   steps:
-    - morph: [init, --git-init, "${repo}"]
-    - morph: [setup, claude-code, --path, "${repo}"]
+    - morph: [init, --git-init, "${repo}", --no-agent-capture]
+    - morph: [setup, claude-code, --path, "${repo}", --scope, project]
   assert:
-    # Existing top-level settings preserved
-    - kind: file_contains
-      path: .claude/settings.json
-      contents: '"model"'
     - kind: file_contains
       path: .claude/settings.json
       contents: '"opus"'
-    # Existing MCP server preserved
-    - kind: file_contains
-      path: .claude/settings.json
-      contents: 'other-server'
-    # Existing hook command preserved
     - kind: file_contains
       path: .claude/settings.json
       contents: 'my-existing.sh'
-    # Morph entries added
     - kind: file_contains
       path: .claude/settings.json
-      contents: '"morph"'
+      contents: 'morph capture claude-code'
+
+- name: setup_claude_code_migrates_a_pre_0_49_install
+  init: false
+  files:
+    .claude/hooks/morph-record-prompt.sh: "#!/usr/bin/env bash\n"
+    .claude/hooks/morph-record-stop.sh: "#!/usr/bin/env bash\n"
+    .claude/settings.json: |
+      {
+        "mcpServers": {
+          "morph": {"command": "morph-mcp", "args": [], "env": {"MORPH_WORKSPACE": "/old"}}
+        },
+        "hooks": {
+          "UserPromptSubmit": [
+            {"hooks": [{"type": "command", "command": ".claude/hooks/morph-record-prompt.sh"}]}
+          ],
+          "Stop": [
+            {"hooks": [{"type": "command", "command": ".claude/hooks/morph-record-stop.sh"}]}
+          ]
+        }
+      }
+  steps:
+    - morph: [init, --git-init, "${repo}", --no-agent-capture]
+    - morph: [setup, claude-code, --path, "${repo}"]
+      stdout_contains:
+        - "removed pre-0.49 setup: .claude/hooks/morph-record-stop.sh"
+        - "removed pre-0.49 setup: .claude/settings.json: mcpServers.morph"
+    - shell: "! grep -q 'morph-record' .claude/settings.json && ! grep -q 'morph-mcp' .claude/settings.json"
+  assert:
+    - kind: file_not_exists
+      path: .claude/hooks/morph-record-prompt.sh
+    - kind: file_not_exists
+      path: .claude/hooks/morph-record-stop.sh
     - kind: file_contains
-      path: .claude/settings.json
-      contents: 'morph-record-prompt.sh'
+      path: .claude/settings.local.json
+      contents: "morph capture claude-code"
+
+- name: setup_claude_code_mcp_flag_registers_server_in_mcp_json
+  init: false
+  steps:
+    - morph: [init, --git-init, "${repo}"]
+    - morph: [setup, claude-code, --path, "${repo}", --mcp]
+      stdout_contains: "MCP server `morph` registered in .mcp.json"
+  assert:
+    - kind: file_contains
+      path: .mcp.json
+      contents: '"morph-mcp"'
+
+# ── morph init does it for you ────────────────────────────────────────
+
+- name: init_turns_capture_on_when_the_project_uses_claude_code
+  init: false
+  files:
+    CLAUDE.md: "# project notes\n"
+  steps:
+    - morph: [init, --git-init, "${repo}"]
+      stdout_contains:
+        - "agent sessions: Claude Code sessions are recorded"
+  assert:
+    - kind: file_contains
+      path: .claude/settings.local.json
+      contents: "morph capture claude-code"
+    - kind: file_contains
+      path: .git/info/exclude
+      contents: ".claude/settings.local.json"
+
+- name: init_says_how_to_turn_capture_on_when_no_agent_is_detected
+  init: false
+  steps:
+    - morph: [init, --git-init, "${repo}"]
+      stdout_contains:
+        - "agent sessions: not recorded yet"
+        - "morph setup claude-code"
+  assert:
+    - kind: dir_not_exists
+      path: .claude
+
+- name: init_no_agent_capture_flag_skips_setup
+  init: false
+  files:
+    CLAUDE.md: "# project notes\n"
+  steps:
+    - morph: [init, --git-init, "${repo}", --no-agent-capture]
+      stdout_not_contains:
+        - "agent sessions"
+  assert:
+    - kind: dir_not_exists
+      path: .claude

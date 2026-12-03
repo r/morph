@@ -1,43 +1,11 @@
-# Hook scripts: test that Claude Code and Cursor hook scripts correctly
-# record prompts and create Run+Trace objects in the morph store.
+# Hook scripts: test that the Cursor hook scripts correctly record
+# prompts and create Run+Trace objects in the morph store. Claude Code
+# needs no scripts (`morph capture claude-code`); its cases live in
+# morph-cli/tests/specs/agent_capture.yaml.
 # These scripts were broken by the Program→Pipeline rename (83ab660)
 # and had no test coverage. This feature prevents future regressions.
 
 Feature: IDE hook scripts record sessions to morph store
-
-  # --- Claude Code hooks ---
-
-  Scenario: Claude Code prompt hook appends to pending JSONL
-    Given a morph repo
-    When I pipe into hook "claude-code/hooks/morph-record-prompt.sh" the JSON:
-      """
-      {"cwd":"<REPO>","session_id":"sess-abc123","prompt":"hello world"}
-      """
-    Then the hook exited successfully
-    And the path ".morph/hooks/pending-sess-abc123.jsonl" is present
-    And the file ".morph/hooks/pending-sess-abc123.jsonl" contains "hello world"
-
-  Scenario: Claude Code prompt hook handles empty stdin gracefully
-    Given a morph repo
-    When I pipe into hook "claude-code/hooks/morph-record-prompt.sh" the JSON:
-      """
-      """
-    Then the hook exited successfully
-
-  Scenario: Claude Code stop hook creates run and trace in store
-    Given a morph repo
-    When I pipe into hook "claude-code/hooks/morph-record-prompt.sh" the JSON:
-      """
-      {"cwd":"<REPO>","session_id":"sess-full01","prompt":"build a feature"}
-      """
-    And I pipe into hook "claude-code/hooks/morph-record-stop.sh" the JSON:
-      """
-      {"cwd":"<REPO>","session_id":"sess-full01","last_assistant_message":"done"}
-      """
-    Then the hook exited successfully
-    And the path ".morph/runs" exists as a directory
-    And the path ".morph/traces" exists as a directory
-    And the path ".morph/hooks/pending-sess-full01.jsonl" does not exist
 
   # --- Cursor hooks ---
 

@@ -91,6 +91,12 @@ pub enum Command {
         /// of prompting. Mutually exclusive with `--git-init`.
         #[arg(long, conflicts_with = "git_init")]
         no_git_init: bool,
+        /// Do not set up agent session capture. By default `morph
+        /// init` installs the Claude Code capture hooks (local scope,
+        /// invisible to git) when the project already has a `.claude/`
+        /// directory or a `CLAUDE.md`.
+        #[arg(long)]
+        no_agent_capture: bool,
     },
     /// Mirror the current Git HEAD into a Morph commit. Invoked by
     /// the installed post-commit hook after every `git commit`; you
@@ -153,6 +159,25 @@ pub enum Command {
         /// verbatim to the per-event handler.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// Record an agent session from the agent's own lifecycle hook.
+    /// Reads the hook's JSON payload on stdin and stores the part of
+    /// the session transcript Morph has not seen yet. `morph setup
+    /// claude-code` installs the hook; you do not call this by hand.
+    ///
+    /// Silent, and always exits 0 so it can never break the agent: a
+    /// failure goes to `.morph/hooks/logs/capture.log`. Outside a Morph
+    /// repository it does nothing. Hidden from `--help`: it is plumbing
+    /// for hooks, like `morph hook`.
+    #[command(hide = true)]
+    Capture {
+        /// The agent whose hook is calling.
+        #[arg(value_enum)]
+        agent: CaptureAgent,
+        /// Report failures on stderr with a non-zero exit, and print
+        /// the recorded run hash. For debugging and tests.
+        #[arg(long)]
+        strict: bool,
     },
     /// Print version + build metadata. Like `--version` but also
     /// supports `--json` for scripts and CI smoke tests.
@@ -689,6 +714,28 @@ pub enum Command {
     },
 }
 
+/// Agents whose lifecycle hooks `morph capture` understands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CaptureAgent {
+    ClaudeCode,
+}
+
+/// Which Claude Code settings file receives the capture hooks. The
+/// names are Claude Code's own scope names.
+#[cfg(feature = "cursor-setup")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ClaudeScope {
+    /// `.claude/settings.local.json`: you, in this project. Kept out
+    /// of git, so teammates see nothing.
+    #[default]
+    Local,
+    /// `.claude/settings.json`: everyone who clones the project.
+    Project,
+    /// `~/.claude/settings.json`: you, in every project. Capture runs
+    /// only where a `.morph/` exists.
+    User,
+}
+
 #[derive(clap::Subcommand)]
 pub enum MergeCmd {
     /// Pick a side for a single pipeline-node conflict surfaced by
@@ -829,11 +876,20 @@ pub enum SetupCmd {
         #[arg(long, default_value = ".")]
         path: PathBuf,
     },
-    /// Install Claude Code MCP config and UserPromptSubmit/Stop hooks
+    /// Record every Claude Code session in this project. Installs
+    /// lifecycle hooks that call `morph capture claude-code`; no MCP
+    /// server and no agent instructions are needed.
     #[command(name = "claude-code")]
     ClaudeCode {
         #[arg(long, default_value = ".")]
         path: PathBuf,
+        /// Settings file to write the hooks into.
+        #[arg(long, value_enum, default_value_t)]
+        scope: ClaudeScope,
+        /// Also register the `morph-mcp` server in `.mcp.json`, so the
+        /// agent can query and commit through Morph tools.
+        #[arg(long)]
+        mcp: bool,
     },
     /// Install Agent of Empires (`aoe`) integration: per-repo
     /// `.agent-of-empires/config.toml` with morph lifecycle hooks +
