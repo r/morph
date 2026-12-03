@@ -7,14 +7,22 @@ behavior, patch = fix or small improvement).
 
 This file starts with version `0.37.2`. Earlier history (every version since
 `0.3.0`) is preserved in the git log — `git log --grep '(0\.\|v0\.'`. The
-website mirrors only the most recent few entries; see
-[site/changelog.html](site/changelog.html).
+website links here and keeps no changelog of its own.
 
 When you bump the workspace version in `Cargo.toml`, add a matching section
 here before committing. Behavioral commits should also carry their evaluation
 metrics — see `.cursor/rules/behavioral-commits.mdc`.
 
 ## [Unreleased]
+
+### Changed
+
+- **The website is one page.** `site/index.html` went from 2,861 words
+  to 285: what Morph is, how to install it, and one real session. The
+  two tutorials (9,000 words) and the mirrored changelog are gone;
+  their URLs redirect to the README, `docs/MORPH-AND-GIT.md` and this
+  file. The page carries no version number, so a release no longer
+  edits `site/`.
 
 ## [0.49.1] — 2026-12-03
 
