@@ -3,7 +3,8 @@
 //! Rules are layered (later layers override earlier ones via gitignore negation semantics):
 //! 1. Hardcoded built-in defaults (VCS dirs, caches, virtual envs, build artifacts)
 //! 2. `.gitignore` at repo root (if present)
-//! 3. `.morphignore` at repo root (if present — can negate defaults with `!pattern`)
+//! 3. `.git/info/exclude` (if present): the clone-local excludes
+//! 4. `.morphignore` at repo root (if present — can negate defaults with `!pattern`)
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::path::Path;
@@ -45,7 +46,8 @@ const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
     "*.swo",
 ];
 
-/// Build a combined ignore matcher from built-in defaults, `.gitignore`, and `.morphignore`.
+/// Build a combined ignore matcher from built-in defaults, `.gitignore`,
+/// `.git/info/exclude`, and `.morphignore`.
 /// Always returns `Some` because the built-in defaults are always present.
 pub fn load_ignore_rules(repo_root: &Path) -> Option<Gitignore> {
     let mut builder = GitignoreBuilder::new(repo_root);
@@ -57,6 +59,12 @@ pub fn load_ignore_rules(repo_root: &Path) -> Option<Gitignore> {
     let gitignore = repo_root.join(".gitignore");
     if gitignore.is_file() {
         let _ = builder.add(&gitignore);
+    }
+
+    // The clone-local excludes git itself honours.
+    let local_exclude = repo_root.join(".git").join("info").join("exclude");
+    if local_exclude.is_file() {
+        let _ = builder.add(&local_exclude);
     }
 
     let morphignore = repo_root.join(".morphignore");
@@ -432,5 +440,49 @@ mod tests {
             &dir.path().join("src/main.rs"),
             false
         ));
+    }
+
+    #[test]
+    fn local_git_excludes_are_honoured() {
+        // `.git/info/exclude` is where Morph itself hides `.morph/` and
+        // `.claude/settings.local.json`. `morph status` must agree with
+        // `git status` about those files.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git/info")).unwrap();
+        std::fs::write(
+            dir.path().join(".git/info/exclude"),
+            "# local\n.claude/settings.local.json\nscratch/\n",
+        )
+        .unwrap();
+
+        let rules = load_ignore_rules(dir.path());
+
+        assert!(is_rel_path_ignored(
+            rules.as_ref(),
+            ".claude/settings.local.json",
+            false
+        ));
+        assert!(is_rel_path_ignored(
+            rules.as_ref(),
+            "scratch/notes.txt",
+            false
+        ));
+        assert!(!is_rel_path_ignored(
+            rules.as_ref(),
+            ".claude/settings.json",
+            false
+        ));
+    }
+
+    #[test]
+    fn morphignore_can_re_include_a_locally_excluded_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git/info")).unwrap();
+        std::fs::write(dir.path().join(".git/info/exclude"), "notes.txt\n").unwrap();
+        std::fs::write(dir.path().join(".morphignore"), "!notes.txt\n").unwrap();
+
+        let rules = load_ignore_rules(dir.path());
+
+        assert!(!is_rel_path_ignored(rules.as_ref(), "notes.txt", false));
     }
 }

@@ -18,7 +18,6 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use tower_http::cors::CorsLayer;
 use tracing_subscriber::EnvFilter;
 
 /// Configuration for the Morph hosted service.
@@ -108,8 +107,10 @@ pub fn build_router(config: &ServiceConfig) -> Router {
         .route("/api/runs", get(handlers::api_compat_runs))
         .route("/api/object/{hash}", get(handlers::api_compat_object))
         .route("/api/graph", get(handlers::api_compat_graph))
+        // No CORS layer on purpose. The UI is served from this same
+        // origin; allowing other origins would let any web page the
+        // user opens read recorded prompts and traces from localhost.
         .with_state(state)
-        .layer(CorsLayer::permissive())
 }
 
 /// Legacy entry point: single repo. Backward-compatible with `morph visualize`.

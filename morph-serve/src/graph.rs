@@ -72,8 +72,7 @@ pub(crate) fn build_graph_response(store: &dyn Store) -> Result<serde_json::Valu
                             let lbl = if text.is_empty() {
                                 id[..12.min(id.len())].to_string()
                             } else {
-                                let truncated = if text.len() > 24 { &text[..24] } else { text };
-                                format!("{}…", truncated.trim_end())
+                                prompt_label(text)
                             };
                             ("prompt", lbl)
                         }
@@ -228,4 +227,38 @@ pub(crate) fn build_graph_response(store: &dyn Store) -> Result<serde_json::Valu
         head: head_hash,
     };
     serde_json::to_value(&resp).map_err(|e| MorphError::Serialization(e.to_string()))
+}
+
+/// Node label for a prompt: its first 24 characters. Counted in
+/// characters, not bytes, so a multi-byte character is never split.
+fn prompt_label(text: &str) -> String {
+    const MAX_CHARS: usize = 24;
+    let truncated: String = text.chars().take(MAX_CHARS).collect();
+    format!("{}…", truncated.trim_end())
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::prompt_label;
+
+    #[test]
+    fn short_text_is_kept() {
+        assert_eq!(prompt_label("fix the bug"), "fix the bug…");
+    }
+
+    #[test]
+    fn long_text_is_cut_at_24_characters() {
+        assert_eq!(
+            prompt_label("abcdefghijklmnopqrstuvwxyz0123"),
+            "abcdefghijklmnopqrstuvwx…"
+        );
+    }
+
+    #[test]
+    fn a_multi_byte_character_at_the_cut_does_not_panic() {
+        // 23 ASCII bytes, then a 3-byte character across byte 24.
+        let text = format!("{}日本語のプロンプト", "a".repeat(23));
+
+        assert_eq!(prompt_label(&text), format!("{}日…", "a".repeat(23)));
+    }
 }

@@ -15,7 +15,8 @@ pub enum TextMergeResult {
     /// Merge produced clean output with no markers.
     Clean(Vec<u8>),
     /// Merge had at least one conflict region; output contains git-style
-    /// `<<<<<<<` / `=======` / `>>>>>>>` markers.
+    /// `<<<<<<<` / `=======` / `>>>>>>>` markers. For binary content
+    /// there are no markers: the output is our side, unchanged.
     Conflict { content_with_markers: Vec<u8> },
 }
 
@@ -46,6 +47,22 @@ pub fn merge_text(
     theirs: &[u8],
     labels: TextMergeLabels,
 ) -> Result<TextMergeResult, MorphError> {
+    // Line-based merging has no meaning for binary content, and
+    // `git merge-file` refuses it. Follow git's own rule for a binary
+    // conflict: keep our bytes untouched and report the conflict.
+    if [base.unwrap_or(&[]), ours, theirs]
+        .iter()
+        .any(|b| is_binary(b))
+    {
+        return Ok(if ours == theirs {
+            TextMergeResult::Clean(ours.to_vec())
+        } else {
+            TextMergeResult::Conflict {
+                content_with_markers: ours.to_vec(),
+            }
+        });
+    }
+
     let dir = tempfile::tempdir()?;
     let base_path = dir.path().join("base");
     let ours_path = dir.path().join("ours");
@@ -80,11 +97,12 @@ pub fn merge_text(
         })?;
 
     // git merge-file exit code:
-    //   0  → clean merge
-    //   >0 → number of conflict regions
-    //   <0 → error
+    //   0      → clean merge
+    //   1..127 → number of conflict regions (capped at 127)
+    //   other  → error. git returns a negative value, which the OS
+    //            reports as 255; a signal gives no code at all.
     let exit = output.status.code().unwrap_or(-1);
-    if exit < 0 {
+    if !(0..=MAX_CONFLICT_EXIT).contains(&exit) {
         return Err(MorphError::Serialization(format!(
             "git merge-file failed: {}",
             String::from_utf8_lossy(&output.stderr)
@@ -97,6 +115,17 @@ pub fn merge_text(
             content_with_markers: output.stdout,
         })
     }
+}
+
+/// Highest exit code `git merge-file` uses for a conflict count.
+const MAX_CONFLICT_EXIT: i32 = 127;
+
+/// Bytes git inspects to decide a file is binary.
+const BINARY_SNIFF_BYTES: usize = 8000;
+
+/// Git's heuristic: a NUL byte near the start means binary.
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(BINARY_SNIFF_BYTES).any(|b| *b == 0)
 }
 
 #[cfg(test)]
@@ -178,5 +207,29 @@ mod tests {
         let result = merge_text(None, ours, theirs, TextMergeLabels::default()).unwrap();
         let bytes = unwrap_clean(result);
         assert_eq!(bytes, ours, "identical add/add must merge clean");
+    }
+
+    #[test]
+    fn binary_conflict_keeps_ours_instead_of_emptying_the_file() {
+        // `git merge-file` refuses binary input and prints nothing.
+        // Reading that as "a conflict with empty content" would
+        // truncate the working file to zero bytes.
+        let base = b"\x89PNG\0\0base";
+        let ours = b"\x89PNG\0\0ours";
+        let theirs = b"\x89PNG\0\0theirs";
+
+        let result = merge_text(Some(base), ours, theirs, TextMergeLabels::default()).unwrap();
+
+        assert_eq!(unwrap_conflict(result), ours);
+    }
+
+    #[test]
+    fn binary_inputs_that_agree_merge_clean() {
+        let base = b"\0old";
+        let both = b"\0new";
+
+        let result = merge_text(Some(base), both, both, TextMergeLabels::default()).unwrap();
+
+        assert_eq!(unwrap_clean(result), both);
     }
 }
