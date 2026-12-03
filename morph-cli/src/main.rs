@@ -2567,7 +2567,7 @@ fn main() -> anyhow::Result<()> {
                     anyhow::bail!(
                         "morph forget refuses non-interactive input without --yes. \
                          Re-run as `morph forget {} --yes` (and consider --reason '<...>').",
-                        &hash
+                        hash
                     );
                 }
                 eprint!(

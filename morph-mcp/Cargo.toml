@@ -9,7 +9,6 @@ path = "src/main.rs"
 
 [dependencies]
 morph-core = { path = "../morph-core" }
-anyhow = "1.0"
 rmcp = { version = "0.16", features = ["server", "transport-io", "macros", "schemars"] }
 schemars = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

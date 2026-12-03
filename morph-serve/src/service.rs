@@ -325,7 +325,7 @@ impl RepoContext {
         let all = morph_core::list_annotations(store.as_ref(), &hash, None)?;
         let with_sub = list_all_annotations_for_target(store.as_ref(), &hash)?;
         let mut annotations: Vec<AnnotationView> = Vec::new();
-        for (h, a) in all.into_iter().chain(with_sub.into_iter()) {
+        for (h, a) in all.into_iter().chain(with_sub) {
             annotations.push(AnnotationView {
                 hash: h.to_string(),
                 kind: a.kind,
