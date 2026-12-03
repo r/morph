@@ -17,7 +17,7 @@ Supported targets (built by `.github/workflows/release-homebrew.yml`):
 
 | Target | Built on | Used by |
 |---|---|---|
-| `aarch64-apple-darwin` | `macos-14` | Apple Silicon Macs |
+| `aarch64-apple-darwin` | `macos-latest` | Apple Silicon Macs |
 | `x86_64-apple-darwin` | `macos-13` | Intel Macs |
 | `aarch64-unknown-linux-gnu` | `ubuntu-latest` (cross) | ARM Linux (Raspberry Pi 5, Graviton) |
 | `x86_64-unknown-linux-gnu` | `ubuntu-latest` | Most Linux servers and laptops |

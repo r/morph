@@ -90,7 +90,11 @@ jobs:
           # x86_64 macOS runners on free accounts queue for hours and routinely
           # never schedule, blocking the whole release. ARM Macs cover ~all
           # current Apple hardware; Intel Mac users can build from source.
-          - os: macos-14
+          # `macos-latest`, not a pinned image: GitHub retires pinned
+          # macOS runners (macos-14 stopped scheduling in late 2026 and
+          # cancelled the whole v0.49.0 release). The alias always
+          # resolves to a supported Apple Silicon image.
+          - os: macos-latest
             target: aarch64-apple-darwin
             strip: strip
           - os: ubuntu-latest

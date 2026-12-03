@@ -16,6 +16,19 @@ metrics — see `.cursor/rules/behavioral-commits.mdc`.
 
 ## [Unreleased]
 
+## [0.49.1] — 2026-12-03
+
+Re-cuts v0.49.0 with a CI-only fix. No code change. v0.49.0 was tagged
+but never published: its tests and both Linux builds passed, and the
+macOS build was cancelled before it started.
+
+### Fixed
+
+- **Release workflow.** `release-homebrew.yml` pinned the Apple Silicon
+  build to the `macos-14` runner, which GitHub no longer schedules
+  ("The configuration 'macos-14-arm64-us-default' is not supported").
+  The build now runs on `macos-latest`.
+
 ## [0.49.0] — 2026-12-03
 
 Agent sessions are now captured as a side effect of using git, and a
@@ -1809,7 +1822,8 @@ Three coordinated changes to repo setup, adoption, and migration.
 - 15 new YAML acceptance spec cases in the default eval suite:
   `init_at_latest:*` ×4, `init_in_git_dir:*` ×6, `upgrade:*` ×5.
 
-[Unreleased]: https://github.com/r/morph/compare/v0.49.0...HEAD
+[Unreleased]: https://github.com/r/morph/compare/v0.49.1...HEAD
+[0.49.1]: https://github.com/r/morph/compare/v0.49.0...v0.49.1
 [0.49.0]: https://github.com/r/morph/compare/v0.48.3...v0.49.0
 [0.48.3]: https://github.com/r/morph/compare/v0.48.2...v0.48.3
 [0.48.2]: https://github.com/r/morph/compare/v0.48.1...v0.48.2
