@@ -565,6 +565,38 @@ fn init_agent_capture(project_root: &std::path::Path, opted_out: bool) {
     }
 }
 
+/// True when stderr is a terminal a person is looking at and they have
+/// not opted out of colour (<https://no-color.org>).
+fn stderr_wants_color() -> bool {
+    use std::io::IsTerminal;
+    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+/// The text of a blocked merge. `alarm` lines say what was blocked and
+/// why; `hint` says what to do next. On a terminal (`loud`) the alarm
+/// lines are red and the terminal bell rings once: a refused merge is
+/// the one event Morph interrupts a person for, and it arrives in the
+/// middle of git's own output. Piped or logged, it is plain text.
+fn refusal_text(alarm: &[String], hint: &str, loud: bool) -> String {
+    const BELL: &str = "\x07";
+    const RED: &str = "\x1b[31m";
+    const RESET: &str = "\x1b[0m";
+    let mut out = String::new();
+    if loud {
+        out.push_str(BELL);
+    }
+    for line in alarm {
+        if loud {
+            out.push_str(&format!("{RED}{line}{RESET}\n"));
+        } else {
+            out.push_str(&format!("{line}\n"));
+        }
+    }
+    out.push_str(hint);
+    out.push('\n');
+    out
+}
+
 /// `1 thing` / `2 things`.
 fn count_noun(n: usize, noun: &str) -> String {
     format!("{} {}{}", n, noun, if n == 1 { "" } else { "s" })
@@ -702,17 +734,16 @@ fn run_hook(event: &str, args: &[String]) -> anyhow::Result<()> {
                 );
             }
             if !outcome.violations.is_empty() {
-                eprintln!(
+                let mut alarm = vec![format!(
                     "morph: merge blocked: {} scores worse than {}",
                     outcome.other_label, outcome.head_label
-                );
-                for v in &outcome.violations {
-                    eprintln!("  {}", v);
-                }
-                eprintln!(
-                    "  undo with `git merge --abort`; to merge anyway: MORPH_NO_GATE=1 git merge {}",
+                )];
+                alarm.extend(outcome.violations.iter().map(|v| format!("  {}", v)));
+                let hint = format!(
+                    "  to undo:          git merge --abort\n  to merge anyway:  MORPH_NO_GATE=1 git merge {}",
                     outcome.other_label
                 );
+                eprint!("{}", refusal_text(&alarm, &hint, stderr_wants_color()));
                 std::process::exit(1);
             }
         }
@@ -4760,6 +4791,48 @@ pub(crate) fn resolve_run_hash(store: &dyn Store, hash_str: &str) -> anyhow::Res
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refusal_is_plain_text_when_piped() {
+        let alarm = vec!["morph: merge blocked: b scores worse than main".to_string()];
+
+        let text = refusal_text(&alarm, "  undo with `git merge --abort`", false);
+
+        assert_eq!(
+            text,
+            "morph: merge blocked: b scores worse than main\n  undo with `git merge --abort`\n"
+        );
+    }
+
+    #[test]
+    fn a_refusal_on_a_terminal_rings_once_and_is_red() {
+        let alarm = vec![
+            "morph: merge blocked: b scores worse than main".to_string(),
+            "  acc: b 1, main 2 (need >= 2)".to_string(),
+        ];
+
+        let text = refusal_text(&alarm, "  hint", true);
+
+        assert_eq!(text.matches('\x07').count(), 1, "one bell");
+        assert!(text.starts_with('\x07'));
+        assert_eq!(
+            text.matches("\x1b[31m").count(),
+            2,
+            "both alarm lines are red"
+        );
+        assert_eq!(
+            text.matches("\x1b[0m").count(),
+            2,
+            "colour is reset on each line"
+        );
+        assert!(text.ends_with("  hint\n"), "the hint is not coloured");
+        // Stripped of control codes it is the piped text.
+        let plain = text
+            .replace('\x07', "")
+            .replace("\x1b[31m", "")
+            .replace("\x1b[0m", "");
+        assert_eq!(plain, refusal_text(&alarm, "  hint", false));
+    }
+
     use super::*;
 
     /// PR 8: `default_clone_dest` mirrors `git clone`'s

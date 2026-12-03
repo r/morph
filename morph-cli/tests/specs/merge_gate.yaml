@@ -95,3 +95,38 @@
       stdout_contains:
         - "Reference bar:"
         - "features_shipped >= 13 (maximize)"
+
+# A branch's score is its most recent scored commit. Scores are not
+# re-recorded on every commit, so the gate must not go blind when a tip
+# has none: a merge commit, a README fix, or a commit added on top of a
+# bad score to slip past.
+
+- name: gate_uses_the_last_score_when_the_current_tip_has_none
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && echo base > game.txt && git add -A && git commit -q -m base"
+    - morph: [init, "${repo}", --solo]
+    - shell: "echo main > main.txt && git add -A && git commit -q -m 'default model'"
+    - morph: [certify, --metrics, '{"features_shipped": 13}']
+    - shell: "git checkout -q -b cheaper-model HEAD~1 && echo cheap > agent.txt && git add -A && git commit -q -m 'cheaper model'"
+    - morph: [certify, --metrics, '{"features_shipped": 11}']
+    - shell: "git checkout -q main && echo docs > README.md && git add -A && git commit -q -m 'docs only, not scored'"
+    - shell: "git merge --no-edit cheaper-model > .git/merge.log 2>&1; test $? -ne 0"
+    - shell: "grep -q 'features_shipped: cheaper-model 11, main 13 (need >= 13)' .git/merge.log"
+
+- name: an_unscored_commit_on_top_does_not_hide_a_bad_score
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && echo base > game.txt && git add -A && git commit -q -m base"
+    - morph: [init, "${repo}", --solo]
+    - shell: "echo main > main.txt && git add -A && git commit -q -m 'default model'"
+    - morph: [certify, --metrics, '{"features_shipped": 13}']
+    - shell: "git checkout -q -b cheaper-model HEAD~1 && echo cheap > agent.txt && git add -A && git commit -q -m 'cheaper model'"
+    - morph: [certify, --metrics, '{"features_shipped": 11}']
+    - shell: "echo more > more.txt && git add -A && git commit -q -m 'one more commit, not scored'"
+    - shell: "git checkout -q main"
+    - shell: "git merge --no-edit cheaper-model > .git/merge.log 2>&1; test $? -ne 0"
+    - shell: "grep -q 'merge blocked: cheaper-model scores worse than main' .git/merge.log"
+    - morph: [merge, cheaper-model]
+      expect_exit: 1
+      stderr_contains: "features_shipped: cheaper-model 11, main 13 (need >= 13)"

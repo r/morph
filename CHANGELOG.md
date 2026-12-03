@@ -15,6 +15,39 @@ metrics — see `.cursor/rules/behavioral-commits.mdc`.
 
 ## [Unreleased]
 
+## [0.50.2] — 2026-12-03
+
+### Fixed
+
+- **The gate went blind when a tip had no score.** After any merge
+  commit, or any commit made since the last test run, the current
+  branch's tip has no score, so nothing was compared and a worse branch
+  merged. A commit added on top of a bad score hid that score the same
+  way. A branch's score is now its most recent scored commit. The
+  incoming branch is judged on its own commits, back to the merge base,
+  so it does not borrow the score of the history both sides share.
+
+### Changed
+
+- **A blocked merge is loud on a terminal.** The Solo hook prints the
+  refusal in red and rings the terminal bell once. Piped or logged
+  output is plain text, and `NO_COLOR` turns the colour off.
+- The hint under a refusal is two short lines:
+
+  ```
+    to undo:          git merge --abort
+    to merge anyway:  MORPH_NO_GATE=1 git merge cheaper-model
+  ```
+
+### Known limits
+
+- After the Solo hook blocks a merge, git prints "use 'git commit' to
+  complete the merge". Doing that completes it: git runs `pre-commit`
+  there, not `pre-merge-commit`, and Morph installs no `pre-commit`
+  hook.
+- git runs no hook before a fast-forward, so the Solo hook does not see
+  one. `morph merge` checks before git runs and covers both cases.
+
 ## [0.50.1] — 2026-12-03
 
 The merge gate now gates. Before this release a merge was checked only
@@ -1911,7 +1944,8 @@ Three coordinated changes to repo setup, adoption, and migration.
 - 15 new YAML acceptance spec cases in the default eval suite:
   `init_at_latest:*` ×4, `init_in_git_dir:*` ×6, `upgrade:*` ×5.
 
-[Unreleased]: https://github.com/r/morph/compare/v0.50.1...HEAD
+[Unreleased]: https://github.com/r/morph/compare/v0.50.2...HEAD
+[0.50.2]: https://github.com/r/morph/compare/v0.50.1...v0.50.2
 [0.50.1]: https://github.com/r/morph/compare/v0.50.0...v0.50.1
 [0.50.0]: https://github.com/r/morph/compare/v0.49.1...v0.50.0
 [0.49.1]: https://github.com/r/morph/compare/v0.49.0...v0.49.1

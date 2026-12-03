@@ -105,8 +105,9 @@ pub use objmerge::{
 pub use pipemerge::{merge_pipelines, ConflictAxis, NodeConflict, PipelineMergeOutcome};
 pub use policy::{
     branch_matches_any, branch_matches_pattern, certify_commit, effective_metrics,
-    effective_metrics_for_commit, enforce_push_gate, gate_check, missing_required_metrics,
-    read_policy, write_policy, CertificationResult, GateResult, RepoPolicy,
+    effective_metrics_for_commit, enforce_push_gate, gate_check, latest_scored_metrics,
+    missing_required_metrics, read_policy, write_policy, CertificationResult, GateResult,
+    RepoPolicy,
 };
 pub use record::{
     record_conversation, record_eval_metrics, record_eval_run, record_run, record_session,

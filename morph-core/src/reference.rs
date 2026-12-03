@@ -1275,26 +1275,24 @@ pub fn handle_pre_merge_commit(
 
     let mut no_claim_sides: Vec<String> = Vec::new();
 
-    // Build effective metrics for each parent. Missing parents
-    // (unmirrored) count as no-claim — never block.
-    let head_metrics = if let Some(ref h) = head_morph {
-        if let crate::objects::MorphObject::Commit(c) = store.get(h)? {
-            crate::policy::effective_metrics_for_commit(store, h, &c)?
-        } else {
-            std::collections::BTreeMap::new()
-        }
-    } else {
-        std::collections::BTreeMap::new()
+    // Each side's current score: its most recent scored commit. A
+    // side with no morph mirror has none; that is "no claim", never a
+    // block.
+    // The incoming branch is judged on its own commits, back to the
+    // merge base, so it does not borrow the shared history's score.
+    let head_metrics = match head_morph.as_ref() {
+        Some(h) => crate::policy::latest_scored_metrics(store, h, None)?,
+        None => std::collections::BTreeMap::new(),
     };
-    let other_metrics = if let Some(ref h) = other_morph {
-        if let crate::objects::MorphObject::Commit(c) = store.get(h)? {
-            crate::policy::effective_metrics_for_commit(store, h, &c)?
-        } else {
-            std::collections::BTreeMap::new()
+    let other_metrics = match (head_morph.as_ref(), other_morph.as_ref()) {
+        (Some(head), Some(other)) => {
+            let base = crate::objmerge::merge_base(store, head, other)?;
+            crate::policy::latest_scored_metrics(store, other, base.as_ref())?
         }
-    } else {
-        std::collections::BTreeMap::new()
+        (None, Some(other)) => crate::policy::latest_scored_metrics(store, other, None)?,
+        (_, None) => std::collections::BTreeMap::new(),
     };
+
     // Name the two sides the way the user does: by branch.
     let head_label = current_git_branch(repo_root)?.unwrap_or_else(|| "current".into());
     let other_label = git_branch_name_for_sha(repo_root, &other_git_sha)?

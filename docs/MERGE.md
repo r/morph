@@ -110,12 +110,24 @@ the rule above:
 $ git merge cheaper-model
 morph: merge blocked: cheaper-model scores worse than main
   features_shipped: cheaper-model 11, main 13 (need >= 13)
-  undo with `git merge --abort`; to merge anyway: MORPH_NO_GATE=1 git merge cheaper-model
+  to undo:          git merge --abort
+  to merge anyway:  MORPH_NO_GATE=1 git merge cheaper-model
 ```
 
 `morph install-hooks --stowaway` removes the hook.
 
+### Which score counts
+
+A branch's score is its most recent scored commit: the tip, or the
+nearest first-parent ancestor that has one. The incoming branch is
+judged on its own commits only, back to the merge base.
+
 ### Limits
+
+- After the Solo hook blocks a merge, git says "use 'git commit' to
+  complete the merge". That completes it unchecked: git runs
+  `pre-commit` there, and Morph installs no `pre-commit` hook. Run
+  `git merge --abort`.
 
 - Morph does not run your tests. A score is whatever was certified on
   the commit, and `--metrics` is whatever you pass.

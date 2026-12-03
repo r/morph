@@ -323,6 +323,48 @@ pub fn effective_metrics_for_commit(
     Ok(effective)
 }
 
+/// How far back [`latest_scored_metrics`] looks for a score.
+const SCORE_LOOKBACK: usize = 500;
+
+/// A branch's current score: the effective metrics of `tip`, or, when
+/// the tip has none, of the nearest first-parent ancestor that has
+/// some.
+///
+/// Scores are not recorded on every commit. A merge commit, a docs
+/// fix, or any commit made after the last test run has none, and the
+/// merge gate must not go blind because of it: a commit added on top
+/// of a bad score would otherwise hide that score.
+///
+/// The walk does not enter `stop_at`. Pass the merge base when scoring
+/// an incoming branch, so it is judged on its own commits and does not
+/// borrow the score of the history it shares with the other side.
+/// Returns an empty map when no commit in range has a score.
+pub fn latest_scored_metrics(
+    store: &dyn Store,
+    tip: &Hash,
+    stop_at: Option<&Hash>,
+) -> Result<BTreeMap<String, f64>, MorphError> {
+    let mut current = *tip;
+    for _ in 0..SCORE_LOOKBACK {
+        if stop_at == Some(&current) {
+            break;
+        }
+        let commit = match store.get(&current)? {
+            MorphObject::Commit(c) => c,
+            _ => break,
+        };
+        let metrics = effective_metrics_for_commit(store, &current, &commit)?;
+        if !metrics.is_empty() {
+            return Ok(metrics);
+        }
+        match commit.parents.first().map(|p| Hash::from_hex(p)) {
+            Some(Ok(parent)) => current = parent,
+            _ => break,
+        }
+    }
+    Ok(BTreeMap::new())
+}
+
 /// Most recent certification annotation's metrics, if any.
 /// `None` means "no certification on this commit"; `Some(empty)`
 /// means "certified, but the certification carried no metrics" —

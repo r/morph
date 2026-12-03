@@ -583,10 +583,12 @@ pub fn prepare_merge(
     // certified evidence to the bar — no need to rewrite the parent
     // commit. The plan also stores the effective values so the
     // merge commit is self-describing without re-reading annotations.
-    let head_effective =
-        crate::policy::effective_metrics_for_commit(store, &head_hash, &head_commit)?;
-    let other_effective =
-        crate::policy::effective_metrics_for_commit(store, &other_hash, &other_commit)?;
+    // Each branch's current score: its most recent scored commit. The
+    // incoming branch is judged on its own commits, back to the merge
+    // base.
+    let base = crate::objmerge::merge_base(store, &head_hash, &other_hash)?;
+    let head_effective = crate::policy::latest_scored_metrics(store, &head_hash, None)?;
+    let other_effective = crate::policy::latest_scored_metrics(store, &other_hash, base.as_ref())?;
 
     let reference_bar =
         compute_reference_bar(&head_effective, &other_effective, &directions, retired);
@@ -609,7 +611,6 @@ pub fn prepare_merge(
     // when there is one, to collect `introduces_cases` annotations.
     // We deliberately tolerate missing-base (disjoint histories) by
     // walking back to root.
-    let base = crate::objmerge::merge_base(store, &head_hash, &other_hash)?;
     let head_introduces_cases = collect_introduces_cases(store, &head_hash, base.as_ref())?;
     let other_introduces_cases = collect_introduces_cases(store, &other_hash, base.as_ref())?;
 
