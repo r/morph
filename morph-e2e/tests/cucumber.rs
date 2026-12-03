@@ -3,10 +3,6 @@
 //!
 //! All E2E behavior is expressed in Gherkin; the harness runs morph CLI and asserts.
 
-// morph-e2e runs the workspace's morph binary; CARGO_BIN_EXE_morph is only set for the crate that builds it.
-// So we keep the deprecated API here and allow the warning.
-#![allow(deprecated)]
-
 use assert_cmd::Command;
 use cucumber::{given, then, when, World as _};
 use std::collections::HashMap;
@@ -92,7 +88,7 @@ fn substitute_placeholders(cmd: &str, captures: &HashMap<String, String>) -> Str
 /// scenario hermetic without leaning on host config — the auto-generated
 /// spec tests already do the same trick (`build.rs`).
 fn morph_cmd() -> Command {
-    let mut cmd = Command::cargo_bin("morph").expect("morph binary");
+    let mut cmd = Command::new(morph_e2e::morph_bin());
     cmd.env("GIT_AUTHOR_NAME", "morph-test")
         .env("GIT_AUTHOR_EMAIL", "morph-test@example.com")
         .env("GIT_COMMITTER_NAME", "morph-test")
@@ -683,11 +679,7 @@ fn then_repo_has_n_run_records(w: &mut MorphWorld, n: u32) {
 
 /// Resolve the morph binary path so hook scripts can find it on PATH.
 fn morph_bin_path() -> std::path::PathBuf {
-    Command::cargo_bin("morph")
-        .expect("morph binary")
-        .get_program()
-        .to_owned()
-        .into()
+    morph_e2e::morph_bin()
 }
 
 #[when(regex = r#"I pipe into hook "([^"]+)" the JSON:"#)]
@@ -789,7 +781,7 @@ fn when_start_server(w: &mut MorphWorld, port: u16) {
     // Background server: we track it by PID and stop it later via `kill`,
     // so we deliberately drop the Child handle here.
     #[allow(clippy::zombie_processes)]
-    let child = std::process::Command::new(assert_cmd::cargo::cargo_bin("morph"))
+    let child = std::process::Command::new(morph_e2e::morph_bin())
         .args([
             "serve",
             "--port",

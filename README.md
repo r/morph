@@ -2,7 +2,7 @@
 
 **Git for AI-assisted development.** Morph is a version control system that tracks not just *what the files are*, but *what produced them and whether it still works*. Every agent session is recorded as an immutable Run with a full Trace (prompts, tool calls, file reads and edits). Every commit can carry a behavioral contract — which evaluation suite was run, what scores were achieved, under which environment. Merge is gated on **behavioral dominance**: the merged code must be at least as good as both parents on every declared metric, not just a clean text diff.
 
-Morph sits alongside Git and uses the same Merkle-DAG foundations. Run both; drop Git later if you want to. See [docs/MORPH-AND-GIT.md](docs/MORPH-AND-GIT.md).
+Morph runs alongside Git; it never replaces it. You keep using `git commit`, `git push`, and your usual tools. Morph watches from the side: it mirrors each git commit and attaches the agent sessions that led to it. See [docs/MORPH-AND-GIT.md](docs/MORPH-AND-GIT.md).
 
 ## Why you might want this
 
@@ -34,39 +34,49 @@ brew tap r/morph && brew install morph    # macOS, installs `morph` + `morph-mcp
 git clone <morph-repo-url> && cd morph && cargo install --path morph-cli && cargo install --path morph-mcp
 ```
 
-Then in any project:
+Then, once, in any git project:
 
 ```bash
 cd /path/to/your/project
-morph init
-morph commit -m "first morph commit"
+morph init                 # installs git hooks; .morph/ stays out of git
+morph setup claude-code    # record agent sessions (init does this itself
+                           # when the project already uses Claude Code)
 ```
 
-That's it. `morph init` runs alongside `git init` (it'll prompt to create a git repo if there isn't one yet) and installs a relaxed default policy so commits land immediately. `morph commit` wraps `git commit`, snapshots the working tree, and records the commit on Morph's behavioral DAG.
-
-To see your existing work in Morph terms:
+That's it. Keep working the way you do now:
 
 ```bash
-morph status      # changes + recent runs + behavioral-evidence gaps
-morph log         # commit history
-morph head        # current HEAD
+# ... you and your agent edit code ...
+git commit -am "add retry logic"     # plain git; no morph command
 ```
 
-When you want more — recording every agent session, attaching test metrics, gating merges on behavioral dominance — keep reading.
+Each `git commit` is mirrored into Morph by a post-commit hook, and the agent sessions recorded since the previous commit are attached to it. Nothing is added to your git history, and teammates who do not use Morph see no change.
+
+To see what Morph recorded:
+
+```bash
+morph status         # sessions waiting for the next commit, drift, evidence gaps
+morph show HEAD      # the commit, with the sessions behind it (evidence_refs)
+morph inspect recent # browse recorded sessions
+morph log            # commit history
+```
+
+When you want more — attaching test metrics, gating merges on behavioral dominance — keep reading. Those are opt-in; recording is not something you have to remember.
 
 ## When you want more
 
-### Record every agent session in your IDE
+### Record every agent session
 
-After `morph init`, drop in IDE hooks so every prompt, tool call, file edit, and response is recorded as an immutable `Run` + `Trace`:
+Hooks record every prompt, tool call, file edit, and response as an immutable `Run` + `Trace`:
 
 ```bash
-morph setup cursor       # writes .cursor/ (MCP server, hooks, rules)
-morph setup claude-code  # writes .claude/ (MCP server, hooks)
-morph setup opencode     # writes opencode.json + .opencode/plugins/
+morph setup claude-code               # hooks in .claude/settings.local.json (kept out of git)
+morph setup claude-code --scope user  # once per machine: every project with a .morph/
+morph setup cursor                    # writes .cursor/ (MCP server, hooks, rules)
+morph setup opencode                  # writes opencode.json + .opencode/plugins/
 ```
 
-Make sure `morph` and `morph-mcp` are on your PATH, then open the project in your IDE. See the [Cursor](docs/CURSOR-SETUP.md), [Claude Code](docs/CLAUDE-CODE-SETUP.md), and [OpenCode](docs/OPENCODE-SETUP.md) guides for the per-IDE detail.
+Claude Code needs only `morph` on your PATH: the hooks call `morph capture claude-code`, which reads the transcript Claude Code already keeps. Cursor and OpenCode also use `morph-mcp`. See the [Claude Code](docs/CLAUDE-CODE-SETUP.md), [Cursor](docs/CURSOR-SETUP.md), and [OpenCode](docs/OPENCODE-SETUP.md) guides.
 
 ### Tie commits to test results
 
@@ -128,7 +138,7 @@ See [docs/MULTI-MACHINE.md](docs/MULTI-MACHINE.md) and [docs/SERVER-SETUP.md](do
 ## Reference: full command list
 
 ```bash
-morph init [--bare] [--solo] [--git-init|--no-git-init]
+morph init [--bare] [--solo] [--git-init|--no-git-init] [--no-agent-capture]
 morph status [--json]
 morph add <paths>
 morph commit -m <msg> [--from-run <hash>] [--metrics <json>] [--new-cases ids]
@@ -177,7 +187,8 @@ morph forget <hash> [--reason ...] [--remote <name>] [--dry-run] [--yes]
 morph upgrade
 morph gc
 
-morph setup cursor|opencode|claude-code|aoe ...
+morph setup cursor|opencode|aoe ...
+morph setup claude-code [--scope local|project|user] [--mcp]
 morph serve [--repo name=path]... [--port N] [--org-policy file]
 morph visualize [<path>] [--port N]
 ```

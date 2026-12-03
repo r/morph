@@ -35,6 +35,10 @@ pub struct TapEvent {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TapToolCall {
+    /// The recorder's id for this call (`payload.call_id`), when it
+    /// gave one. A tool result names the same id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: Option<String>,
     pub input: Option<String>,
     pub output: Option<String>,
@@ -212,6 +216,7 @@ fn extract_tap_event(event: &TraceEvent) -> TapEvent {
 
 fn extract_tool_call(event: &TraceEvent) -> TapToolCall {
     TapToolCall {
+        id: call_id(event).map(str::to_string),
         name: event
             .payload
             .get("name")
@@ -294,10 +299,9 @@ fn extract_file_event(event: &TraceEvent) -> TapFileEvent {
 /// Group trace events into steps. Each step starts with a prompt/user event
 /// and includes all following events until the next prompt/user event.
 ///
-/// Tool results are paired with their preceding tool call. If a tool result
-/// has a `call_id` or `tool_call_id` in its payload, it matches the tool call
-/// with the same `id`; otherwise it falls back to the most recent unpaired
-/// tool call.
+/// Tool results are paired with their tool call: by `call_id` (or
+/// `tool_call_id`) when the result names one, otherwise with the oldest
+/// call still waiting for a result. See [`pair_tool_result`].
 fn group_into_steps(events: &[TraceEvent]) -> Vec<TapStep> {
     let mut steps: Vec<TapStep> = Vec::new();
     let mut current: Option<TapStep> = None;
@@ -361,29 +365,36 @@ fn group_into_steps(events: &[TraceEvent]) -> Vec<TapStep> {
     steps
 }
 
-/// Pair a tool result with its originating tool call. Prefers matching by
-/// `call_id`/`tool_call_id` in payload; falls back to last unpaired call.
+/// The id that ties a tool call to its result, under either key
+/// recorders use.
+fn call_id(event: &TraceEvent) -> Option<&str> {
+    event
+        .payload
+        .get("call_id")
+        .or_else(|| event.payload.get("tool_call_id"))
+        .and_then(|v| v.as_str())
+}
+
+/// Pair a tool result with its originating tool call.
+///
+/// A result that names a `call_id` goes to the call with that id and
+/// to no other: when no call has it, the result belongs to an event
+/// that is not a tool call (a file read or edit) and is left unpaired.
+/// A result without an id goes to the oldest call still waiting,
+/// because results arrive in call order.
 fn pair_tool_result(
     step: &mut TapStep,
     event: &TraceEvent,
     output: Option<String>,
     error: Option<String>,
 ) {
-    let call_id = event
-        .payload
-        .get("call_id")
-        .or_else(|| event.payload.get("tool_call_id"))
-        .and_then(|v| v.as_str());
-
-    let idx = if let Some(cid) = call_id {
-        step.tool_calls
+    let idx = match call_id(event) {
+        Some(cid) => step
+            .tool_calls
             .iter()
-            .position(|tc| tc.name.as_deref() == Some(cid) || tc.input.as_deref() == Some(cid))
-    } else {
-        None
+            .position(|tc| tc.id.as_deref() == Some(cid)),
+        None => step.tool_calls.iter().position(|tc| tc.output.is_none()),
     };
-
-    let idx = idx.or_else(|| step.tool_calls.iter().rposition(|tc| tc.output.is_none()));
 
     if let Some(i) = idx {
         let tc = &mut step.tool_calls[i];
@@ -1356,7 +1367,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_pairs_with_last_unpaired() {
+    fn tool_results_without_ids_pair_in_call_order() {
         let mut events = make_trace_events(&[("prompt", "Do work")]);
 
         let mut tc1 = BTreeMap::new();
@@ -1404,9 +1415,96 @@ mod tests {
         let steps = group_into_steps(&events);
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].tool_calls.len(), 2);
-        // Last unpaired gets first result, then second result gets remaining
-        assert!(steps[0].tool_calls[1].output.is_some());
-        assert!(steps[0].tool_calls[0].output.is_some());
+        // Results without ids arrive in call order: first result,
+        // first unpaired call.
+        assert_eq!(
+            steps[0].tool_calls[0].output.as_deref(),
+            Some("contents of a")
+        );
+        assert_eq!(steps[0].tool_calls[1].output.as_deref(), Some("written"));
+    }
+
+    fn tool_event(seq: u64, kind: &str, fields: &[(&str, &str)]) -> TraceEvent {
+        TraceEvent {
+            id: format!("evt_{seq}"),
+            seq,
+            ts: "2026-01-01T00:00:00Z".into(),
+            kind: kind.into(),
+            payload: fields
+                .iter()
+                .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn tool_result_pairs_by_call_id_when_results_arrive_out_of_order() {
+        let mut events = make_trace_events(&[("prompt", "Do work")]);
+        events.push(tool_event(
+            1,
+            "tool_call",
+            &[("name", "Bash"), ("call_id", "a"), ("text", "ls")],
+        ));
+        events.push(tool_event(
+            2,
+            "tool_call",
+            &[("name", "Bash"), ("call_id", "b"), ("text", "pwd")],
+        ));
+        events.push(tool_event(
+            3,
+            "tool_call",
+            &[("name", "Bash"), ("call_id", "c"), ("text", "id")],
+        ));
+        events.push(tool_event(
+            4,
+            "tool_result",
+            &[("call_id", "b"), ("text", "/repo")],
+        ));
+        events.push(tool_event(
+            5,
+            "tool_result",
+            &[("call_id", "a"), ("text", "file.txt")],
+        ));
+        events.push(tool_event(
+            6,
+            "tool_result",
+            &[("call_id", "c"), ("text", "uid=501")],
+        ));
+
+        let steps = group_into_steps(&events);
+
+        let calls = &steps[0].tool_calls;
+        assert_eq!(calls[0].id.as_deref(), Some("a"));
+        assert_eq!(calls[0].output.as_deref(), Some("file.txt"));
+        assert_eq!(calls[1].output.as_deref(), Some("/repo"));
+        assert_eq!(calls[2].output.as_deref(), Some("uid=501"));
+    }
+
+    #[test]
+    fn result_of_a_file_event_is_not_given_to_another_tool_call() {
+        // A Read is a `file_read` event, not a tool call. Its result
+        // names the Read's id and must not land on the pending Bash.
+        let mut events = make_trace_events(&[("prompt", "Do work")]);
+        events.push(tool_event(
+            1,
+            "tool_call",
+            &[("name", "Bash"), ("call_id", "bash-1"), ("text", "make")],
+        ));
+        events.push(tool_event(
+            2,
+            "file_read",
+            &[("name", "Read"), ("call_id", "read-1"), ("path", "a.rs")],
+        ));
+        events.push(tool_event(
+            3,
+            "tool_result",
+            &[("call_id", "read-1"), ("text", "fn main() {}")],
+        ));
+
+        let steps = group_into_steps(&events);
+
+        assert_eq!(steps[0].tool_calls.len(), 1);
+        assert_eq!(steps[0].tool_calls[0].output, None);
     }
 
     #[test]

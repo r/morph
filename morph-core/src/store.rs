@@ -171,7 +171,7 @@ pub trait Store {
     /// walks `refs_dir()`, so existing in-process stores keep working
     /// with no extra code.
     fn list_refs(&self, prefix: &str) -> Result<Vec<(String, Hash)>, MorphError> {
-        let root = self.refs_dir().join(prefix);
+        let root = ref_path(&self.refs_dir(), prefix)?;
         if !root.is_dir() {
             return Ok(Vec::new());
         }
@@ -408,14 +408,25 @@ impl FsStore {
         }
     }
 
-    /// Open a concrete FsStore by reading the store version from config.json.
+    /// Open the store at `morph_dir` with the hashing and layout its
+    /// recorded store version uses. The one place that maps a version
+    /// to a backend: [`crate::open_store`] goes through it too.
     pub fn from_store_version(morph_dir: &Path) -> Result<Self, MorphError> {
+        use crate::repo::{
+            STORE_VERSION_0_2, STORE_VERSION_0_3, STORE_VERSION_0_4, STORE_VERSION_0_5,
+        };
         let version = crate::repo::read_repo_version(morph_dir)?;
         Ok(match version.as_str() {
-            "0.4" => Self::new_git_fanout(morph_dir),
-            "0.2" | "0.3" => Self::new_git(morph_dir),
+            STORE_VERSION_0_5 | STORE_VERSION_0_4 => Self::new_git_fanout(morph_dir),
+            STORE_VERSION_0_2 | STORE_VERSION_0_3 => Self::new_git(morph_dir),
             _ => Self::new(morph_dir),
         })
+    }
+
+    /// Hashes of the prompt blobs (`kind: "prompt"`), from the
+    /// `prompts/` index.
+    pub fn list_prompt_blobs(&self) -> Result<Vec<Hash>, MorphError> {
+        fs_list_hashes_from_dir(&self.root.join("prompts"))
     }
 
     pub fn objects_dir(&self) -> PathBuf {
@@ -430,7 +441,7 @@ impl FsStore {
         self.layout
     }
 
-    fn object_path(&self, hash: &Hash) -> PathBuf {
+    pub fn object_path(&self, hash: &Hash) -> PathBuf {
         let hex = hash.to_string();
         match self.layout {
             ObjectLayout::Flat => self.objects_dir().join(format!("{}.json", hex)),
@@ -528,8 +539,11 @@ impl FsStore {
         tombstone: &crate::objects::Tombstone,
     ) -> Result<Hash, MorphError> {
         let original_hash = Hash::from_hex(&tombstone.original_hash)?;
-        let _ = self.delete_object(&original_hash);
-        let _ = self.delete_from_type_indexes(&original_hash);
+        // A delete that fails must fail the forget: recording a
+        // tombstone while the bytes are still on disk would claim a
+        // retirement that did not happen. An absent object is fine.
+        self.delete_object(&original_hash)?;
+        self.delete_from_type_indexes(&original_hash)?;
         let obj = MorphObject::Tombstone(tombstone.clone());
         let tombstone_hash = self.put(&obj)?;
         let marker_path = self.forgotten_marker_path(&original_hash);
@@ -569,7 +583,7 @@ impl FsStore {
     /// Used by `forget_local` to scrub the by-type indexes after
     /// deleting the primary `objects/<hash>.json`. Idempotent.
     pub fn delete_from_type_indexes(&self, hash: &Hash) -> Result<(), MorphError> {
-        for dir in ALL_TYPE_INDEX_DIRS {
+        for dir in ALL_TYPE_INDEX_DIRS.iter().chain(KIND_INDEX_DIRS) {
             let p = self.root.join(dir).join(format!("{}.json", hash));
             if p.exists() {
                 std::fs::remove_file(&p)?;
@@ -833,6 +847,11 @@ const ALL_TYPE_INDEX_DIRS: &[&str] = &[
     "tombstones",
 ];
 
+/// Index directories keyed by a blob's `kind` rather than by object
+/// type (see [`type_indexes_for_object`]). `prompts/` holds a full
+/// copy of each prompt's text, so every scrub must cover it.
+const KIND_INDEX_DIRS: &[&str] = &["prompts"];
+
 fn fs_get(object_path: &Path, hash: &Hash) -> Result<MorphObject, MorphError> {
     let bytes = std::fs::read(object_path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -1048,8 +1067,30 @@ fn ensure_type_index(
     Ok(())
 }
 
+/// Resolve a ref name to its file under `refs_dir`, or refuse it.
+///
+/// A ref name is a relative `/`-separated path of ordinary components.
+/// Names reach this function from the command line and from a remote
+/// peer (`remote-helper`, fetched branch names), so anything that could
+/// step outside `refs_dir` is an error: an absolute path, an empty,
+/// `.` or `..` component, a backslash, a NUL.
+fn ref_path(refs_dir: &Path, name: &str) -> Result<PathBuf, MorphError> {
+    let ordinary = !name.is_empty()
+        && !name.contains(['\\', '\0'])
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+        && Path::new(name)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !ordinary {
+        return Err(MorphError::Other(format!("invalid ref name: {:?}", name)));
+    }
+    Ok(refs_dir.join(name))
+}
+
 fn fs_ref_read(refs_dir: &Path, name: &str) -> Result<Option<Hash>, MorphError> {
-    let path = refs_dir.join(name);
+    let path = ref_path(refs_dir, name)?;
     if !path.exists() {
         return Ok(None);
     }
@@ -1061,18 +1102,16 @@ fn fs_ref_read(refs_dir: &Path, name: &str) -> Result<Option<Hash>, MorphError> 
 }
 
 fn fs_ref_write(refs_dir: &Path, name: &str, hash: &Hash) -> Result<(), MorphError> {
-    let path = refs_dir.join(name);
+    let path = ref_path(refs_dir, name)?;
     if let Some(parent) = path.parent() {
-        if path != *refs_dir {
-            std::fs::create_dir_all(parent)?;
-        }
+        std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&path, hash.to_string())?;
     Ok(())
 }
 
 fn fs_ref_read_raw(refs_dir: &Path, name: &str) -> Result<Option<String>, MorphError> {
-    let path = refs_dir.join(name);
+    let path = ref_path(refs_dir, name)?;
     if !path.exists() {
         return Ok(None);
     }
@@ -1081,11 +1120,9 @@ fn fs_ref_read_raw(refs_dir: &Path, name: &str) -> Result<Option<String>, MorphE
 }
 
 fn fs_ref_write_raw(refs_dir: &Path, name: &str, value: &str) -> Result<(), MorphError> {
-    let path = refs_dir.join(name);
+    let path = ref_path(refs_dir, name)?;
     if let Some(parent) = path.parent() {
-        if path != *refs_dir {
-            std::fs::create_dir_all(parent)?;
-        }
+        std::fs::create_dir_all(parent)?;
     }
     let content = if value.ends_with('\n') {
         value.to_string()
@@ -1097,7 +1134,7 @@ fn fs_ref_write_raw(refs_dir: &Path, name: &str, value: &str) -> Result<(), Morp
 }
 
 fn fs_ref_delete(refs_dir: &Path, name: &str) -> Result<(), MorphError> {
-    let path = refs_dir.join(name);
+    let path = ref_path(refs_dir, name)?;
     if !path.exists() {
         return Err(MorphError::NotFound(format!("ref '{}' not found", name)));
     }
@@ -2333,5 +2370,64 @@ mod tests {
             vec![h],
             "fast path must not touch unrelated fanout subdirs"
         );
+    }
+
+    #[test]
+    fn ref_names_cannot_leave_the_refs_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let morph_dir = dir.path().join(".morph");
+        std::fs::create_dir_all(morph_dir.join("refs")).unwrap();
+        std::fs::write(morph_dir.join("config.json"), "{\"keep\": true}").unwrap();
+        let store = FsStore::new_git_fanout(&morph_dir);
+        let hash = Hash::from_hex(&"a".repeat(64)).unwrap();
+        let outside = dir.path().join("outside.txt");
+        let absolute = outside.to_string_lossy().into_owned();
+
+        for bad in [
+            "../config.json",
+            "heads/../../config.json",
+            "heads/x/../main",
+            "heads//main",
+            "heads/./main",
+            "heads\\main",
+            "",
+            "heads/",
+            absolute.as_str(),
+        ] {
+            assert!(store.ref_write(bad, &hash).is_err(), "write {bad:?}");
+            assert!(
+                store.ref_write_raw(bad, "ref: heads/main").is_err(),
+                "write_raw {bad:?}"
+            );
+            assert!(store.ref_read(bad).is_err(), "read {bad:?}");
+            assert!(store.ref_read_raw(bad).is_err(), "read_raw {bad:?}");
+            assert!(store.ref_delete(bad).is_err(), "delete {bad:?}");
+        }
+        assert!(store.list_refs("../..").is_err());
+
+        assert_eq!(
+            std::fs::read_to_string(morph_dir.join("config.json")).unwrap(),
+            "{\"keep\": true}"
+        );
+        assert!(!outside.exists());
+    }
+
+    #[test]
+    fn nested_ref_names_still_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let morph_dir = dir.path().join(".morph");
+        std::fs::create_dir_all(morph_dir.join("refs")).unwrap();
+        let store = FsStore::new_git_fanout(&morph_dir);
+        let hash = Hash::from_hex(&"b".repeat(64)).unwrap();
+
+        store.ref_write("heads/feature/x", &hash).unwrap();
+        store.ref_write_raw("HEAD", "ref: heads/feature/x").unwrap();
+
+        assert_eq!(store.ref_read("heads/feature/x").unwrap(), Some(hash));
+        assert_eq!(
+            store.list_refs("heads").unwrap(),
+            vec![("feature/x".to_string(), hash)]
+        );
+        assert_eq!(store.ref_read("heads/missing").unwrap(), None);
     }
 }

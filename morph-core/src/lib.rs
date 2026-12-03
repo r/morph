@@ -4,6 +4,7 @@
 //! it stores, versions, and gates on behavioral contracts.
 
 pub mod annotate;
+pub mod capture;
 pub mod commit;
 pub mod commit_config;
 pub mod diff;
@@ -117,13 +118,13 @@ pub use reference::{
     git_parents, handle_post_checkout, handle_post_rewrite, handle_pre_merge_commit,
     install_post_commit_hook, install_reference_hooks, is_git_working_tree,
     list_stale_certifications, list_unmerged_paths, lookup_branch_git_sha,
-    lookup_morph_for_git_sha, merge_ref_path, pending_certifications, read_git_commit,
-    read_merge_breadcrumb, rebuild_merge_commit, reference_mode_hooks,
+    lookup_morph_for_git_sha, merge_ref_path, path_spellings, pending_certifications,
+    read_git_commit, read_merge_breadcrumb, rebuild_merge_commit, reference_mode_hooks,
     run_git_commit_with_morph_internal, run_git_merge_abort_with_morph_internal,
-    run_git_merge_with_morph_internal, sync_to_head, sync_to_head_with_origin,
+    run_git_merge_with_morph_internal, sync_to_head, sync_to_head_with, sync_to_head_with_origin,
     write_merge_breadcrumb, BranchSyncOutcome, CheckoutOutcome, DriftSummary, GitCommitInfo,
     GitMergeOutcome, HookInstallReport, MergeRebuildOpts, PreMergeOutcome,
-    ReferenceMergeBreadcrumb, RewriteOutcome, SyncOutcome, POST_CHECKOUT_HOOK_SCRIPT,
+    ReferenceMergeBreadcrumb, RewriteOutcome, SyncOpts, SyncOutcome, POST_CHECKOUT_HOOK_SCRIPT,
     POST_COMMIT_HOOK_SCRIPT, POST_MERGE_HOOK_SCRIPT, POST_REWRITE_HOOK_SCRIPT,
     PRE_MERGE_COMMIT_HOOK_SCRIPT,
 };

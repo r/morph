@@ -137,10 +137,18 @@ impl SshUrl {
     /// notation (`ssh://user@[::1]:22/repo`); the legacy scp form
     /// does not (it's ambiguous with `:` inside the host).
     pub fn parse(s: &str) -> Option<Self> {
-        if let Some(rest) = s.strip_prefix("ssh://") {
-            return parse_ssh_scheme(rest);
+        let url = match s.strip_prefix("ssh://") {
+            Some(rest) => parse_ssh_scheme(rest),
+            None => parse_scp_form(s),
+        }?;
+        // The user and host become one `ssh` argument. One that starts
+        // with `-` is read by ssh as an option (`-oProxyCommand=...`
+        // runs a local command), so it is not a URL.
+        let looks_like_option = |part: &str| part.starts_with('-');
+        if looks_like_option(&url.host) || url.user.as_deref().is_some_and(looks_like_option) {
+            return None;
         }
-        parse_scp_form(s)
+        Some(url)
     }
 }
 
@@ -1019,5 +1027,22 @@ mod tests {
             "expected NotFound, got: {:?}",
             err
         );
+    }
+
+    #[test]
+    fn a_host_or_user_that_looks_like_an_ssh_option_is_not_a_url() {
+        // `ssh -oProxyCommand=... x` would run a local command.
+        for bad in [
+            "ssh://-oProxyCommand=touch pwned/repo",
+            "ssh://-oProxyCommand=x@host/repo",
+            "ssh://user@-oProxyCommand=x/repo",
+            "-oProxyCommand=x:repo",
+            "user@-oProxyCommand=x:repo",
+            "-luser@host:repo",
+        ] {
+            assert_eq!(SshUrl::parse(bad), None, "{bad:?}");
+        }
+        assert!(SshUrl::parse("ssh://user@my-host.example/repo").is_some());
+        assert!(SshUrl::parse("me@my-host:repo").is_some());
     }
 }

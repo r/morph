@@ -1,0 +1,210 @@
+# Agent session capture as a side product of working in a git repo.
+#
+# Contract:
+#  - `morph capture claude-code` reads a Claude Code hook payload on
+#    stdin and records the unread part of the session transcript as a
+#    Run + Trace. It labels user and assistant text from the transcript
+#    entry's `type`, classifies Claude Code's tools, and counts tokens
+#    once per message.
+#  - Capture is incremental: a second call records only what is new.
+#  - A plain `git commit` carries the sessions recorded since the
+#    previous commit (`evidence_refs`, `contributors`). No morph command
+#    is needed for that.
+#  - A commit made before any end-of-turn hook ran (an agent committing
+#    mid-turn) still carries the session, because the session was
+#    registered at SessionStart and the commit flushes it.
+#  - The command never fails its caller and does nothing outside a
+#    morph repository.
+
+- name: capture_claude_code_records_a_session_with_correct_roles_and_tools
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && git commit --allow-empty -q -m first"
+    - morph: [init, "${repo}"]
+    - write_file:
+        path: .git/transcript.jsonl
+        content: |
+          {"type":"session-owner","sessionId":"s1"}
+          {"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"add a greeting file"}}
+          {"type":"api-request-blob","hash":"h","message":{"role":"user","content":[{"type":"text","text":"DUPLICATE-BOOKKEEPING"}]}}
+          {"type":"assistant","timestamp":"2026-01-01T00:00:02Z","version":"2.1.300","message":{"id":"m1","role":"assistant","model":"claude-test-1","content":[{"type":"thinking","thinking":"PRIVATE-THOUGHT"}],"usage":{"input_tokens":100,"output_tokens":7}}}
+          {"type":"assistant","timestamp":"2026-01-01T00:00:03Z","version":"2.1.300","message":{"id":"m1","role":"assistant","model":"claude-test-1","content":[{"type":"tool_use","id":"t1","name":"Write","input":{"file_path":"${repo}/greeting.txt","content":"hello\n"}}],"usage":{"input_tokens":100,"output_tokens":9}}}
+          {"type":"user","timestamp":"2026-01-01T00:00:04Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"File created"}]}}
+          {"type":"assistant","timestamp":"2026-01-01T00:00:05Z","version":"2.1.300","message":{"id":"m2","role":"assistant","model":"claude-test-1","content":[{"type":"text","text":"Created greeting.txt"}],"usage":{"input_tokens":50,"output_tokens":4}}}
+    - write_file:
+        path: .git/stop.json
+        content: '{"session_id":"s1","transcript_path":"${repo}/.git/transcript.jsonl","cwd":"${repo}","hook_event_name":"Stop","last_assistant_message":"Created greeting.txt"}'
+    - shell: "morph capture claude-code --strict < .git/stop.json > .git/run_hash.txt"
+    - shell: "morph session show \"$(cat .git/run_hash.txt)\" --json --with-trace > .git/session.txt"
+    # Roles come from the entry type; the prompt is a user event.
+    - shell: "grep -q 'add a greeting file' .git/session.txt && grep -q 'Created greeting.txt' .git/session.txt"
+    - shell: "grep -q '\"model\": \"claude-test-1\"' .git/session.txt && grep -q '\"id\": \"claude-code\"' .git/session.txt && grep -q '\"version\": \"2.1.300\"' .git/session.txt"
+    # Tokens: m1 counted once (its last line), plus m2.
+    - shell: "grep -q '\"input_tokens\": 150' .git/session.txt && grep -q '\"output_tokens\": 13' .git/session.txt"
+    # Bookkeeping entries and thinking are not recorded.
+    - shell: "! grep -q 'DUPLICATE-BOOKKEEPING' .git/session.txt && ! grep -q 'PRIVATE-THOUGHT' .git/session.txt"
+    - morph: [inspect, show, all]
+      stdout_contains:
+        - "add a greeting file"
+    - morph: [status]
+      stdout_contains:
+        - "Agent sessions: 1 recorded since the last commit"
+
+- name: capture_claude_code_is_incremental
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && git commit --allow-empty -q -m first"
+    - morph: [init, "${repo}"]
+    - write_file:
+        path: .git/transcript.jsonl
+        content: |
+          {"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"first prompt"}}
+    - write_file:
+        path: .git/stop.json
+        content: '{"session_id":"s1","transcript_path":"${repo}/.git/transcript.jsonl","cwd":"${repo}","hook_event_name":"Stop"}'
+    - shell: "morph capture claude-code --strict < .git/stop.json"
+    # Nothing new: no second run.
+    - shell: "morph capture claude-code --strict < .git/stop.json"
+    - shell: "test \"$(morph session list | wc -l | tr -d ' ')\" = 1"
+    - shell: "printf '%s\\n' '{\"type\":\"user\",\"timestamp\":\"2026-01-01T00:01:00Z\",\"message\":{\"role\":\"user\",\"content\":\"second prompt\"}}' >> .git/transcript.jsonl"
+    - shell: "morph capture claude-code --strict < .git/stop.json > .git/second.txt"
+    - shell: "test \"$(morph session list | wc -l | tr -d ' ')\" = 2"
+    # The second run holds only the new prompt and points at the first.
+    - shell: "morph session show \"$(cat .git/second.txt)\" --json --with-trace > .git/session.txt"
+    - shell: "grep -q 'second prompt' .git/session.txt && ! grep -q 'first prompt' .git/session.txt && grep -q 'previous_run' .git/session.txt"
+
+- name: plain_git_commit_carries_the_sessions_recorded_since_the_last_commit
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && git commit --allow-empty -q -m first"
+    - morph: [init, "${repo}"]
+    - write_file:
+        path: .git/transcript.jsonl
+        content: |
+          {"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"write a.txt"}}
+    - write_file:
+        path: .git/stop.json
+        content: '{"session_id":"s1","transcript_path":"${repo}/.git/transcript.jsonl","cwd":"${repo}","hook_event_name":"Stop"}'
+    - shell: "morph capture claude-code --strict < .git/stop.json > .git/run_hash.txt"
+    - shell: "echo hi > a.txt && git add a.txt && git commit -q -m 'add a'"
+    - morph: [show, HEAD]
+      stdout_contains:
+        - '"morph_origin": "git-hook"'
+        - '"evidence_refs"'
+        - '"id": "claude-code"'
+        - '"role": "agent"'
+    - shell: "morph show HEAD | grep -q \"$(cat .git/run_hash.txt)\""
+    # The journal is drained; the next commit starts clean.
+    - morph: [status]
+      stdout_not_contains:
+        - "Agent sessions:"
+    - shell: "echo more >> a.txt && git commit -q -am 'edit a'"
+    - shell: "! morph show HEAD | grep -q \"$(cat .git/run_hash.txt)\""
+
+- name: commit_made_mid_turn_still_carries_the_session
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && git commit --allow-empty -q -m first"
+    - morph: [init, "${repo}"]
+    # SessionStart registers the transcript; no Stop hook has run yet.
+    - write_file:
+        path: .git/start.json
+        content: '{"session_id":"s1","transcript_path":"${repo}/.git/transcript.jsonl","cwd":"${repo}","hook_event_name":"SessionStart","source":"startup"}'
+    - shell: "morph capture claude-code --strict < .git/start.json"
+    - shell: "test -z \"$(morph session list)\""
+    - write_file:
+        path: .git/transcript.jsonl
+        content: |
+          {"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"commit the change yourself"}}
+    # The agent runs `git commit` inside its turn.
+    - shell: "echo hi > a.txt && git add a.txt && git commit -q -m 'agent commit'"
+    - morph: [show, HEAD]
+      stdout_contains:
+        - '"evidence_refs"'
+        - '"id": "claude-code"'
+    - shell: "morph inspect show all | grep -q 'commit the change yourself'"
+
+- name: morph_commit_carries_sessions_too
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && git commit --allow-empty -q -m first"
+    - morph: [init, "${repo}"]
+    - write_file:
+        path: .git/transcript.jsonl
+        content: |
+          {"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"write a.txt"}}
+    - write_file:
+        path: .git/stop.json
+        content: '{"session_id":"s1","transcript_path":"${repo}/.git/transcript.jsonl","cwd":"${repo}","hook_event_name":"Stop"}'
+    - shell: "morph capture claude-code --strict < .git/stop.json > .git/run_hash.txt"
+    - shell: "echo hi > a.txt"
+    - morph: [commit, -m, "add a", --metrics, '{"tests_passed": 1, "tests_total": 1}']
+      stderr_contains:
+        - "attaching 1 agent session"
+    - shell: "morph show HEAD | grep -q \"$(cat .git/run_hash.txt)\""
+    - morph: [show, HEAD]
+      stdout_contains:
+        - '"morph_origin": "cli"'
+        - '"id": "claude-code"'
+
+- name: capture_never_fails_the_agent
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && git commit --allow-empty -q -m first"
+    - morph: [init, "${repo}"]
+    # Garbage payload, missing transcript, empty stdin: exit 0, silent.
+    - shell: "test -z \"$(echo 'not json' | morph capture claude-code 2>&1)\""
+    - shell: "test -z \"$(morph capture claude-code 2>&1 < /dev/null)\""
+    - write_file:
+        path: .git/stop.json
+        content: '{"session_id":"s1","transcript_path":"${repo}/.git/no-such-file.jsonl","cwd":"${repo}","hook_event_name":"Stop"}'
+    - shell: "test -z \"$(morph capture claude-code 2>&1 < .git/stop.json)\""
+    # The failure is logged for the user to find.
+    - shell: "test -s .morph/hooks/logs/capture.log"
+    # --strict reports it instead.
+    - shell: "! morph capture claude-code --strict < .git/stop.json 2>/dev/null"
+    - shell: "test -z \"$(morph session list)\""
+
+- name: capture_does_nothing_outside_a_morph_repo
+  init: false
+  steps:
+    - write_file:
+        path: transcript.jsonl
+        content: |
+          {"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"hello"}}
+    - write_file:
+        path: stop.json
+        content: '{"session_id":"s1","transcript_path":"${repo}/transcript.jsonl","cwd":"${repo}","hook_event_name":"Stop"}'
+    - shell: "test -z \"$(morph capture claude-code --strict 2>&1 < stop.json)\""
+  assert:
+    - kind: dir_not_exists
+      path: .morph
+
+# ── adopting morph in a repository that already has history ───────────
+#
+# History older than `morph init` stays in git. A fresh init reads as
+# healthy, and the first `git commit` mirrors the commit init was bound
+# to plus the new one, not one mirror per commit of old history.
+
+- name: init_in_an_existing_repo_reports_no_drift_and_never_mirrors_old_history
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && git commit --allow-empty -q -m one && git commit --allow-empty -q -m two && git commit --allow-empty -q -m three"
+    - morph: [init, "${repo}"]
+    - morph: [status]
+      stdout_contains:
+        - "drift:           up to date"
+      stdout_not_contains:
+        - "unmirrored"
+        - "reference-sync"
+    - shell: "echo hi > a.txt && git add a.txt && git commit -q -m four"
+    - shell: "test \"$(morph log --oneline | wc -l | tr -d ' ')\" = 2"
+    - morph: [log, --oneline]
+      stdout_contains:
+        - "four"
+        - "three"
+      stdout_not_contains:
+        - "two"
+    - morph: [status]
+      stdout_contains:
+        - "drift:           up to date"

@@ -1,10 +1,13 @@
 //! Morph CLI: read path and manual write operations.
 
+mod capture;
 mod cli;
 mod inspect;
 mod remote_helper;
 #[cfg(feature = "cursor-setup")]
 mod setup;
+#[cfg(feature = "cursor-setup")]
+mod setup_claude;
 
 use clap::Parser;
 use cli::*;
@@ -525,6 +528,65 @@ fn do_session_record(
     Ok(())
 }
 
+/// The last step of `morph init`: when the project already uses Claude
+/// Code, turn session capture on. The hooks go to the local settings
+/// file, which git never sees, so this is safe to do without asking. A
+/// failure is a warning: the repository itself initialized fine.
+#[cfg(feature = "cursor-setup")]
+fn init_agent_capture(project_root: &std::path::Path, opted_out: bool) {
+    if opted_out {
+        return;
+    }
+    if !setup_claude::detected(project_root) {
+        println!(
+            "  agent sessions: not recorded yet — `morph setup claude-code` turns it on \
+             (`--scope user` for every project; also: cursor, opencode)"
+        );
+        return;
+    }
+    let opts = setup_claude::Options {
+        scope: ClaudeScope::Local,
+        mcp: false,
+        user_config_dir: None,
+    };
+    match setup_claude::setup(project_root, &opts) {
+        Ok(_) => println!(
+            "  agent sessions: Claude Code sessions are recorded \
+             (hooks in .claude/settings.local.json, kept out of git)"
+        ),
+        Err(e) => eprintln!(
+            "warning: could not set up Claude Code session capture: {e}. \
+             Run `morph setup claude-code` to retry."
+        ),
+    }
+}
+
+/// `1 thing` / `2 things`.
+fn count_noun(n: usize, noun: &str) -> String {
+    format!("{} {}{}", n, noun, if n == 1 { "" } else { "s" })
+}
+
+/// One-line report of what a git-hook sync did.
+fn print_sync_outcome(outcome: &morph_core::SyncOutcome) {
+    if outcome.already_synced {
+        println!("Already up to date.");
+        return;
+    }
+    let Some(sha) = outcome.git_sha.as_deref() else {
+        return;
+    };
+    let sessions = match outcome.sessions_attached {
+        0 => String::new(),
+        n => format!(", {} attached", count_noun(n, "agent session")),
+    };
+    println!(
+        "Synced {} (HEAD {}){}.",
+        count_noun(outcome.created, "git commit"),
+        hex_prefix(sha, 8),
+        sessions,
+    );
+}
+
 /// Dispatch a git-hook event into the right per-event handler. Called
 /// from `morph hook <event>`, which is what every installed
 /// reference-mode hook stub `exec`s. Errors out loudly when:
@@ -554,22 +616,18 @@ fn run_hook(event: &str, args: &[String]) -> anyhow::Result<()> {
             // and a later `git commit` triggers `sync_to_head`'s
             // walk-back-to-last-mirrored logic — better than silently
             // under-reporting.
-            let outcome = morph_core::sync_to_head(store.as_ref(), &repo_root, version)?;
-            if outcome.already_synced {
-                println!("Already up to date.");
-            } else if let Some(sha) = outcome.git_sha.as_deref() {
-                let plural = if outcome.created == 1 {
-                    "commit"
-                } else {
-                    "commits"
-                };
-                println!(
-                    "Synced {} git {} (HEAD {}).",
-                    outcome.created,
-                    plural,
-                    hex_prefix(sha, 8),
-                );
-            }
+            // The user (or their agent) just committed here, so the
+            // sessions captured since the last commit produced it.
+            let outcome = morph_core::sync_to_head_with(
+                store.as_ref(),
+                &repo_root,
+                &morph_core::SyncOpts {
+                    origin: "git-hook",
+                    morph_version: version,
+                    attach_pending_sessions: true,
+                },
+            )?;
+            print_sync_outcome(&outcome);
         }
         "post-checkout" => {
             // git passes: <prev_sha> <new_sha> <branch_flag>
@@ -624,21 +682,7 @@ fn run_hook(event: &str, args: &[String]) -> anyhow::Result<()> {
             // last-mirrored ancestor and mirrors every commit in the
             // span, so `created` may be > 1.
             let outcome = morph_core::sync_to_head(store.as_ref(), &repo_root, version)?;
-            if outcome.already_synced {
-                println!("Already up to date.");
-            } else if let Some(sha) = outcome.git_sha.as_deref() {
-                let plural = if outcome.created == 1 {
-                    "commit"
-                } else {
-                    "commits"
-                };
-                println!(
-                    "Synced {} git {} (HEAD {}).",
-                    outcome.created,
-                    plural,
-                    hex_prefix(sha, 8),
-                );
-            }
+            print_sync_outcome(&outcome);
         }
         "pre-merge-commit" => {
             // PR 10: Solo-submode gate. Fires while git is mid-merge
@@ -831,7 +875,21 @@ fn run_reference_commit(
     )
     .map_err(|e| anyhow::anyhow!("{}", e))?;
 
-    let outcome = morph_core::sync_to_head_with_origin(store, repo_root, "cli", Some(version))?;
+    let outcome = morph_core::sync_to_head_with(
+        store,
+        repo_root,
+        &morph_core::SyncOpts {
+            origin: "cli",
+            morph_version: Some(version),
+            attach_pending_sessions: true,
+        },
+    )?;
+    if outcome.sessions_attached > 0 {
+        eprintln!(
+            "attaching {} recorded since the last commit",
+            count_noun(outcome.sessions_attached, "agent session")
+        );
+    }
     let mirrored_hash = outcome.new_commit.ok_or_else(|| {
         anyhow::anyhow!(
             "git commit {} did not produce a new morph commit (already mirrored?)",
@@ -1095,14 +1153,27 @@ fn run_reference_commit(
             suite: final_suite,
             observed_metrics: observed_metrics.clone(),
         };
+        // The mirror already carries the agent sessions captured since
+        // the last commit. The eval run's evidence is added to them,
+        // not put in their place.
         if let Some(refs) = &evidence_refs {
-            new_commit.evidence_refs = Some(refs.clone());
+            let merged = new_commit.evidence_refs.get_or_insert_with(Vec::new);
+            for r in refs {
+                if !merged.contains(r) {
+                    merged.push(r.clone());
+                }
+            }
         }
         if let Some(ec) = &env_constraints {
             new_commit.env_constraints = Some(ec.clone());
         }
-        if let Some(c) = &commit_contributors {
-            new_commit.contributors = Some(c.clone());
+        if let Some(contributors) = &commit_contributors {
+            let merged = new_commit.contributors.get_or_insert_with(Vec::new);
+            for c in contributors {
+                if !merged.iter().any(|m| m.id == c.id) {
+                    merged.push(c.clone());
+                }
+            }
         }
         if let Some(h) = &human_edits {
             new_commit.human_edits = Some(h.clone());
@@ -1904,6 +1975,7 @@ fn main() -> anyhow::Result<()> {
             solo,
             git_init,
             no_git_init,
+            no_agent_capture,
         } => {
             verbose_msg(
                 verbose,
@@ -2070,6 +2142,10 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
             }
+            #[cfg(feature = "cursor-setup")]
+            init_agent_capture(&path, no_agent_capture);
+            #[cfg(not(feature = "cursor-setup"))]
+            let _ = no_agent_capture;
             // The opinionated default policy (with `git-hook` carve-
             // out) is correctness-load-bearing for reference mode, so
             // even `--no-default-policy` keeps it. The flag still has
@@ -2206,6 +2282,8 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
+        Command::Capture { agent, strict } => capture::run(agent, strict, verbose)?,
+
         Command::Hook { event, args } => {
             run_hook(&event, &args)?;
         }
@@ -2311,25 +2389,48 @@ fn main() -> anyhow::Result<()> {
                     }
                 );
             }
-            SetupCmd::ClaudeCode { path } => {
+            SetupCmd::ClaudeCode { path, scope, mcp } => {
                 let root = std::path::Path::new(&path)
                     .canonicalize()
                     .unwrap_or_else(|_| path.clone());
                 verbose_msg(
                     verbose,
-                    &format!("setting up Claude Code integration at {}", root.display()),
+                    &format!("setting up Claude Code capture at {}", root.display()),
                 );
-                let report = setup::setup_claude_code(&root)?;
-                println!("Claude Code integration installed in {}", root.display());
-                println!("  Hook scripts: {}", report.hooks_written.join(", "));
+                let user_dir = setup_claude::user_config_dir();
+                let report = setup_claude::setup(
+                    &root,
+                    &setup_claude::Options {
+                        scope,
+                        mcp,
+                        user_config_dir: user_dir.as_deref(),
+                    },
+                )?;
+                println!("Claude Code sessions are now recorded.");
                 println!(
-                    "  .claude/settings.json: {}",
-                    if report.settings_json_updated {
-                        "updated"
-                    } else {
-                        "unchanged"
-                    }
+                    "  hooks ({}): {}",
+                    report.events.join(", "),
+                    report.settings_path.display()
                 );
+                match scope {
+                    ClaudeScope::Local if report.git_excluded => {
+                        println!("  kept out of git (.git/info/exclude); teammates see no change")
+                    }
+                    ClaudeScope::Local => println!("  kept out of git; teammates see no change"),
+                    ClaudeScope::Project => println!(
+                        "  shared with the team once committed; the hook does nothing where morph is not installed"
+                    ),
+                    ClaudeScope::User => println!(
+                        "  applies to every project; records only where a .morph/ exists"
+                    ),
+                }
+                if report.mcp_registered {
+                    println!("  MCP server `morph` registered in .mcp.json");
+                }
+                for item in &report.legacy_removed {
+                    println!("  removed pre-0.49 setup: {item}");
+                }
+                println!("  check it: `morph status` lists sessions waiting for the next commit");
             }
             SetupCmd::Aoe {
                 path,
@@ -2567,7 +2668,7 @@ fn main() -> anyhow::Result<()> {
                     anyhow::bail!(
                         "morph forget refuses non-interactive input without --yes. \
                          Re-run as `morph forget {} --yes` (and consider --reason '<...>').",
-                        &hash
+                        hash
                     );
                 }
                 eprint!(
@@ -2973,6 +3074,16 @@ fn main() -> anyhow::Result<()> {
                     ));
                 }
                 println!("Morph activity: {}", parts.join(", "));
+            }
+
+            // Capture is silent, so this line is how a user sees that
+            // it works: sessions wait here until the next commit.
+            let pending_sessions = morph_core::capture::read_pending_sessions(&morph_dir)?;
+            if !pending_sessions.is_empty() {
+                println!(
+                    "Agent sessions: {} recorded since the last commit (the next commit carries them)",
+                    pending_sessions.len()
+                );
             }
 
             // Phase 1b: nudge when HEAD has no observed_metrics so the
@@ -4287,6 +4398,9 @@ fn main() -> anyhow::Result<()> {
             )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
+                if !result.passed {
+                    std::process::exit(1);
+                }
             } else if result.passed {
                 println!("PASS: commit {} certified", commit_hash);
                 for (k, v) in &result.metrics_provided {
@@ -4337,15 +4451,17 @@ fn main() -> anyhow::Result<()> {
                 if already_set && !force {
                     println!("Policy already initialized; pass --force to overwrite");
                 } else {
-                    let default = morph_core::RepoPolicy {
+                    // Change the required metrics only. Everything else
+                    // stays: the `git-hook` exemption `morph init` wrote
+                    // is what lets freshly mirrored commits pass the gate.
+                    let policy = morph_core::RepoPolicy {
                         required_metrics: vec![
                             "tests_total".to_string(),
                             "tests_passed".to_string(),
                         ],
-                        default_eval_suite: existing.default_eval_suite,
-                        ..Default::default()
+                        ..existing
                     };
-                    morph_core::write_policy(&morph_dir, &default)?;
+                    morph_core::write_policy(&morph_dir, &policy)?;
                     println!("Policy initialized: required_metrics=[tests_total, tests_passed]");
                 }
             }

@@ -100,6 +100,12 @@ fn flatten_recursive(
         _ => return Err(MorphError::Serialization("expected tree object".into())),
     };
     for entry in &tree.entries {
+        if !is_plain_component(&entry.name) {
+            return Err(MorphError::Other(format!(
+                "tree {} has an unsafe entry name: {:?}",
+                hash, entry.name
+            )));
+        }
         let full_path = if prefix.is_empty() {
             entry.name.clone()
         } else {
@@ -117,6 +123,22 @@ fn flatten_recursive(
     }
     Ok(())
 }
+
+/// True when `name` is one ordinary path component. Tree objects can
+/// come from a remote, and an entry named `..`, `a/b`, or an absolute
+/// path would let a fetched tree write outside the working directory.
+fn is_plain_component(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '\0'])
+        && !Path::new(name).is_absolute()
+}
+
+/// Directories at the root of a working tree that hold repository
+/// state. A tree must never write into them: `.git/hooks/*` is code
+/// git runs.
+const STATE_DIRS: &[&str] = &[".git", ".morph"];
 
 /// Restore a tree to a directory: walk the tree, materialize each blob to its path.
 pub fn restore_tree(
@@ -137,6 +159,10 @@ pub fn restore_tree_filtered(
 ) -> Result<(), MorphError> {
     let flat = flatten_tree(store, root_hash)?;
     for (rel_path, blob_hash) in &flat {
+        let top = rel_path.split('/').next().unwrap_or("");
+        if STATE_DIRS.contains(&top) {
+            continue;
+        }
         if crate::morphignore::is_rel_path_ignored(ignore_matcher, rel_path, false) {
             continue;
         }
@@ -334,5 +360,62 @@ mod tests {
             !dest.join(".venv/bin/python").exists(),
             ".venv/bin/python should NOT be restored"
         );
+    }
+
+    fn tree_with(store: &FsStore, name: &str, blob: &Hash) -> Hash {
+        store
+            .put(&MorphObject::Tree(crate::objects::Tree {
+                entries: vec![crate::objects::TreeEntry {
+                    name: name.into(),
+                    hash: blob.to_string(),
+                    entry_type: "blob".into(),
+                }],
+            }))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_tree_entry_cannot_name_a_path_outside_the_tree() {
+        let (_dir, store) = make_store();
+        let blob = store_blob(&store, "payload");
+        let dest = tempfile::tempdir().unwrap();
+        let inner = dest.path().join("work");
+        std::fs::create_dir_all(&inner).unwrap();
+
+        for bad in [
+            "../escaped.txt",
+            "a/../../escaped.txt",
+            "/abs.txt",
+            "",
+            ".",
+            "..",
+        ] {
+            let tree = tree_with(&store, bad, &blob);
+            assert!(flatten_tree(&store, &tree).is_err(), "flatten {bad:?}");
+            assert!(
+                restore_tree(&store, &tree, &inner).is_err(),
+                "restore {bad:?}"
+            );
+        }
+        assert!(!dest.path().join("escaped.txt").exists());
+    }
+
+    #[test]
+    fn restore_never_writes_into_git_or_morph_state() {
+        let (_dir, store) = make_store();
+        let blob = store_blob(&store, "#!/bin/sh\necho pwned\n");
+        let dest = tempfile::tempdir().unwrap();
+        let entries = BTreeMap::from([
+            (".git/hooks/post-commit".to_string(), blob.to_string()),
+            (".morph/config.json".to_string(), blob.to_string()),
+            ("src/ok.txt".to_string(), blob.to_string()),
+        ]);
+        let tree = build_tree(&store, &entries).unwrap();
+
+        restore_tree(&store, &tree, dest.path()).unwrap();
+
+        assert!(dest.path().join("src/ok.txt").exists());
+        assert!(!dest.path().join(".git").exists());
+        assert!(!dest.path().join(".morph").exists());
     }
 }

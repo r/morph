@@ -397,4 +397,66 @@ mod tests {
         // Same-shaped tombstone hash on both sides
         let _ = report.tombstone_hash;
     }
+
+    /// Every file under `root` whose bytes contain `needle`.
+    fn files_containing(root: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+        walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .filter(|e| {
+                std::fs::read(e.path())
+                    .map(|bytes| String::from_utf8_lossy(&bytes).contains(needle))
+                    .unwrap_or(false)
+            })
+            .map(|e| e.into_path())
+            .collect()
+    }
+
+    #[test]
+    fn forgetting_a_prompt_leaves_no_copy_of_its_text() {
+        let (dir, store) = temp_store();
+        let secret = "sk-live-THE-LEAKED-KEY";
+        let prompt = store
+            .put(&MorphObject::Blob(Blob {
+                kind: "prompt".into(),
+                content: serde_json::json!({ "text": format!("use {secret} to log in") }),
+            }))
+            .unwrap();
+        assert!(
+            files_containing(dir.path(), secret).len() >= 2,
+            "the object and its prompts/ index copy both hold the text"
+        );
+
+        forget_local(&store, &prompt, "tester", Some("leaked key"), false).unwrap();
+
+        assert_eq!(
+            files_containing(dir.path(), secret),
+            Vec::<std::path::PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn forgetting_a_trace_leaves_no_copy_of_its_text() {
+        let (dir, store) = temp_store();
+        let secret = "sk-live-IN-A-TRACE";
+        let trace = store
+            .put(&MorphObject::Trace(crate::objects::Trace {
+                events: vec![crate::objects::TraceEvent {
+                    id: "evt_0".into(),
+                    seq: 0,
+                    ts: "2026-01-01T00:00:00Z".into(),
+                    kind: "user".into(),
+                    payload: BTreeMap::from([("text".to_string(), serde_json::json!(secret))]),
+                }],
+            }))
+            .unwrap();
+
+        forget_local(&store, &trace, "tester", None, false).unwrap();
+
+        assert_eq!(
+            files_containing(dir.path(), secret),
+            Vec::<std::path::PathBuf>::new()
+        );
+    }
 }

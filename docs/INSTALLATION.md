@@ -92,12 +92,12 @@ This writes lifecycle hooks (always commit on `on_create` / `on_destroy`, plus a
 
 ## 3. Set up your IDE
 
-Morph works with **Cursor**, **Claude Code**, and **OpenCode**. Each IDE uses the same `morph-mcp` server for MCP tools and provides recording mechanisms so every prompt and response is captured.
+Morph works with **Claude Code**, **Cursor**, and **OpenCode**. Each one records every prompt and response through hooks. Cursor and OpenCode also use the `morph-mcp` server; Claude Code needs only the `morph` binary.
 
 | IDE | Full guide | What you configure |
 |-----|------------|--------------------|
 | **Cursor** | [CURSOR-SETUP.md](CURSOR-SETUP.md) | MCP server in Cursor settings; hooks (beforeSubmitPrompt, afterAgentResponse, stop) and hook scripts in the project. |
-| **Claude Code** | [CLAUDE-CODE-SETUP.md](CLAUDE-CODE-SETUP.md) | MCP server in Claude Code config; hooks (UserPromptSubmit, Stop) and hook scripts in the project. |
+| **Claude Code** | [CLAUDE-CODE-SETUP.md](CLAUDE-CODE-SETUP.md) | Nothing by hand: `morph setup claude-code` adds four hook entries that run `morph capture claude-code`. No scripts, no MCP server. |
 | **OpenCode** | [OPENCODE-SETUP.md](OPENCODE-SETUP.md) | MCP server in `opencode.json`; `AGENTS.md` for agent instructions; recording plugin in `.opencode/plugins/`. |
 
 ### Cursor
@@ -109,8 +109,7 @@ Morph works with **Cursor**, **Claude Code**, and **OpenCode**. Each IDE uses th
 
 ### Claude Code
 
-1. **Add the Morph MCP server** in Claude Code's MCP configuration (e.g. in `.claude/settings.json`).
-2. **Enable hooks** so Claude Code records every prompt and response: add the Morph hook scripts under `.claude/hooks/` and a `hooks` section in `.claude/settings.json` for **UserPromptSubmit** and **Stop** (see [CLAUDE-CODE-SETUP.md](CLAUDE-CODE-SETUP.md)).
+Run `morph setup claude-code`. `morph init` already did this if the project had a `.claude/` directory or a `CLAUDE.md`. The hooks go to `.claude/settings.local.json`, which Morph keeps out of git. Use `--scope user` to record in every project on this machine, or `--scope project` to share the hooks with your team (see [CLAUDE-CODE-SETUP.md](CLAUDE-CODE-SETUP.md)).
 
 ### OpenCode
 
@@ -125,7 +124,7 @@ Or run `morph setup opencode` to do all three in one step (see [OPENCODE-SETUP.m
 ## 4. Verify
 
 - **MCP:** In your IDE, confirm the Morph MCP server is connected (Cursor: Settings → MCP; Claude Code: your MCP config; OpenCode: `opencode mcp list`).
-- **Recording:** Send a prompt and let the agent respond. Check that a run was stored: e.g. `ls .morph/objects/` or inspect `.morph/hooks/logs/morph-record.log`.
+- **Recording:** Send a prompt and let the agent respond. Then run `morph status`: it shows `Agent sessions: 1 recorded since the last commit`. `morph inspect recent` lists the session.
 - **Commit:** Run `morph add .` and `morph commit -m "first snapshot"` (or use the MCP tools from the IDE).
 
 ---
@@ -160,7 +159,7 @@ The service exposes a stable JSON API for browsing commits (with behavioral stat
 |--------|------------|
 | **"not a morph repository"** | Run `morph init` in the project root. If the IDE uses a different cwd, set `MORPH_WORKSPACE` in the MCP config to the project path (see IDE setup guide). |
 | **MCP server not found / ENOENT** | Ensure `morph-mcp` is on PATH or use the full path in MCP config. Restart the IDE after changing config. |
-| **Sessions not recorded** | Confirm hooks are configured and hook script paths are correct. Cursor: `.cursor/hooks.json` with beforeSubmitPrompt, afterAgentResponse, stop; scripts in `.cursor/`. Claude Code: `hooks` in `.claude/settings.json`; scripts in `.claude/hooks/`. OpenCode: ensure `AGENTS.md` exists and morph MCP server is connected. See the IDE guide's debugging section. |
+| **Sessions not recorded** | Confirm hooks are configured and hook script paths are correct. Cursor: `.cursor/hooks.json` with beforeSubmitPrompt, afterAgentResponse, stop; scripts in `.cursor/`. Claude Code: re-run `morph setup claude-code`, restart Claude Code, and read `.morph/hooks/logs/capture.log`. OpenCode: ensure `AGENTS.md` exists and morph MCP server is connected. See the IDE guide's debugging section. |
 | **Empty `.morph/prompts/` or no new runs** | If you rely on the agent calling `morph_record_session`, ensure the Cursor rule / `AGENTS.md` is present and applied. Prefer hook-based recording so every turn is captured without agent cooperation. |
 
 For IDE-specific issues (workspace path, hook payloads, script paths), see the full [Cursor](CURSOR-SETUP.md#troubleshooting), [Claude Code](CLAUDE-CODE-SETUP.md#debugging), or [OpenCode](OPENCODE-SETUP.md#troubleshooting) setup guide.

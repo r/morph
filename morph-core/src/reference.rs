@@ -37,11 +37,16 @@ use std::process::Command;
 ///
 /// Failures are swallowed so a hook problem never blocks a `git
 /// commit`. The user fixes things up later with `morph reference-sync`.
+///
+/// The passive stubs call `morph` without `exec`: after an `exec` the
+/// `|| true` never runs, so a missing or failing `morph` would become
+/// the hook's exit status, which git reports as the exit status of
+/// `git checkout`.
 pub const POST_COMMIT_HOOK_SCRIPT: &str = r#"#!/bin/sh
 # Installed by morph (`morph init --reference` / `morph install-hooks`).
 # Mirrors every git commit into a Morph commit with morph_origin=git-hook.
 [ "$MORPH_INTERNAL" = "1" ] && exit 0
-exec morph hook post-commit >/dev/null 2>&1 || true
+morph hook post-commit >/dev/null 2>&1 || true
 "#;
 
 /// Embedded post-checkout hook script. Receives three positional args
@@ -55,7 +60,7 @@ pub const POST_CHECKOUT_HOOK_SCRIPT: &str = r#"#!/bin/sh
 # Installed by morph. Tracks git's HEAD movement so the next morph
 # commit lands on the right morph branch.
 [ "$MORPH_INTERNAL" = "1" ] && exit 0
-exec morph hook post-checkout "$@" >/dev/null 2>&1 || true
+morph hook post-checkout "$@" >/dev/null 2>&1 || true
 "#;
 
 /// Embedded post-rewrite hook script. Receives one positional arg
@@ -70,7 +75,7 @@ pub const POST_REWRITE_HOOK_SCRIPT: &str = r#"#!/bin/sh
 # or `git rebase` and flags now-stale certifications via a
 # `rewritten` annotation on each old commit.
 [ "$MORPH_INTERNAL" = "1" ] && exit 0
-exec morph hook post-rewrite "$@" >/dev/null 2>&1 || true
+morph hook post-rewrite "$@" >/dev/null 2>&1 || true
 "#;
 
 /// Embedded post-merge hook script. Fires after `git merge` (incl. a
@@ -81,7 +86,7 @@ pub const POST_MERGE_HOOK_SCRIPT: &str = r#"#!/bin/sh
 # Installed by morph. Mirrors merge commits into morph history so the
 # morph branch ref keeps pace with `git merge` / non-FF `git pull`.
 [ "$MORPH_INTERNAL" = "1" ] && exit 0
-exec morph hook post-merge "$@" >/dev/null 2>&1 || true
+morph hook post-merge "$@" >/dev/null 2>&1 || true
 "#;
 
 /// PR 10: pre-merge-commit hook script. Fires *before* `git merge`
@@ -525,6 +530,28 @@ pub struct SyncOutcome {
     /// span in topo-forward order. Single-commit syncs (post-commit
     /// hook, regular flow) yield `1`.
     pub created: usize,
+    /// Agent sessions (Runs) attached to the mirror of git HEAD as
+    /// evidence. Non-zero only under
+    /// [`SyncOpts::attach_pending_sessions`].
+    pub sessions_attached: usize,
+}
+
+/// How [`sync_to_head_with`] mirrors git HEAD.
+#[derive(Clone, Copy, Debug)]
+pub struct SyncOpts<'a> {
+    /// Stamped on new commits as `morph_origin` (`"git-hook"`, `"cli"`).
+    pub origin: &'a str,
+    pub morph_version: Option<&'a str>,
+    /// Attach the agent sessions captured since the last commit (the
+    /// pending journal, see [`crate::capture`]) to the new commit.
+    ///
+    /// Set it only when the sync follows a commit the user just made in
+    /// this working tree (post-commit, `morph commit`), never after a
+    /// pull or a backfill: those commits came from somewhere else and
+    /// local sessions did not produce them. The sessions go to the
+    /// mirror of git HEAD; older commits mirrored in the same sync
+    /// (history that predates `morph init`) get none.
+    pub attach_pending_sessions: bool,
 }
 
 /// Build a `git_origin_sha → morph_hash` cache covering every morph
@@ -614,6 +641,7 @@ fn sync_one_commit(
     origin: &str,
     morph_version: Option<&str>,
     cache: &mut HashMap<String, Hash>,
+    sessions: Option<&crate::capture::SessionEvidence>,
 ) -> Result<Hash, MorphError> {
     let info = read_git_commit(repo_root, git_sha)?;
     let parent_shas = git_parents(repo_root, git_sha)?;
@@ -661,13 +689,17 @@ fn sync_one_commit(
         message: info.message,
         timestamp: info.timestamp,
         author: info.author,
-        contributors: None,
+        contributors: sessions
+            .filter(|s| !s.contributors.is_empty())
+            .map(|s| s.contributors.clone()),
         eval_contract: EvalContract {
             suite: suite_hash.to_string(),
             observed_metrics: BTreeMap::new(),
         },
         env_constraints: None,
-        evidence_refs: None,
+        evidence_refs: sessions
+            .filter(|s| !s.is_empty())
+            .map(|s| s.evidence_refs.clone()),
         morph_version: morph_version.map(String::from),
         morph_instance: crate::agent::read_instance_id(&morph_dir)?,
         morph_origin: Some(origin.into()),
@@ -680,8 +712,8 @@ fn sync_one_commit(
 }
 
 /// Walk first-parent git ancestry backward from `to_sha` until either
-/// (a) a commit already present in `cache` is found, or (b) the walk
-/// runs out of parents. Returns the unmirrored SHAs in topo-forward
+/// (a) a commit already present in `cache` is found, (b) the walk has
+/// taken `oldest` (inclusive), or (c) it runs out of parents. Returns the unmirrored SHAs in topo-forward
 /// order (oldest first), so callers can `sync_one_commit` them in
 /// sequence with each commit's first-parent already in the cache by
 /// the time it's mirrored.
@@ -694,6 +726,7 @@ fn collect_unmirrored_first_parent_ancestry(
     repo_root: &Path,
     to_sha: &str,
     cache: &HashMap<String, Hash>,
+    oldest: Option<&str>,
 ) -> Result<Vec<String>, MorphError> {
     let mut chain: Vec<String> = Vec::new();
     let mut current = to_sha.to_string();
@@ -702,8 +735,11 @@ fn collect_unmirrored_first_parent_ancestry(
         if cache.contains_key(&current) {
             break;
         }
-        let parents = git_parents(repo_root, &current)?;
         chain.push(current.clone());
+        if oldest == Some(current.as_str()) {
+            break;
+        }
+        let parents = git_parents(repo_root, &current)?;
         match parents.first() {
             Some(p) => current = p.clone(),
             None => break,
@@ -729,15 +765,26 @@ fn sync_range(
     origin: &str,
     morph_version: Option<&str>,
     cache: &mut HashMap<String, Hash>,
+    head_sessions: Option<&crate::capture::SessionEvidence>,
 ) -> Result<(Option<Hash>, usize), MorphError> {
     let mut last_hash: Option<Hash> = None;
     let mut created = 0usize;
-    for sha in shas {
+    for (i, sha) in shas.iter().enumerate() {
         if let Some(h) = cache.get(sha) {
             last_hash = Some(*h);
             continue;
         }
-        let h = sync_one_commit(store, repo_root, sha, origin, morph_version, cache)?;
+        // Session evidence belongs to the newest commit of the span.
+        let sessions = head_sessions.filter(|_| i + 1 == shas.len());
+        let h = sync_one_commit(
+            store,
+            repo_root,
+            sha,
+            origin,
+            morph_version,
+            cache,
+            sessions,
+        )?;
         last_hash = Some(h);
         created += 1;
     }
@@ -776,6 +823,61 @@ pub fn sync_to_head_with_origin(
     origin: &str,
     morph_version: Option<&str>,
 ) -> Result<SyncOutcome, MorphError> {
+    sync_to_head_with(
+        store,
+        repo_root,
+        &SyncOpts {
+            origin,
+            morph_version,
+            attach_pending_sessions: false,
+        },
+    )
+}
+
+/// `path` as given and as the filesystem resolves it. An agent may name
+/// a file through either spelling (`/tmp/x` vs `/private/tmp/x`).
+pub fn path_spellings(path: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = vec![path.to_path_buf()];
+    if let Ok(canonical) = path.canonicalize() {
+        if canonical != path {
+            out.push(canonical);
+        }
+    }
+    out
+}
+
+/// Make Morph's HEAD name `mirror`, the mirror of git HEAD.
+///
+/// On a git branch, Morph's current branch ref moves to `mirror`. On a
+/// detached git HEAD no branch moves: the commit is on none of them,
+/// and moving one would drop that branch's own newer commits from its
+/// ref. Morph's HEAD detaches onto `mirror` instead, until the next
+/// `git checkout <branch>` re-attaches it.
+fn point_head_at_mirror(
+    store: &dyn Store,
+    repo_root: &Path,
+    mirror: &Hash,
+) -> Result<(), MorphError> {
+    if current_git_branch(repo_root)?.is_none() {
+        return crate::commit::set_head_detached(store, mirror);
+    }
+    let branch = crate::commit::current_branch(store)?
+        .unwrap_or_else(|| crate::commit::DEFAULT_BRANCH.to_string());
+    let branch_ref = format!("heads/{}", branch);
+    if store.ref_read(&branch_ref)? != Some(*mirror) {
+        store.ref_write(&branch_ref, mirror)?;
+    }
+    Ok(())
+}
+
+/// Mirror git HEAD into Morph under `opts`. See [`sync_to_head`] for
+/// the walk; [`SyncOpts::attach_pending_sessions`] additionally links
+/// the agent sessions captured since the last commit to the new one.
+pub fn sync_to_head_with(
+    store: &dyn Store,
+    repo_root: &Path,
+    opts: &SyncOpts<'_>,
+) -> Result<SyncOutcome, MorphError> {
     let git_sha = match git_head_sha(repo_root)? {
         Some(s) => s,
         None => {
@@ -784,6 +886,7 @@ pub fn sync_to_head_with_origin(
                 git_sha: None,
                 already_synced: true,
                 created: 0,
+                sessions_attached: 0,
             });
         }
     };
@@ -798,18 +901,13 @@ pub fn sync_to_head_with_origin(
         // morph's view of "main" matches git's view. Idempotent for
         // the post-commit path because that path always lands a new
         // commit (cache miss).
-        let branch = crate::commit::current_branch(store)?
-            .unwrap_or_else(|| crate::commit::DEFAULT_BRANCH.to_string());
-        let branch_ref = format!("heads/{}", branch);
-        let current_ref = store.ref_read(&branch_ref)?.map(|h| h.to_string());
-        if current_ref.as_deref() != Some(existing_hash.to_string().as_str()) {
-            store.ref_write(&branch_ref, &existing_hash)?;
-        }
+        point_head_at_mirror(store, repo_root, &existing_hash)?;
         return Ok(SyncOutcome {
             new_commit: None,
             git_sha: Some(git_sha),
             already_synced: true,
             created: 0,
+            sessions_attached: 0,
         });
     }
 
@@ -822,23 +920,69 @@ pub fn sync_to_head_with_origin(
     // Single-commit syncs (the post-commit hot path) hit this branch
     // with a 1-element chain and behave exactly like the pre-fix
     // single-commit path.
-    let chain = collect_unmirrored_first_parent_ancestry(repo_root, &git_sha, &cache)?;
-    let (last_hash, created) =
-        sync_range(store, repo_root, &chain, origin, morph_version, &mut cache)?;
-    let final_hash = last_hash.ok_or_else(|| {
-        MorphError::Other(
-            "sync_to_head: HEAD unmirrored but ancestry walk produced no commits".into(),
-        )
-    })?;
-    let branch = crate::commit::current_branch(store)?
-        .unwrap_or_else(|| crate::commit::DEFAULT_BRANCH.to_string());
-    store.ref_write(&format!("heads/{}", branch), &final_hash)?;
+    //
+    // The walk stops at the commit `morph init` was bound to. History
+    // older than that stays in git: mirroring it here would make the
+    // first commit in an adopted repository snapshot every old tree.
+    // `morph reference-sync --backfill` uses the same bound.
+    let morph_dir = repo_root.join(".morph");
+    let init_at = crate::repo::read_init_at_git_sha(&morph_dir)?;
+    let chain =
+        collect_unmirrored_first_parent_ancestry(repo_root, &git_sha, &cache, init_at.as_deref())?;
+
+    // Claim the pending sessions before the commit object exists: a
+    // commit is immutable, so its evidence must be known up front. If
+    // the mirror then fails, the claim is handed back.
+    let claimed = if opts.attach_pending_sessions {
+        // An agent that commits mid-turn has not hit an end-of-turn
+        // hook yet; pull what its transcript holds so far.
+        crate::capture::flush_open_sessions(
+            store,
+            &morph_dir,
+            &path_spellings(repo_root),
+            opts.morph_version,
+        );
+        crate::capture::take_pending_sessions(&morph_dir)?
+    } else {
+        Vec::new()
+    };
+    let sessions = crate::capture::session_evidence(store, &claimed);
+
+    let synced = sync_range(
+        store,
+        repo_root,
+        &chain,
+        opts.origin,
+        opts.morph_version,
+        &mut cache,
+        Some(&sessions),
+    )
+    .and_then(|(last_hash, created)| {
+        let final_hash = last_hash.ok_or_else(|| {
+            MorphError::Other(
+                "sync_to_head: HEAD unmirrored but ancestry walk produced no commits".into(),
+            )
+        })?;
+        point_head_at_mirror(store, repo_root, &final_hash)?;
+        Ok((final_hash, created))
+    });
+    let (final_hash, created) = match synced {
+        Ok(v) => v,
+        Err(e) => {
+            for run in &claimed {
+                // Best effort: the original error is the one to report.
+                let _ = crate::capture::append_pending_session(&morph_dir, run);
+            }
+            return Err(e);
+        }
+    };
 
     Ok(SyncOutcome {
         new_commit: Some(final_hash),
         git_sha: Some(git_sha),
         already_synced: false,
         created,
+        sessions_attached: sessions.sessions,
     })
 }
 
@@ -1657,12 +1801,22 @@ pub fn drift_summary(store: &dyn Store, repo_root: &Path) -> Result<DriftSummary
     // those weren't the same invariant. Fix 1 restored the
     // invariant; this change keeps the walk single-shaped so future
     // logic edits don't accidentally re-introduce the conflation.
+    //
+    // The walk ends at the commit `morph init` was bound to, the same
+    // bound `sync_to_head` and `--backfill` use. History older than
+    // that was never meant to be mirrored, so it is not drift. The
+    // bound commit itself is not drift either: nothing happened since
+    // init, and the first commit after init mirrors it along the way.
+    let init_at = crate::repo::read_init_at_git_sha(&repo_root.join(".morph"))?;
     let mut count = 0usize;
     let mut current = head.clone();
     let mut last_mirrored: Option<String> = None;
     while count < 10_000 {
         if cache.contains_key(&current) {
             last_mirrored = Some(current);
+            break;
+        }
+        if init_at.as_deref() == Some(current.as_str()) {
             break;
         }
         count += 1;
@@ -1816,7 +1970,15 @@ pub fn ensure_branch_synced(
             last_hash = Some(h);
             continue;
         }
-        let hash = sync_one_commit(store, repo_root, sha, "git-hook", morph_version, &mut cache)?;
+        let hash = sync_one_commit(
+            store,
+            repo_root,
+            sha,
+            "git-hook",
+            morph_version,
+            &mut cache,
+            None,
+        )?;
         last_hash = Some(hash);
         created += 1;
     }
@@ -1874,6 +2036,7 @@ pub fn backfill_from_init(
         "git-hook",
         morph_version,
         &mut cache,
+        None,
     )?;
     // Branch ref advances to whichever morph commit corresponds to
     // git HEAD (the last entry of the range). When everything was
@@ -2175,6 +2338,7 @@ pub fn handle_post_rewrite(
                 "git-hook",
                 morph_version,
                 &mut cache,
+                None,
             )?
         };
 
@@ -2326,6 +2490,268 @@ mod tests {
             }
             _ => panic!("expected commit"),
         }
+    }
+
+    /// Record one captured agent session and return its Run hash.
+    fn capture_session(store: &dyn Store, repo: &Path, session_id: &str, prompt: &str) -> Hash {
+        use crate::capture::{
+            record_segment, CaptureCursor, SessionKey, SessionSegment, SessionSource,
+        };
+        let segment = SessionSegment {
+            events: vec![crate::objects::TraceEvent {
+                id: "evt_0".into(),
+                seq: 0,
+                ts: "2026-01-01T00:00:00Z".into(),
+                kind: "user".into(),
+                payload: BTreeMap::from([("text".to_string(), serde_json::json!(prompt))]),
+            }],
+            next_offset: 1,
+            ..SessionSegment::default()
+        };
+        let source = SessionSource {
+            key: SessionKey {
+                agent: "claude-code".into(),
+                session_id: session_id.into(),
+                subagent: None,
+            },
+            transcript: repo.join(format!("{session_id}.jsonl")),
+        };
+        record_segment(
+            store,
+            &repo.join(".morph"),
+            &source,
+            &CaptureCursor::default(),
+            segment,
+            None,
+        )
+        .unwrap()
+        .run
+        .expect("a run")
+    }
+
+    const ATTACH: SyncOpts<'static> = SyncOpts {
+        origin: "git-hook",
+        morph_version: None,
+        attach_pending_sessions: true,
+    };
+
+    #[test]
+    fn sync_attaches_sessions_captured_since_the_last_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        run_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", "v1"]);
+        let store: Box<dyn Store> = Box::new(crate::init_repo(dir.path()).unwrap());
+        sync_to_head(store.as_ref(), dir.path(), None).unwrap();
+
+        let run_a = capture_session(store.as_ref(), dir.path(), "s-a", "add retries");
+        let run_b = capture_session(store.as_ref(), dir.path(), "s-b", "now add a test");
+        run_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", "v2"]);
+
+        let outcome = sync_to_head_with(store.as_ref(), dir.path(), &ATTACH).unwrap();
+
+        assert_eq!(outcome.sessions_attached, 2);
+        let MorphObject::Commit(commit) = store.get(&outcome.new_commit.unwrap()).unwrap() else {
+            panic!("expected commit");
+        };
+        let refs = commit.evidence_refs.expect("evidence refs");
+        assert!(refs.contains(&run_a.to_string()));
+        assert!(refs.contains(&run_b.to_string()));
+        assert_eq!(
+            refs.len(),
+            4,
+            "each session contributes its run and its trace"
+        );
+        assert_eq!(
+            commit.contributors,
+            Some(vec![crate::objects::CommitContributor {
+                id: "claude-code".into(),
+                role: Some("agent".into()),
+            }])
+        );
+
+        // The journal is drained: the next commit starts clean.
+        run_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", "v3"]);
+        let next = sync_to_head_with(store.as_ref(), dir.path(), &ATTACH).unwrap();
+        assert_eq!(next.sessions_attached, 0);
+        let MorphObject::Commit(commit) = store.get(&next.new_commit.unwrap()).unwrap() else {
+            panic!("expected commit");
+        };
+        assert_eq!(commit.evidence_refs, None);
+        assert_eq!(commit.contributors, None);
+    }
+
+    #[test]
+    fn sync_gives_sessions_to_head_only_when_it_also_mirrors_older_commits() {
+        // First commit after `morph init` on a repo with history: the
+        // sync mirrors the old commit and the new one together.
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        run_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", "old"]);
+        let store: Box<dyn Store> = Box::new(crate::init_repo(dir.path()).unwrap());
+        let run = capture_session(store.as_ref(), dir.path(), "s-a", "local work");
+        run_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", "new"]);
+
+        let outcome = sync_to_head_with(store.as_ref(), dir.path(), &ATTACH).unwrap();
+
+        assert_eq!(outcome.created, 2);
+        assert_eq!(outcome.sessions_attached, 1);
+        let MorphObject::Commit(head) = store.get(&outcome.new_commit.unwrap()).unwrap() else {
+            panic!("expected commit");
+        };
+        assert!(head.evidence_refs.unwrap().contains(&run.to_string()));
+        let parent = Hash::from_hex(&head.parents[0]).unwrap();
+        let MorphObject::Commit(old) = store.get(&parent).unwrap() else {
+            panic!("expected commit");
+        };
+        assert_eq!(old.message.trim(), "old");
+        assert_eq!(old.evidence_refs, None);
+        assert!(
+            crate::capture::read_pending_sessions(&dir.path().join(".morph"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn sync_without_the_attach_option_leaves_sessions_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        run_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", "v1"]);
+        let store: Box<dyn Store> = Box::new(crate::init_repo(dir.path()).unwrap());
+        let run = capture_session(store.as_ref(), dir.path(), "s-a", "work");
+
+        let outcome = sync_to_head(store.as_ref(), dir.path(), None).unwrap();
+
+        assert_eq!(outcome.sessions_attached, 0);
+        assert_eq!(
+            crate::capture::read_pending_sessions(&dir.path().join(".morph")).unwrap(),
+            vec![run]
+        );
+    }
+
+    /// Exit status of a hook stub run where `morph` is not installed.
+    #[cfg(unix)]
+    fn run_stub_without_morph(script: &str, args: &[&str]) -> std::process::ExitStatus {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hook");
+        std::fs::write(&path, script).unwrap();
+        Command::new("/bin/sh")
+            .arg(&path)
+            .args(args)
+            // An empty directory: `morph` cannot be found.
+            .env("PATH", dir.path())
+            .env_remove("MORPH_INTERNAL")
+            .env_remove("MORPH_NO_GATE")
+            .stdin(std::process::Stdio::null())
+            .status()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passive_hook_stubs_never_fail_git_when_morph_is_missing() {
+        // git reports a post-checkout hook's exit status as the status
+        // of `git checkout` itself, so a passive stub must exit 0.
+        for (name, script) in STOWAWAY_HOOKS {
+            let status = run_stub_without_morph(script, &["a", "b", "1"]);
+            assert!(status.success(), "{name} stub exited {status:?}");
+        }
+    }
+
+    #[test]
+    fn a_commit_on_detached_git_head_does_not_move_a_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        run_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", "v1"]);
+        run_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", "v2"]);
+        let store: Box<dyn Store> = Box::new(crate::init_repo(dir.path()).unwrap());
+        let main_tip = sync_to_head(store.as_ref(), dir.path(), None)
+            .unwrap()
+            .new_commit
+            .unwrap();
+
+        // Work on top of an old commit, off every branch.
+        run_git(dir.path(), &["checkout", "-q", "--detach", "HEAD~1"]);
+        run_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", "side"]);
+        let outcome = sync_to_head(store.as_ref(), dir.path(), None).unwrap();
+
+        let side = outcome.new_commit.expect("the side commit is mirrored");
+        assert_eq!(
+            store.ref_read("heads/main").unwrap(),
+            Some(main_tip),
+            "main must still point at v2: the side commit is not on main"
+        );
+        assert_eq!(
+            crate::commit::resolve_head(store.as_ref()).unwrap(),
+            Some(side)
+        );
+        assert_eq!(crate::commit::current_branch(store.as_ref()).unwrap(), None);
+    }
+
+    #[test]
+    fn first_commit_after_init_does_not_mirror_the_history_before_init() {
+        // Adopting Morph in an existing repository must not make the
+        // first `git commit` pay for the whole history.
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        for msg in ["old-1", "old-2", "old-3", "at-init"] {
+            run_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", msg]);
+        }
+        let store: Box<dyn Store> = Box::new(crate::init_repo(dir.path()).unwrap());
+        let init_at = git_head_sha(dir.path()).unwrap().unwrap();
+        crate::repo::write_init_at_git_sha(&dir.path().join(".morph"), &init_at).unwrap();
+
+        run_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", "new"]);
+        let outcome = sync_to_head(store.as_ref(), dir.path(), None).unwrap();
+
+        assert_eq!(outcome.created, 2, "the init commit and the new one");
+        let MorphObject::Commit(new) = store.get(&outcome.new_commit.unwrap()).unwrap() else {
+            panic!("expected commit");
+        };
+        assert_eq!(new.message.trim(), "new");
+        let MorphObject::Commit(base) = store
+            .get(&Hash::from_hex(&new.parents[0]).unwrap())
+            .unwrap()
+        else {
+            panic!("expected commit");
+        };
+        assert_eq!(base.message.trim(), "at-init");
+        assert!(base.parents.is_empty(), "history before init stays in git");
+
+        // Steady state is unchanged: one commit, one mirror.
+        run_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", "next"]);
+        assert_eq!(
+            sync_to_head(store.as_ref(), dir.path(), None)
+                .unwrap()
+                .created,
+            1
+        );
+    }
+
+    #[test]
+    fn drift_does_not_count_history_before_init() {
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        for msg in ["old-1", "old-2", "at-init"] {
+            run_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", msg]);
+        }
+        let store: Box<dyn Store> = Box::new(crate::init_repo(dir.path()).unwrap());
+        let init_at = git_head_sha(dir.path()).unwrap().unwrap();
+        crate::repo::write_init_at_git_sha(&dir.path().join(".morph"), &init_at).unwrap();
+
+        // Fresh init: nothing happened since, so nothing is behind.
+        let drift = drift_summary(store.as_ref(), dir.path()).unwrap();
+        assert!(drift.is_up_to_date());
+
+        // A commit the hook did not see is drift; old history is not.
+        run_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", "new"]);
+        let drift = drift_summary(store.as_ref(), dir.path()).unwrap();
+        assert_eq!(drift.unmirrored_count, 1);
+
+        sync_to_head(store.as_ref(), dir.path(), None).unwrap();
+        assert!(drift_summary(store.as_ref(), dir.path())
+            .unwrap()
+            .is_up_to_date());
     }
 
     #[test]

@@ -45,7 +45,7 @@
     - morph: [init, --git-init, "${repo}"]
     - shell: "echo hi > a.txt && git add a.txt"
     - morph: [commit, -m, "add a", --allow-empty-metrics]
-    - shell: "git rev-parse HEAD > /tmp/morph_pr5_git_sha.txt"
+    - shell: "git rev-parse HEAD > .git/morph_pr5_git_sha.txt"
     - morph: [head, --json]
       stdout_contains:
         - '"git_origin_sha":'

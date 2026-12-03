@@ -485,6 +485,12 @@ pub fn build_status_json(
             "traces": summary.traces,
             "prompts": summary.prompts,
         },
+        "agent_sessions": {
+            "pending": crate::capture::read_pending_sessions(&morph_dir)?
+                .iter()
+                .map(|h| h.to_string())
+                .collect::<Vec<_>>(),
+        },
         "eval_suite": suite_summary,
         "required_metrics": policy.required_metrics,
         "merge": merge_obj,

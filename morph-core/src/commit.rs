@@ -127,6 +127,11 @@ fn agent_claimed_content(payload: &BTreeMap<String, serde_json::Value>) -> Optio
 /// trace never references *and* that differ from the parent commit's
 /// tree are recorded as `reason = "no-trace-record"`.
 ///
+/// Only an edit that states the whole file (`new_content` /
+/// `content`) can be compared. A path whose last agent edit is an
+/// in-place replacement is attributed to the agent and reported under
+/// neither reason.
+///
 /// Returns an empty vector when the trace has no `file_edit` events
 /// or when nothing diverges. Callers store the vector verbatim into
 /// `commit.human_edits`; an empty result is normalized to `None` at
@@ -150,10 +155,13 @@ pub fn compute_human_edits(
         _ => return Ok(Vec::new()),
     };
 
-    // Collect the agent's last claimed content per path. Later
-    // events overwrite earlier ones — the run's "final state" for
-    // a file is whatever the agent wrote most recently.
-    let mut agent_edits: BTreeMap<String, String> = BTreeMap::new();
+    // Collect what the agent's last edit of each path claims. Later
+    // events overwrite earlier ones — the run's "final state" for a
+    // file is whatever the agent did to it most recently. `None` is an
+    // edit that does not state the whole file (an in-place
+    // replacement): the trace references the path, but there is no
+    // content to compare the staged blob against.
+    let mut agent_edits: BTreeMap<String, Option<String>> = BTreeMap::new();
     for ev in &trace.events {
         if !matches!(
             ev.kind.as_str(),
@@ -165,14 +173,17 @@ pub fn compute_human_edits(
             Some(p) => p.to_string(),
             None => continue,
         };
-        if let Some(content) = agent_claimed_content(&ev.payload) {
-            agent_edits.insert(path, content);
-        }
+        agent_edits.insert(path, agent_claimed_content(&ev.payload));
     }
 
     let mut out: Vec<HumanEdit> = Vec::new();
     for (path, blob_hash) in staged_entries {
-        if let Some(claimed) = agent_edits.get(path) {
+        if let Some(claim) = agent_edits.get(path) {
+            // The agent edited this path. Without a whole-file claim
+            // there is nothing to verify, and nothing to report.
+            let Some(claimed) = claim else {
+                continue;
+            };
             // Variant A/D: trace says the agent wrote this file —
             // does the staged blob match what the agent claimed?
             let claim_blob = MorphObject::Blob(Blob {
@@ -1540,6 +1551,142 @@ mod tests {
     }
 
     // ── provenance tests ─────────────────────────────────────────────
+
+    /// Store a Run whose trace holds the given `file_edit` payloads.
+    fn run_with_file_edits(store: &dyn crate::store::Store, edits: &[&[(&str, &str)]]) -> Hash {
+        let events = edits
+            .iter()
+            .enumerate()
+            .map(|(i, fields)| crate::objects::TraceEvent {
+                id: format!("evt_{i}"),
+                seq: i as u64,
+                ts: "2026-01-01T00:00:00Z".into(),
+                kind: "file_edit".into(),
+                payload: fields
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+                    .collect(),
+            })
+            .collect();
+        let trace = store
+            .put(&MorphObject::Trace(crate::objects::Trace { events }))
+            .unwrap();
+        let pipeline = store.put(&crate::identity::identity_pipeline()).unwrap();
+        store
+            .put(&MorphObject::Run(crate::objects::Run {
+                pipeline: pipeline.to_string(),
+                commit: None,
+                environment: crate::objects::RunEnvironment {
+                    model: "m".into(),
+                    version: "1".into(),
+                    parameters: BTreeMap::new(),
+                    toolchain: BTreeMap::new(),
+                },
+                input_state_hash: "0".repeat(64),
+                output_artifacts: vec![],
+                metrics: BTreeMap::new(),
+                trace: trace.to_string(),
+                agent: crate::objects::AgentInfo {
+                    id: "claude-code".into(),
+                    version: "1".into(),
+                    instance_id: None,
+                    policy: None,
+                },
+                contributors: None,
+                morph_version: None,
+            }))
+            .unwrap()
+    }
+
+    fn body_blob_hash(store: &dyn crate::store::Store, body: &str) -> String {
+        store
+            .hash_object(&MorphObject::Blob(Blob {
+                kind: "blob".into(),
+                content: serde_json::json!({ "body": body }),
+            }))
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn human_edits_do_not_blame_the_human_for_a_partial_agent_edit() {
+        // An in-place edit (old text -> new text) records the path but
+        // not the whole file. The trace does reference the path, so it
+        // is not "no-trace-record", and there is no whole-file claim to
+        // contradict, so it is not "post-agent-edit" either.
+        let (_dir, store) = setup_repo();
+        let run = run_with_file_edits(
+            store.as_ref(),
+            &[
+                &[("path", "src/edited.rs"), ("text", "new line")],
+                &[
+                    ("path", "src/written.rs"),
+                    ("new_content", "agent wrote this"),
+                ],
+                &[
+                    ("path", "src/retouched.rs"),
+                    ("new_content", "agent version"),
+                ],
+            ],
+        );
+        let staged = BTreeMap::from([
+            (
+                "src/edited.rs".to_string(),
+                body_blob_hash(store.as_ref(), "whole file"),
+            ),
+            (
+                "src/written.rs".to_string(),
+                body_blob_hash(store.as_ref(), "agent wrote this"),
+            ),
+            (
+                "src/retouched.rs".to_string(),
+                body_blob_hash(store.as_ref(), "human changed it after"),
+            ),
+            (
+                "src/by_hand.rs".to_string(),
+                body_blob_hash(store.as_ref(), "human only"),
+            ),
+        ]);
+
+        let mut edits = compute_human_edits(store.as_ref(), &run, &staged, None).unwrap();
+        edits.sort_by(|a, b| a.path.cmp(&b.path));
+
+        assert_eq!(
+            edits,
+            vec![
+                HumanEdit {
+                    path: "src/by_hand.rs".into(),
+                    reason: "no-trace-record".into(),
+                },
+                HumanEdit {
+                    path: "src/retouched.rs".into(),
+                    reason: "post-agent-edit".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn human_edits_use_the_agents_last_whole_file_claim() {
+        // Write, then an in-place edit on top: the earlier whole-file
+        // claim no longer describes the file, so nothing is asserted.
+        let (_dir, store) = setup_repo();
+        let run = run_with_file_edits(
+            store.as_ref(),
+            &[
+                &[("path", "a.rs"), ("new_content", "v1")],
+                &[("path", "a.rs"), ("text", "tweak")],
+            ],
+        );
+        let staged = BTreeMap::from([(
+            "a.rs".to_string(),
+            body_blob_hash(store.as_ref(), "v1 tweak"),
+        )]);
+
+        let edits = compute_human_edits(store.as_ref(), &run, &staged, None).unwrap();
+
+        assert_eq!(edits, vec![]);
+    }
 
     fn setup_repo() -> (tempfile::TempDir, Box<dyn crate::store::Store>) {
         let dir = tempfile::tempdir().unwrap();

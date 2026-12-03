@@ -491,12 +491,7 @@ fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
 /// Open the store for an existing repo at `morph_dir`. Returns the backend appropriate for
 /// the repo's `repo_version` (0.0 → legacy hashing, 0.2+ → Git-format hashing).
 pub fn open_store(morph_dir: &Path) -> Result<Box<dyn Store>, MorphError> {
-    let version = read_repo_version(morph_dir)?;
-    Ok(match version.as_str() {
-        STORE_VERSION_0_5 | STORE_VERSION_0_4 => Box::new(FsStore::new_git_fanout(morph_dir)),
-        STORE_VERSION_0_2 | STORE_VERSION_0_3 => Box::new(FsStore::new_git(morph_dir)),
-        _ => Box::new(FsStore::new(morph_dir)),
-    })
+    Ok(Box::new(FsStore::from_store_version(morph_dir)?))
 }
 
 #[cfg(test)]
