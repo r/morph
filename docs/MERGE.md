@@ -112,8 +112,12 @@ $ git merge cheaper-model
 morph: merge blocked: cheaper-model scores worse than main
   features_shipped: cheaper-model 11, main 13 (need >= 13)
   to undo:          git merge --abort
-  to merge anyway:  MORPH_NO_GATE=1 git merge cheaper-model
+  to merge anyway:  MORPH_NO_GATE=1 git commit --no-edit
 ```
+
+git leaves a blocked merge in progress, so the override is the commit
+that concludes it. `MORPH_NO_GATE=1 git merge <branch>` works only
+before the block, as the first command.
 
 `morph install-hooks --stowaway` removes the hook.
 

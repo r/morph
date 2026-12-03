@@ -95,7 +95,8 @@ Two environment variables skip hooks:
 - `MORPH_INTERNAL=1` skips every Morph hook. `morph commit` and
   `morph merge` set it when they call git, then write the Morph commit
   themselves with `morph_origin = "cli"`.
-- `MORPH_NO_GATE=1` lets one `git merge` past the Solo gate, with a
+- `MORPH_NO_GATE=1` lets one `git merge`, or the `git commit` that
+  concludes a blocked merge, past the Solo gate, with a
   warning on stderr.
 
 ## Drift

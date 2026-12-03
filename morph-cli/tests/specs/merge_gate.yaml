@@ -154,6 +154,27 @@
     - shell: "MORPH_NO_GATE=1 git commit --no-edit > .git/forced.log 2>&1"
     - shell: "git log --oneline -1 | grep -q \"Merge branch 'cheaper-model'\""
 
+# The refusal names an override. Run exactly what it prints: after a
+# block the merge is still in progress, so a second `git merge` fails
+# with "You have not concluded your merge". The override is a commit.
+
+- name: the_printed_override_is_a_command_that_works
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && echo base > game.txt && git add -A && git commit -q -m base"
+    - morph: [init, "${repo}", --solo]
+    - shell: "echo main > main.txt && git add -A && git commit -q -m 'default model'"
+    - morph: [certify, --metrics, '{"features_shipped": 13}']
+    - shell: "git checkout -q -b cheaper-model HEAD~1 && echo cheap > agent.txt && git add -A && git commit -q -m 'cheaper model'"
+    - morph: [certify, --metrics, '{"features_shipped": 11}']
+    - shell: "git checkout -q main"
+    - shell: "git merge --no-edit cheaper-model > .git/merge.log 2>&1; test $? -ne 0"
+    - shell: "grep -q '^  to merge anyway:  MORPH_NO_GATE=1 git commit --no-edit$' .git/merge.log"
+    # Take the command from the output and run it, unchanged.
+    - shell: "sed -n 's/^  to merge anyway:  //p' .git/merge.log > .git/override.sh && test -s .git/override.sh && sh .git/override.sh > .git/forced.log 2>&1"
+    - shell: "git log --oneline -1 | grep -q \"Merge branch 'cheaper-model'\""
+    - shell: "test ! -f .git/MERGE_HEAD"
+
 - name: solo_does_not_slow_or_block_ordinary_commits
   init: false
   steps:

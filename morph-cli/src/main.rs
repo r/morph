@@ -749,11 +749,12 @@ fn run_hook(event: &str, args: &[String]) -> anyhow::Result<()> {
                     outcome.other_label, outcome.head_label
                 )];
                 alarm.extend(outcome.violations.iter().map(|v| format!("  {}", v)));
-                let hint = format!(
-                    "  to undo:          git merge --abort\n  to merge anyway:  MORPH_NO_GATE=1 git merge {}",
-                    outcome.other_label
-                );
-                eprint!("{}", refusal_text(&alarm, &hint, stderr_wants_color()));
+                // git leaves a blocked merge in progress, so a second
+                // `git merge` fails ("You have not concluded your
+                // merge"). The override that works here is the commit
+                // that concludes it.
+                let hint = "  to undo:          git merge --abort\n  to merge anyway:  MORPH_NO_GATE=1 git commit --no-edit";
+                eprint!("{}", refusal_text(&alarm, hint, stderr_wants_color()));
                 std::process::exit(1);
             }
         }

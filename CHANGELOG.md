@@ -15,6 +15,17 @@ metrics — see `.cursor/rules/behavioral-commits.mdc`.
 
 ## [Unreleased]
 
+## [0.50.4] — 2026-12-03
+
+### Fixed
+
+- **The override a blocked merge printed did not work.** The refusal
+  said `to merge anyway: MORPH_NO_GATE=1 git merge <branch>`. After a
+  block git leaves the merge in progress, so that command fails with
+  "You have not concluded your merge (MERGE_HEAD exists)". The refusal
+  now prints `MORPH_NO_GATE=1 git commit --no-edit`, which concludes
+  the merge. A spec runs the printed command as printed.
+
 ## [0.50.3] — 2026-12-03
 
 ### Fixed
@@ -1968,7 +1979,8 @@ Three coordinated changes to repo setup, adoption, and migration.
 - 15 new YAML acceptance spec cases in the default eval suite:
   `init_at_latest:*` ×4, `init_in_git_dir:*` ×6, `upgrade:*` ×5.
 
-[Unreleased]: https://github.com/r/morph/compare/v0.50.3...HEAD
+[Unreleased]: https://github.com/r/morph/compare/v0.50.4...HEAD
+[0.50.4]: https://github.com/r/morph/compare/v0.50.3...v0.50.4
 [0.50.3]: https://github.com/r/morph/compare/v0.50.2...v0.50.3
 [0.50.2]: https://github.com/r/morph/compare/v0.50.1...v0.50.2
 [0.50.1]: https://github.com/r/morph/compare/v0.50.0...v0.50.1
