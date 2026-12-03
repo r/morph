@@ -6,8 +6,8 @@ the previous commit (see [MORPH-AND-GIT.md](MORPH-AND-GIT.md)). The commands
 here add test evidence to commits: an eval suite of acceptance cases, the
 metrics from each test run, and a comparison of those metrics at merge time.
 
-The merge comparison is the least finished part. Read
-[its limits](#6-merge) before relying on it.
+Morph compares scores; it does not produce them. Read
+[the limits](MERGE.md#limits) before relying on the merge gate.
 
 ## 0. Policy
 
@@ -187,7 +187,9 @@ Union eval suite (0 metrics):
   (none)
 
 Reference bar:
-  (none)
+  pass_rate >= 1 (maximize)
+  tests_passed >= 825 (maximize)
+  tests_total >= 825 (maximize)
 
 Retired metrics: none
 
@@ -205,14 +207,14 @@ morph merge feature \
 
 `morph merge` runs `git merge` and mirrors the result. What it checks:
 
-- With `--metrics`, the supplied values are compared to both parents on
-  each metric the union suite declares. A regression rejects the merge
-  before `git merge` runs, with one line per metric.
-- The comparison covers only metrics the suite declares. A suite built by
-  `morph eval add` or `morph eval rebuild` declares none, so the reference
-  bar is empty and any `--metrics` value is accepted.
-- Without `--metrics`, nothing is compared. Morph prints a warning for each
-  side that has no evidence, and the merge commit records empty metrics.
+- With `--metrics`, the supplied values are the merged result's scores.
+  They must be at least as good as both parents' on every metric either
+  parent has. A regression blocks the merge before `git merge` runs, with
+  one line per metric.
+- Without `--metrics`, the incoming branch is compared with the current
+  one, and a worse branch is blocked.
+- The comparison uses the scores on the commits. The suite does not have
+  to declare the metric.
 - `morph merge` does not run your tests. The `--metrics` values are what you
   pass.
 

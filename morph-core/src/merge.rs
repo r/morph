@@ -133,43 +133,114 @@ fn dominance_required(repo_root: Option<&Path>) -> bool {
     }
 }
 
-/// A single metric that failed dominance during merge.
+/// One metric on which a candidate scores worse than the bar it must
+/// meet.
 #[derive(Clone, Debug)]
 pub struct DominanceViolation {
     pub metric: String,
     pub direction: String,
-    /// The merged candidate's value, or None if the metric was missing entirely.
+    /// The candidate's value, or None if it has no score for the metric.
     pub merged_value: Option<f64>,
     pub parent_value: f64,
-    /// Which parent was violated: "current" or "other".
+    /// Who holds the bar: a branch name, or `current` / `other`.
     pub parent_label: String,
+    /// Who was measured: a branch name, or `merged` for the merge result.
+    pub candidate_label: String,
 }
 
 impl fmt::Display for DominanceViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.merged_value {
-            Some(merged) => {
-                let op = if self.direction == "minimize" {
+            Some(value) => {
+                let op = if self.direction == MINIMIZE {
                     "<="
                 } else {
                     ">="
                 };
                 write!(
                     f,
-                    "metric '{}': merged {} does not dominate {} branch's {} (direction: {}, need {} {})",
-                    self.metric, merged, self.parent_label, self.parent_value,
-                    self.direction, op, self.parent_value,
+                    "{}: {} {}, {} {} (need {} {})",
+                    self.metric,
+                    self.candidate_label,
+                    value,
+                    self.parent_label,
+                    self.parent_value,
+                    op,
+                    self.parent_value,
                 )
             }
-            None => {
-                write!(
-                    f,
-                    "metric '{}': missing from merged metrics, {} branch has {}",
-                    self.metric, self.parent_label, self.parent_value,
-                )
-            }
+            None => write!(
+                f,
+                "{}: {} has no score, {} {}",
+                self.metric, self.candidate_label, self.parent_label, self.parent_value,
+            ),
         }
     }
+}
+
+const MINIMIZE: &str = "minimize";
+
+/// What a missing score means when a candidate is compared with a bar.
+#[derive(Clone, Copy, Debug)]
+pub enum MissingScores<'a> {
+    /// The candidate must have a score for every metric the bar has.
+    /// Used for a merge result: it replaces both parents, so it has to
+    /// answer for everything they claimed.
+    AreRegressions,
+    /// A missing score is "no claim" unless the metric is in this list
+    /// (the policy's `required_metrics`). Used for a branch that has
+    /// not been merged yet: it may simply never have been measured.
+    OnlyIfRequired(&'a [String]),
+}
+
+/// The one rule of the merge gate: every metric on which `candidate`
+/// scores worse than `bar`.
+///
+/// A metric counts when `bar` has a score for it and it is not
+/// `retired`. "Worse" follows `directions` (`minimize` means lower is
+/// better; anything else, and any metric not listed, is maximize).
+/// The rule looks at the scores themselves. It does not consult an
+/// eval suite, because scores usually arrive through `morph certify`
+/// and the suite often declares no metrics at all.
+pub fn regressions_against(
+    candidate: &BTreeMap<String, f64>,
+    candidate_label: &str,
+    bar: &BTreeMap<String, f64>,
+    bar_label: &str,
+    directions: &BTreeMap<String, String>,
+    retired: &[String],
+    missing: MissingScores<'_>,
+) -> Vec<DominanceViolation> {
+    let mut out = Vec::new();
+    for (metric, &bar_value) in bar {
+        if retired.contains(metric) {
+            continue;
+        }
+        let direction = match directions.get(metric).map(String::as_str) {
+            Some(MINIMIZE) => MINIMIZE,
+            _ => "maximize",
+        };
+        let candidate_value = candidate.get(metric).copied();
+        let worse = match candidate_value {
+            Some(v) if direction == MINIMIZE => v > bar_value,
+            Some(v) => v < bar_value,
+            None => match missing {
+                MissingScores::AreRegressions => true,
+                MissingScores::OnlyIfRequired(required) => required.contains(metric),
+            },
+        };
+        if worse {
+            out.push(DominanceViolation {
+                metric: metric.clone(),
+                direction: direction.to_string(),
+                merged_value: candidate_value,
+                parent_value: bar_value,
+                parent_label: bar_label.to_string(),
+                candidate_label: candidate_label.to_string(),
+            });
+        }
+    }
+    out
 }
 
 /// Result of a dominance check with detailed explanation.
@@ -194,6 +265,10 @@ pub struct MergePlan {
     /// The strictest bar from either parent that the merged candidate must meet.
     pub reference_bar: BTreeMap<String, f64>,
     pub retired_metrics: Vec<String>,
+    /// Direction per metric (`minimize` or `maximize`), from the union
+    /// suite. Callers overlay the repo policy with
+    /// [`MergePlan::with_directions`]. A metric not listed is maximize.
+    pub directions: BTreeMap<String, String>,
     /// Optional human-readable reason for retiring metrics. Recorded in
     /// the auto-injected `review` node's `params.reason` (paper §4.3).
     /// `None` falls back to a generic placeholder message at injection
@@ -228,24 +303,65 @@ impl MergePlan {
         &self.other_commit
     }
 
-    /// Check whether proposed merged metrics would pass dominance against both parents.
-    /// Only metrics present in the (post-retirement) union suite are checked.
+    /// Overlay per-metric directions (the repo policy's `directions`)
+    /// on the ones the union suite declares, and recompute the bar.
+    pub fn with_directions(mut self, overrides: &BTreeMap<String, String>) -> Self {
+        self.directions
+            .extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+        self.reference_bar = compute_reference_bar(
+            &self.head_metrics,
+            &self.other_metrics,
+            &self.directions,
+            &self.retired_metrics,
+        );
+        self
+    }
+
+    fn head_label(&self) -> &str {
+        self.head_branch.as_deref().unwrap_or("HEAD")
+    }
+
+    fn other_label(&self) -> &str {
+        self.other_branch
+            .strip_prefix("heads/")
+            .unwrap_or(&self.other_branch)
+    }
+
+    /// Before the merge: metrics on which the incoming branch scores
+    /// worse than the current one. A better or equal branch returns
+    /// nothing. A metric the incoming branch was never scored on is no
+    /// claim, unless it is in `required` (the policy's
+    /// `required_metrics`).
+    pub fn incoming_regressions(&self, required: &[String]) -> Vec<DominanceViolation> {
+        regressions_against(
+            &self.other_metrics,
+            self.other_label(),
+            &self.head_metrics,
+            self.head_label(),
+            &self.directions,
+            &self.retired_metrics,
+            MissingScores::OnlyIfRequired(required),
+        )
+    }
+
+    /// After the merge: `merged` must be at least as good as both
+    /// parents on every metric either of them has a score for.
     pub fn check_dominance(&self, merged: &BTreeMap<String, f64>) -> DominanceResult {
         let mut violations = Vec::new();
-        check_parent_dominance(
-            merged,
-            &self.head_metrics,
-            &self.union_suite,
-            "current",
-            &mut violations,
-        );
-        check_parent_dominance(
-            merged,
-            &self.other_metrics,
-            &self.union_suite,
-            "other",
-            &mut violations,
-        );
+        for (bar, label) in [
+            (&self.head_metrics, self.head_label()),
+            (&self.other_metrics, self.other_label()),
+        ] {
+            violations.extend(regressions_against(
+                merged,
+                "merged",
+                bar,
+                label,
+                &self.directions,
+                &self.retired_metrics,
+                MissingScores::AreRegressions,
+            ));
+        }
         DominanceResult {
             passed: violations.is_empty(),
             violations,
@@ -298,14 +414,11 @@ impl MergePlan {
             out.push_str("  (none)\n");
         } else {
             for (name, val) in &self.reference_bar {
-                let dir = self
-                    .union_suite
-                    .metrics
-                    .iter()
-                    .find(|m| m.name == *name)
-                    .map(|m| m.direction.as_str())
-                    .unwrap_or("maximize");
-                let op = if dir == "minimize" { "<=" } else { ">=" };
+                let dir = match self.directions.get(name).map(String::as_str) {
+                    Some(MINIMIZE) => MINIMIZE,
+                    _ => "maximize",
+                };
+                let op = if dir == MINIMIZE { "<=" } else { ">=" };
                 out.push_str(&format!("  {} {} {} ({})\n", name, op, val, dir));
             }
         }
@@ -367,83 +480,30 @@ fn format_metrics_inline(m: &BTreeMap<String, f64>) -> String {
         .join(", ")
 }
 
-/// Check dominance of `merged` against a single parent's metrics.
-/// Only checks metrics that exist in the (post-retirement) union suite.
-fn check_parent_dominance(
-    merged: &BTreeMap<String, f64>,
-    parent: &BTreeMap<String, f64>,
-    suite: &EvalSuite,
-    parent_label: &str,
-    violations: &mut Vec<DominanceViolation>,
-) {
-    let suite_metric_names: std::collections::BTreeSet<&str> =
-        suite.metrics.iter().map(|m| m.name.as_str()).collect();
-    let directions: BTreeMap<&str, &str> = suite
-        .metrics
-        .iter()
-        .map(|m| (m.name.as_str(), m.direction.as_str()))
-        .collect();
-
-    for (k, &parent_val) in parent {
-        if !suite_metric_names.contains(k.as_str()) {
-            continue;
-        }
-        let dir = directions.get(k.as_str()).copied().unwrap_or("maximize");
-        match merged.get(k) {
-            Some(&merged_val) => {
-                let ok = if dir == "minimize" {
-                    merged_val <= parent_val
-                } else {
-                    merged_val >= parent_val
-                };
-                if !ok {
-                    violations.push(DominanceViolation {
-                        metric: k.clone(),
-                        direction: dir.to_string(),
-                        merged_value: Some(merged_val),
-                        parent_value: parent_val,
-                        parent_label: parent_label.to_string(),
-                    });
-                }
-            }
-            None => {
-                violations.push(DominanceViolation {
-                    metric: k.clone(),
-                    direction: dir.to_string(),
-                    merged_value: None,
-                    parent_value: parent_val,
-                    parent_label: parent_label.to_string(),
-                });
-            }
-        }
-    }
-}
-
-/// Compute the reference bar: for each metric in the union suite, the strictest value
-/// from either parent that the merged candidate must meet.
-/// For "maximize": max of both parents. For "minimize": min of both parents.
+/// The bar a merge result must meet: for each metric either parent
+/// has a score for, the better of the two (by direction), minus the
+/// retired ones.
 fn compute_reference_bar(
     head_metrics: &BTreeMap<String, f64>,
     other_metrics: &BTreeMap<String, f64>,
-    suite: &EvalSuite,
+    directions: &BTreeMap<String, String>,
+    retired: &[String],
 ) -> BTreeMap<String, f64> {
-    let mut bar = BTreeMap::new();
-    for m in &suite.metrics {
-        let h = head_metrics.get(&m.name);
-        let o = other_metrics.get(&m.name);
-        let best = match (h, o) {
-            (Some(&hv), Some(&ov)) => {
-                if m.direction == "minimize" {
-                    hv.min(ov)
+    let mut bar: BTreeMap<String, f64> = BTreeMap::new();
+    for (name, &value) in head_metrics.iter().chain(other_metrics) {
+        if retired.contains(name) {
+            continue;
+        }
+        let minimize = directions.get(name).map(String::as_str) == Some(MINIMIZE);
+        bar.entry(name.clone())
+            .and_modify(|best| {
+                *best = if minimize {
+                    best.min(value)
                 } else {
-                    hv.max(ov)
+                    best.max(value)
                 }
-            }
-            (Some(&hv), None) => hv,
-            (None, Some(&ov)) => ov,
-            (None, None) => continue,
-        };
-        bar.insert(m.name.clone(), best);
+            })
+            .or_insert(value);
     }
     bar
 }
@@ -495,12 +555,25 @@ pub fn prepare_merge(
         }
     };
 
+    // A retired metric need not be declared by the suite: scores often
+    // exist only as certifications. Drop from the suite the ones it
+    // does declare; the gate skips the rest by name.
     let retired = retired_metrics.unwrap_or(&[]);
-    let union = if retired.is_empty() {
+    let declared: Vec<String> = retired
+        .iter()
+        .filter(|name| union.metrics.iter().any(|m| m.name == **name))
+        .cloned()
+        .collect();
+    let union = if declared.is_empty() {
         union
     } else {
-        crate::metrics::retire_metrics(&union, retired)?
+        crate::metrics::retire_metrics(&union, &declared)?
     };
+    let directions: BTreeMap<String, String> = union
+        .metrics
+        .iter()
+        .map(|m| (m.name.clone(), m.direction.clone()))
+        .collect();
 
     // PR 1 (unified certification): the dominance bar is computed
     // against parents' *effective* metrics, not just inline ones.
@@ -515,7 +588,8 @@ pub fn prepare_merge(
     let other_effective =
         crate::policy::effective_metrics_for_commit(store, &other_hash, &other_commit)?;
 
-    let reference_bar = compute_reference_bar(&head_effective, &other_effective, &union);
+    let reference_bar =
+        compute_reference_bar(&head_effective, &other_effective, &directions, retired);
 
     let head_branch = current_branch(store)?;
 
@@ -551,6 +625,7 @@ pub fn prepare_merge(
         union_suite: union,
         reference_bar,
         retired_metrics: retired.to_vec(),
+        directions,
         retire_reason: None,
         evidence_refs,
         head_introduces_cases,
@@ -984,8 +1059,8 @@ mod tests {
             result
                 .violations
                 .iter()
-                .any(|v| v.metric == "acc" && v.parent_label == "current"),
-            "should identify acc violation against current branch"
+                .any(|v| v.metric == "acc" && v.parent_label == "main"),
+            "should identify acc violation against the current branch, by name"
         );
         assert!(
             !result.violations.iter().any(|v| v.parent_label == "other"),
@@ -1165,8 +1240,8 @@ mod tests {
             msg
         );
         assert!(
-            msg.contains("current"),
-            "should identify the parent: {}",
+            msg.contains("main"),
+            "should identify the parent by branch name: {}",
             msg
         );
     }
@@ -1375,5 +1450,211 @@ mod tests {
             text.contains("Retired metrics: none"),
             "should show no retired metrics"
         );
+    }
+
+    fn metrics(pairs: &[(&str, f64)]) -> BTreeMap<String, f64> {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    fn minimize(names: &[&str]) -> BTreeMap<String, String> {
+        names
+            .iter()
+            .map(|n| (n.to_string(), "minimize".to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_worse_candidate_is_a_regression_and_a_better_one_is_not() {
+        let main = metrics(&[("features_shipped", 13.0)]);
+        let none = BTreeMap::new();
+
+        let worse = regressions_against(
+            &metrics(&[("features_shipped", 11.0)]),
+            "cheaper-model",
+            &main,
+            "main",
+            &none,
+            &[],
+            MissingScores::AreRegressions,
+        );
+        assert_eq!(worse.len(), 1);
+        assert_eq!(
+            worse[0].to_string(),
+            "features_shipped: cheaper-model 11, main 13 (need >= 13)"
+        );
+
+        for score in [13.0, 14.0] {
+            let fine = regressions_against(
+                &metrics(&[("features_shipped", score)]),
+                "better-model",
+                &main,
+                "main",
+                &none,
+                &[],
+                MissingScores::AreRegressions,
+            );
+            assert!(fine.is_empty(), "{score} is not worse than 13");
+        }
+    }
+
+    #[test]
+    fn direction_decides_what_worse_means() {
+        let main = metrics(&[("latency_ms", 100.0)]);
+        let dirs = minimize(&["latency_ms"]);
+
+        let slower = regressions_against(
+            &metrics(&[("latency_ms", 140.0)]),
+            "feature",
+            &main,
+            "main",
+            &dirs,
+            &[],
+            MissingScores::AreRegressions,
+        );
+        assert_eq!(
+            slower[0].to_string(),
+            "latency_ms: feature 140, main 100 (need <= 100)"
+        );
+
+        let faster = regressions_against(
+            &metrics(&[("latency_ms", 80.0)]),
+            "feature",
+            &main,
+            "main",
+            &dirs,
+            &[],
+            MissingScores::AreRegressions,
+        );
+        assert!(faster.is_empty());
+    }
+
+    #[test]
+    fn a_missing_score_counts_only_when_the_rule_says_so() {
+        let main = metrics(&[("features_shipped", 13.0), ("pass_rate", 1.0)]);
+        let candidate = metrics(&[("features_shipped", 13.0)]);
+        let none = BTreeMap::new();
+
+        let strict = regressions_against(
+            &candidate,
+            "merged",
+            &main,
+            "main",
+            &none,
+            &[],
+            MissingScores::AreRegressions,
+        );
+        assert_eq!(strict.len(), 1);
+        assert_eq!(
+            strict[0].to_string(),
+            "pass_rate: merged has no score, main 1"
+        );
+
+        let lenient = regressions_against(
+            &candidate,
+            "feature",
+            &main,
+            "main",
+            &none,
+            &[],
+            MissingScores::OnlyIfRequired(&[]),
+        );
+        assert!(lenient.is_empty(), "an unscored metric is no claim");
+
+        let required = ["pass_rate".to_string()];
+        let policy = regressions_against(
+            &candidate,
+            "feature",
+            &main,
+            "main",
+            &none,
+            &[],
+            MissingScores::OnlyIfRequired(&required),
+        );
+        assert_eq!(policy.len(), 1, "policy requires pass_rate");
+    }
+
+    #[test]
+    fn a_retired_metric_is_never_a_regression() {
+        let found = regressions_against(
+            &metrics(&[("old_metric", 0.1)]),
+            "feature",
+            &metrics(&[("old_metric", 0.9)]),
+            "main",
+            &BTreeMap::new(),
+            &["old_metric".to_string()],
+            MissingScores::AreRegressions,
+        );
+        assert!(found.is_empty());
+    }
+
+    /// The suites `morph eval add` builds declare no metrics. Scores
+    /// reach commits through `morph certify`. The gate must still see
+    /// them: it once skipped every metric the suite did not declare.
+    #[test]
+    fn the_gate_checks_scores_even_when_the_suite_declares_no_metrics() {
+        let (dir, store) = setup_repo();
+        let empty = make_suite(vec![]);
+        setup_two_branches(
+            store.as_ref(),
+            dir.path(),
+            &empty,
+            &empty,
+            metrics(&[("pass_rate", 1.0)]),
+            metrics(&[("pass_rate", 0.75)]),
+        );
+        let plan = prepare_merge(store.as_ref(), "feature", None, None).unwrap();
+
+        assert_eq!(plan.reference_bar, metrics(&[("pass_rate", 1.0)]));
+
+        // The incoming branch is worse than the current one.
+        let incoming = plan.incoming_regressions(&[]);
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(
+            incoming[0].to_string(),
+            "pass_rate: feature 0.75, main 1 (need >= 1)"
+        );
+
+        // A merged result below either parent is rejected.
+        let merged = plan.check_dominance(&metrics(&[("pass_rate", 0.25)]));
+        assert!(!merged.passed);
+        // One that matches the better parent passes.
+        assert!(plan.check_dominance(&metrics(&[("pass_rate", 1.0)])).passed);
+    }
+
+    #[test]
+    fn merging_a_better_branch_is_not_blocked() {
+        let (dir, store) = setup_repo();
+        let empty = make_suite(vec![]);
+        setup_two_branches(
+            store.as_ref(),
+            dir.path(),
+            &empty,
+            &empty,
+            metrics(&[("features_shipped", 11.0)]),
+            metrics(&[("features_shipped", 13.0)]),
+        );
+        let plan = prepare_merge(store.as_ref(), "feature", None, None).unwrap();
+
+        assert!(plan.incoming_regressions(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_metric_outside_the_suite_can_be_retired() {
+        let (dir, store) = setup_repo();
+        let empty = make_suite(vec![]);
+        setup_two_branches(
+            store.as_ref(),
+            dir.path(),
+            &empty,
+            &empty,
+            metrics(&[("pass_rate", 1.0)]),
+            metrics(&[("pass_rate", 0.5)]),
+        );
+        let retired = ["pass_rate".to_string()];
+
+        let plan = prepare_merge(store.as_ref(), "feature", None, Some(&retired)).unwrap();
+
+        assert!(plan.incoming_regressions(&[]).is_empty());
+        assert!(plan.reference_bar.is_empty());
     }
 }

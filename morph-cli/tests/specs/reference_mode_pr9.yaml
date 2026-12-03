@@ -135,7 +135,7 @@
     # *before* the git merge runs.
     - morph: [merge, feature, --pipeline, "${pipe}", --eval-suite, "${suite_hash}", --metrics, '{"tests_passed":8.0}', "-m", "merge feature"]
       expect_exit: 1
-      stderr_contains: "rejected"
+      stderr_contains: "merge blocked"
     # Git HEAD did NOT advance — gate rejected before git ran.
     - shell: 'test "$(git rev-parse HEAD)" = "$(cat .morph/pre_merge_main.txt)"'
     # And there's no in-progress merge.

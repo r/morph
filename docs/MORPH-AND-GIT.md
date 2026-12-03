@@ -126,9 +126,9 @@ behind it. Commit with `git commit` or the `morph commit` CLI.
 Use git. The hooks keep Morph's branch and HEAD in step.
 
 `morph branch`, `morph checkout` and `morph merge` also work and drive
-git for you. `morph merge` adds a metrics comparison between the two
-parents before it runs `git merge`; see [`MERGE.md`](MERGE.md). This
-merge gate is the least finished part of Morph. After `morph init` the
+git for you. Before it runs `git merge`, `morph merge` compares the incoming branch's
+scores with the current branch's and blocks a worse one; see
+[`MERGE.md`](MERGE.md). After `morph init` the
 policy is relaxed and metrics are optional.
 
 ## Sharing behavioral history

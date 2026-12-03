@@ -2,10 +2,10 @@
 
 Merging is git's job. A plain `git merge` or `git pull` works as before, and
 the post-merge hook mirrors the result into Morph. `morph merge` is optional:
-it runs `git merge` for you and records an eval suite, metrics and evidence
-on the mirrored merge commit. It can also compare metrics you supply against
-both parents. That comparison (behavioral dominance) is the least finished
-part of Morph; [section 2](#2-the-dominance-check) lists its limits.
+it runs `git merge` for you, records an eval suite, metrics and evidence on
+the mirrored merge commit, and applies the merge gate first: a branch that
+scores worse than the current one is blocked.
+[Section 2](#2-the-merge-gate) states the rule and its limits.
 
 ---
 
@@ -18,8 +18,8 @@ part of Morph; [section 2](#2-the-dominance-check) lists its limits.
    `evidence_refs`. `morph merge-plan <branch>` prints the same plan
    without merging.
 3. Prints a warning for each side that has no metrics.
-4. If `--metrics` was passed, runs the dominance check. A failure stops
-   here, before git is touched.
+4. Applies the merge gate. A blocked merge stops here, before git is
+   touched.
 5. Runs `git merge`. With `-m` it passes `--no-ff`; without `-m` git may
    fast-forward.
 6. Mirrors the new git HEAD into Morph (`morph_origin = "cli"`). For a real
@@ -59,58 +59,73 @@ morph merge --continue
 `morph add <file>` stages the path in Morph and runs `git add` on it.
 `--continue` refuses while git still lists unmerged paths. It then runs
 `git commit`, mirrors the merge commit, and rewrites it as in step 6.
-`--continue` accepts `-m` and `--metrics`. It records the metrics you pass
-and does not run the dominance check.
+`--continue` accepts `-m` and `--metrics`. It applies the merge gate again
+before it commits, so a blocked merge stays in progress.
 
 `morph merge --abort` runs `git merge --abort` and removes
 `.morph/MERGE_REF.json`.
 
 ---
 
-## 2. The dominance check
+## 2. The merge gate
 
-`MergePlan::check_dominance` compares a candidate metric map against each
-parent. For every metric that the union eval suite declares and the parent
-has a value for:
+One rule: **a candidate must be at least as good as the bar on every
+metric the bar has a score for.** "As good" follows the metric's
+direction: `maximize` (the default) or `minimize`, set in the policy's
+`directions` or by the eval suite. Scores are the ones on the commits,
+from `morph certify` or `morph commit --metrics`. No eval suite has to
+declare the metric.
 
-- direction `maximize`: the candidate must be `>=` the parent's value;
-- direction `minimize`: the candidate must be `<=` the parent's value;
-- a metric missing from the candidate fails.
+What the candidate and the bar are depends on what you gave Morph:
 
-`--retire m1,m2` removes metrics from the union suite for this merge.
+| You run | Candidate | Bar | A missing score |
+|---|---|---|---|
+| `morph merge <branch>` | the incoming branch | the current branch | no claim, unless the policy requires the metric |
+| `morph merge <branch> --metrics '{…}'` | the merged result | each parent | blocks |
+| `git merge <branch>` with the Solo hook | the incoming branch | the current branch | no claim, unless the policy requires the metric |
 
-A failure looks like this:
+So a branch that scores worse than the current one is blocked, and a
+better or equal branch merges. When you pass `--metrics`, you are
+stating the merged result's own scores, and those are judged against
+both parents instead.
 
 ```
-merge rejected: merged metrics do not dominate both parents
-  <one line per violated metric>
+$ morph merge cheaper-model
+Error: merge blocked: cheaper-model scores worse than main
+  features_shipped: cheaper-model 11, main 13 (need >= 13)
+  pass the merged result's scores with --metrics, or drop a metric with --retire
 ```
 
-Limits, as of v0.49.1:
-
-- It runs only when you pass `--metrics` to `morph merge <branch>`. A merge
-  without `--metrics` is not checked and records empty metrics.
-- It covers only metrics the eval suite declares. After `morph init` the
-  suite is empty, and `morph eval add` / `morph eval rebuild` register
-  cases without declaring metrics. With such a suite the reference bar is
-  empty and every `--metrics` value passes. `morph merge-plan` shows the
-  bar it would apply.
-- The `--metrics` values are whatever you pass. Morph does not run the
-  tests on the merged tree.
-- `morph merge --continue` does not run it.
-- `merge_policy: "none"` in the policy (`.morph/config.json`) is read by
-  the store-level merge in section 4. `morph merge <branch> --metrics` in a
-  git project checks regardless of it.
+`morph merge-plan <branch>` prints the bar. `--retire m1,m2` drops
+metrics from the comparison for this merge.
 
 ### Plain `git merge`
 
 By default (Stowaway submode) a plain `git merge` is never checked; the
 post-merge hook only mirrors it. `morph init --solo` or
-`morph install-hooks --solo` adds a `pre-merge-commit` hook that compares
-the parents' recorded metrics and blocks the git merge on a violation.
-`MORPH_NO_GATE=1` overrides it once. `morph install-hooks --stowaway`
-removes the hook. The same limit applies: only metrics the suite declares
-are compared.
+`morph install-hooks --solo` adds a `pre-merge-commit` hook that applies
+the rule above:
+
+```
+$ git merge cheaper-model
+morph: merge blocked: cheaper-model scores worse than main
+  features_shipped: cheaper-model 11, main 13 (need >= 13)
+  undo with `git merge --abort`; to merge anyway: MORPH_NO_GATE=1 git merge cheaper-model
+```
+
+`morph install-hooks --stowaway` removes the hook.
+
+### Limits
+
+- Morph does not run your tests. A score is whatever was certified on
+  the commit, and `--metrics` is whatever you pass.
+- With no scores on one side there is nothing to compare. Morph prints
+  a warning and merges.
+- git runs no `pre-merge-commit` hook for a fast-forward, so the Solo
+  hook does not see one. `morph merge` checks before git runs, so it
+  does.
+- The store-level merge in section 4 (`morph pull --merge`, and the MCP
+  `morph_merge` tool) has its own older checks.
 
 ---
 

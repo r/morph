@@ -15,6 +15,53 @@ metrics — see `.cursor/rules/behavioral-commits.mdc`.
 
 ## [Unreleased]
 
+## [0.50.1] — 2026-12-03
+
+The merge gate now gates. Before this release a merge was checked only
+when `--metrics` was passed and only for metrics an eval suite declared,
+and `morph eval add` builds suites that declare none.
+
+### Fixed
+
+- **One rule, on every path.** A candidate must be at least as good as
+  the bar on every metric the bar has a score for. The rule reads the
+  scores on the commits (`morph certify`, `morph commit --metrics`); no
+  eval suite has to declare the metric.
+- **`morph merge <branch>` blocks a worse branch** before git runs,
+  with no `--metrics` needed. It compares the incoming branch with the
+  current one. With `--metrics` it judges the merged result against
+  both parents instead.
+- **The Solo hook blocks only a worse branch.** It compared each parent
+  against the other, so it also blocked merging a better branch.
+- **`morph merge --continue` applies the gate**, and parses `--metrics`,
+  before it makes the git merge commit. A blocked merge or bad JSON
+  leaves the merge in progress instead of half finished.
+- **`morph merge-plan` shows the bar** for certified metrics. It
+  printed `Reference bar: (none)` without a declared suite.
+- `--retire` works for a metric that exists only as a certification.
+- The policy's `directions` are honoured by the gate.
+
+### Changed
+
+- The block message names the branches and fits on a slide:
+
+  ```
+  morph: merge blocked: cheaper-model scores worse than main
+    features_shipped: cheaper-model 11, main 13 (need >= 13)
+  ```
+
+  `morph merge` used to say "merge rejected"; it now says "merge
+  blocked". Violations name branches (`main`), not `current` / `other`.
+- A side with no scores prints `'<branch>' has no scores; merging
+  without a comparison`.
+
+### Not fixed
+
+- Morph still does not run your tests: a score is what was certified.
+- The store-level merge (`morph pull --merge`, the MCP `morph_merge`
+  tool) keeps its older checks. See
+  `docs/plans/review-2026-12-code-and-ux.md`.
+
 ## [0.50.0] — 2026-12-03
 
 Every agent's sessions now reach the next commit, the instructions
@@ -1864,7 +1911,8 @@ Three coordinated changes to repo setup, adoption, and migration.
 - 15 new YAML acceptance spec cases in the default eval suite:
   `init_at_latest:*` ×4, `init_in_git_dir:*` ×6, `upgrade:*` ×5.
 
-[Unreleased]: https://github.com/r/morph/compare/v0.50.0...HEAD
+[Unreleased]: https://github.com/r/morph/compare/v0.50.1...HEAD
+[0.50.1]: https://github.com/r/morph/compare/v0.50.0...v0.50.1
 [0.50.0]: https://github.com/r/morph/compare/v0.49.1...v0.50.0
 [0.49.1]: https://github.com/r/morph/compare/v0.49.0...v0.49.1
 [0.49.0]: https://github.com/r/morph/compare/v0.48.3...v0.49.0

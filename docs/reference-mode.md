@@ -78,10 +78,10 @@ result:
 
 Certify the new commit with `morph certify --commit HEAD --metrics '{...}'`.
 
-**pre-merge-commit** (Solo) compares the two parents' recorded metrics.
-If both have metrics and one is worse than the other on a shared
-metric, it exits 1 and git aborts the merge. A parent with no metrics
-passes with a warning. A fast-forward creates no merge commit, so the
+**pre-merge-commit** (Solo) compares the incoming branch's recorded
+metrics with the current branch's. If the incoming branch is worse on
+any metric, it exits 1 and git stops before the merge commit. A better
+or equal branch merges. A side with no metrics passes with a warning. A fast-forward creates no merge commit, so the
 hook does not run for it.
 
 Two environment variables skip hooks:

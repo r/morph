@@ -63,7 +63,7 @@ Feature: Behavioral merge workflow (Phase 4)
     And the last command succeeded
     When I merge "feature" with message "bad-merge" pipeline "<prog_hash>" and metrics {"acc": 0.87}
     Then the last command failed
-    And stderr contains "rejected"
+    And stderr contains "merge blocked"
     And stderr contains "acc"
 
   Scenario: Merge with metric retirement

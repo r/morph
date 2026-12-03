@@ -129,7 +129,7 @@ marked "plausible".
    the merge commit's `observed_metrics` without a run on the merged
    tree, then checks dominance against those same parents. The gate
    cannot fail, and the invented value becomes the bar for later merges.
-3. `merge.rs:387` `check_parent_dominance` skips every parent metric
+3. **Fixed in 0.50.1.** `merge.rs:387` `check_parent_dominance` skipped every parent metric
    that is not in the union suite, and the default suite is empty. With
    both parents at `pass_rate=1.0`, `--metrics '{"pass_rate":0.1}'`
    passes. `continue_merge` uses a different rule, so the two gates
@@ -147,14 +147,16 @@ marked "plausible".
 7. `commit.rs:329,471,772,859`, `merge.rs:734`, `merge_flow.rs:721`: on
    a detached Morph HEAD these fall back to `heads/main`. (The git-hook
    path was fixed; these `morph`-driven paths were not.)
-8. `reference.rs:1170` the Solo pre-merge gate compares each parent
-   against the other, so merging the better branch is blocked.
+8. **Fixed in 0.50.1.** `reference.rs:1170` the Solo pre-merge gate
+   compared each parent against the other, so merging the better branch
+   was blocked.
 9. `policy.rs:195,407` a threshold is checked only when the metric is
    present: `certify --metrics '{}'` passes a `pass_rate >= 0.9` policy.
 10. `policy.rs:387` the server-side push gate exempts a commit by its
     own `morph_origin` field, which the pusher writes.
 
-10a. Found during the documentation sweep, all on the git path that
+10a. **Fixed in 0.50.1, except the last item** (a conflicted
+    `morph pull --merge`). Found during the documentation sweep, all on the git path that
     `morph merge` takes in a real repository (`run_reference_merge`):
     dominance is checked only when `--metrics` is passed
     (`main.rs:1363`); `morph eval add` builds suites with no metrics, so

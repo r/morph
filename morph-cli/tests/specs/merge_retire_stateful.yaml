@@ -28,7 +28,7 @@
         path: b.txt
         content: "bbb"
     - morph: [add, b.txt]
-    - morph: [commit, -m, "feature commit", --pipeline, "${prog_hash}", --eval-suite, "${suite_hash}", --metrics, '{"acc": 0.85, "old_metric": 0.7}']
+    - morph: [commit, -m, "feature commit", --pipeline, "${prog_hash}", --eval-suite, "${suite_hash}", --metrics, '{"acc": 0.95, "old_metric": 0.7}']
     - morph: [checkout, main]
     - write_file:
         path: c.txt
@@ -71,7 +71,7 @@
         path: file.txt
         content: "line1\nFEATURE\nline3\n"
     - morph: [add, file.txt]
-    - morph: [commit, -m, "feature edit", --pipeline, "${prog_hash}", --eval-suite, "${suite_hash}", --metrics, '{"acc": 0.88, "old_metric": 0.7}']
+    - morph: [commit, -m, "feature edit", --pipeline, "${prog_hash}", --eval-suite, "${suite_hash}", --metrics, '{"acc": 0.95, "old_metric": 0.7}']
     - morph: [checkout, main]
     - morph: [merge, feature, --retire, old_metric, --retire-reason, "tracker swap"]
       expect_exit: 1
@@ -123,7 +123,7 @@
         path: file.txt
         content: "line1\nFEATURE\nline3\n"
     - morph: [add, file.txt]
-    - morph: [commit, -m, "feature edit", --pipeline, "${prog_hash}", --eval-suite, "${suite_hash}", --metrics, '{"acc": 0.88, "old_metric": 0.7}']
+    - morph: [commit, -m, "feature edit", --pipeline, "${prog_hash}", --eval-suite, "${suite_hash}", --metrics, '{"acc": 0.95, "old_metric": 0.7}']
     - morph: [checkout, main]
     - morph: [merge, feature, --retire, old_metric, --retire-reason, "abandoned attempt"]
       expect_exit: 1

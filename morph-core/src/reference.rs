@@ -1171,14 +1171,11 @@ pub fn run_git_merge_with_morph_internal(
 /// no-claim warning behavior stays consistent with PR 7's contract.
 #[derive(Debug, Clone)]
 pub struct PreMergeOutcome {
-    /// Dominance violations against the parents' effective metrics.
-    /// Populated only when both parents have a morph claim and the
-    /// merged result would regress on the worse-of-parents bar.
-    /// Empty when the gate passes or when there's nothing to gate
-    /// against (no eval suite, no claim).
+    /// Metrics on which the incoming branch scores worse than the
+    /// current one. Empty when the gate passes, and when either side
+    /// has no scores to compare.
     pub violations: Vec<crate::merge::DominanceViolation>,
-    /// Branch labels (e.g. `"current"`, `"other"`) for parents
-    /// without any morph evidence. Reported as warnings, never
+    /// Branch names of the sides that have no scores. Reported as warnings, never
     /// blocks. Mirrors PR 7's `warn_when_no_morph_claim` contract.
     pub no_claim_sides: Vec<String>,
     /// Resolved morph hashes for the two parents, when found in the
@@ -1186,6 +1183,10 @@ pub struct PreMergeOutcome {
     /// message and for downstream debugging.
     pub head_morph: Option<Hash>,
     pub other_morph: Option<Hash>,
+    /// The current branch's name (`current` on a detached HEAD).
+    pub head_label: String,
+    /// The incoming branch's name, or its short SHA when unnamed.
+    pub other_label: String,
 }
 
 /// PR 10: pre-merge-commit hook handler. Fires while git is mid-merge
@@ -1273,7 +1274,6 @@ pub fn handle_pre_merge_commit(
     let other_morph = lookup_morph_for_git_sha(store, &other_git_sha)?;
 
     let mut no_claim_sides: Vec<String> = Vec::new();
-    let mut violations: Vec<crate::merge::DominanceViolation> = Vec::new();
 
     // Build effective metrics for each parent. Missing parents
     // (unmirrored) count as no-claim — never block.
@@ -1295,133 +1295,45 @@ pub fn handle_pre_merge_commit(
     } else {
         std::collections::BTreeMap::new()
     };
+    // Name the two sides the way the user does: by branch.
+    let head_label = current_git_branch(repo_root)?.unwrap_or_else(|| "current".into());
+    let other_label = git_branch_name_for_sha(repo_root, &other_git_sha)?
+        .unwrap_or_else(|| crate::hash::hex_prefix(&other_git_sha, 8).to_string());
+
     if head_metrics.is_empty() {
-        no_claim_sides.push("current".into());
+        no_claim_sides.push(head_label.clone());
     }
     if other_metrics.is_empty() {
-        no_claim_sides.push("other".into());
+        no_claim_sides.push(other_label.clone());
     }
 
-    // Check each parent's metrics against the OTHER parent's bar
-    // (worse-of-parents domination). If head has tests=10 and other
-    // has tests=8, the resulting merge commit must inherit 10 — but
-    // it can't, since the merge text comes from `other`. Block it.
-    //
-    // We synthesize the suite from the union of effective metric
-    // names so threshold/direction defaults are sane (maximize) and
-    // present in every key both parents declare.
-    let union_suite = synth_suite_from_metrics(&head_metrics, &other_metrics);
-    if !head_metrics.is_empty() && !other_metrics.is_empty() {
-        // The merge commit can't carry an existing observed_metrics
-        // before it lands, so we conservatively gate on the
-        // "worse-of-parents" bar: the merged outcome must be at least
-        // as good as the worse parent on every shared metric. If
-        // either parent regresses against this bar, block.
-        check_pre_merge_dominance(
-            &head_metrics,
+    // The merge is blocked when the incoming branch scores worse than
+    // the current one. A better or equal branch merges. Without scores
+    // on both sides there is nothing to compare: that is a warning,
+    // never a block.
+    let policy = crate::policy::read_policy(&repo_root.join(".morph"))?;
+    let violations = if head_metrics.is_empty() || other_metrics.is_empty() {
+        Vec::new()
+    } else {
+        crate::merge::regressions_against(
             &other_metrics,
-            &union_suite,
-            "current",
-            &mut violations,
-        );
-        check_pre_merge_dominance(
-            &other_metrics,
+            &other_label,
             &head_metrics,
-            &union_suite,
-            "other",
-            &mut violations,
-        );
-    }
+            &head_label,
+            &policy.directions,
+            &[],
+            crate::merge::MissingScores::OnlyIfRequired(&policy.required_metrics),
+        )
+    };
 
     Ok(PreMergeOutcome {
         violations,
         no_claim_sides,
         head_morph,
         other_morph,
+        head_label,
+        other_label,
     })
-}
-
-/// PR 10: synthesise an `EvalSuite` from the union of two effective
-/// metric maps. All metrics default to `aggregation = "mean"`,
-/// `threshold = 0.0`, `direction = "maximize"` — the same defaults
-/// `morph add` writes for files under `.morph/evals/`. The synthesised
-/// suite is *only* used by `handle_pre_merge_commit` to feed
-/// `check_parent_dominance`'s suite-bounded check; it is never
-/// stored.
-fn synth_suite_from_metrics(
-    a: &std::collections::BTreeMap<String, f64>,
-    b: &std::collections::BTreeMap<String, f64>,
-) -> crate::objects::EvalSuite {
-    let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    for k in a.keys().chain(b.keys()) {
-        names.insert(k.as_str());
-    }
-    let metrics = names
-        .into_iter()
-        .map(|n| crate::objects::EvalMetric {
-            name: n.to_string(),
-            aggregation: "mean".into(),
-            threshold: 0.0,
-            direction: "maximize".into(),
-        })
-        .collect();
-    crate::objects::EvalSuite {
-        cases: vec![],
-        metrics,
-    }
-}
-
-/// PR 10: same shape as `merge::check_parent_dominance` but local to
-/// the pre-merge-commit handler so we don't have to expose that
-/// function. Compares `merged` against `parent` for every metric in
-/// the suite.
-fn check_pre_merge_dominance(
-    merged: &std::collections::BTreeMap<String, f64>,
-    parent: &std::collections::BTreeMap<String, f64>,
-    suite: &crate::objects::EvalSuite,
-    parent_label: &str,
-    violations: &mut Vec<crate::merge::DominanceViolation>,
-) {
-    let suite_metrics: std::collections::BTreeSet<&str> =
-        suite.metrics.iter().map(|m| m.name.as_str()).collect();
-    let directions: std::collections::BTreeMap<&str, &str> = suite
-        .metrics
-        .iter()
-        .map(|m| (m.name.as_str(), m.direction.as_str()))
-        .collect();
-    for (k, &parent_val) in parent {
-        if !suite_metrics.contains(k.as_str()) {
-            continue;
-        }
-        let dir = directions.get(k.as_str()).copied().unwrap_or("maximize");
-        match merged.get(k) {
-            Some(&merged_val) => {
-                let ok = if dir == "minimize" {
-                    merged_val <= parent_val
-                } else {
-                    merged_val >= parent_val
-                };
-                if !ok {
-                    violations.push(crate::merge::DominanceViolation {
-                        metric: k.clone(),
-                        direction: dir.into(),
-                        merged_value: Some(merged_val),
-                        parent_value: parent_val,
-                        parent_label: parent_label.into(),
-                    });
-                }
-            }
-            None => {
-                violations.push(crate::merge::DominanceViolation {
-                    metric: k.clone(),
-                    direction: dir.into(),
-                    merged_value: None,
-                    parent_value: parent_val,
-                    parent_label: parent_label.into(),
-                });
-            }
-        }
-    }
 }
 
 /// PR 11: resolve a git branch name to its current tip SHA. Used by

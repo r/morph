@@ -58,4 +58,4 @@ Feature: Merge with behavioral dominance
     And the last command succeeded
     When I merge "feature" with message "bad-merge" pipeline "<prog_hash>" suite "<suite_hash>" and metrics {"acc": 0.87}
     Then the last command failed
-    And stderr contains "rejected"
+    And stderr contains "merge blocked"

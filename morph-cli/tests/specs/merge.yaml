@@ -49,7 +49,7 @@
     - morph: [checkout, main]
     - morph: [merge, feature, -m, "bad merge", --pipeline, "${prog_hash}", --eval-suite, "${suite_hash}", --metrics, '{"acc": 0.87}']
       expect_exit: 1
-      stderr_contains: "rejected"
+      stderr_contains: "merge blocked"
 
 - name: merge_nonexistent_branch_fails
   files:
@@ -126,9 +126,9 @@
     - morph: [merge, feature, -m, "bad merge", --pipeline, "${prog_hash}", --metrics, '{"acc": 0.87}']
       expect_exit: 1
       stderr_contains:
-        - "rejected"
+        - "merge blocked"
         - "acc"
-        - "current"
+        - "main"
 
 - name: merge_start_then_continue_clean_three_way
   files:

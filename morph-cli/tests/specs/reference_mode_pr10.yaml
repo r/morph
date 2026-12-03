@@ -91,7 +91,7 @@
     - morph: [certify, --commit, "heads/feature", --eval-suite, "${suite_hash}", --metrics, '{"tests_passed":8.0}']
     # Plain git merge with -m to force a merge commit. The
     # pre-merge-commit hook fires, sees the regression, and aborts.
-    - shell: 'git merge --no-edit -q -m "merge feature" feature 2>&1 | tee .git/morph_pr10_block.log; test "$(cat .git/morph_pr10_block.log | grep -c "pre-merge gate blocked")" -ge 1'
+    - shell: 'git merge --no-edit -q -m "merge feature" feature 2>&1 | tee .git/morph_pr10_block.log; test "$(cat .git/morph_pr10_block.log | grep -c "merge blocked")" -ge 1'
     # Git side: no merge commit landed (merge commit author is `t`,
     # but the pre-merge gate aborted before git could record it).
     # The hook's exit-1 leaves git mid-merge, but no merge commit on
@@ -124,7 +124,7 @@
     # No certification on feature → "no claim".
     - shell: 'git merge --no-edit -q -m "merge feature" feature 2>&1 | tee .git/morph_pr10_pass.log'
     # Hook should have warned but not blocked — git landed the merge.
-    - shell: 'grep -q "no morph evidence" .git/morph_pr10_pass.log'
+    - shell: 'grep -q "has no scores" .git/morph_pr10_pass.log'
     - shell: 'parents=$(git rev-list --parents -n 1 HEAD | wc -w | tr -d " "); test "$parents" = "3"'
 
 # ── MORPH_INTERNAL=1 bypasses the gate (so morph merge owns gating) ──

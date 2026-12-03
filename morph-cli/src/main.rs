@@ -697,19 +697,21 @@ fn run_hook(event: &str, args: &[String]) -> anyhow::Result<()> {
             let outcome = morph_core::handle_pre_merge_commit(store.as_ref(), &repo_root, version)?;
             for side in &outcome.no_claim_sides {
                 eprintln!(
-                    "morph: no morph evidence on '{}' — pre-merge gate proceeds without behavioral assertion from this side",
+                    "morph: '{}' has no scores; merging without a comparison",
                     side
                 );
             }
             if !outcome.violations.is_empty() {
                 eprintln!(
-                    "morph: pre-merge gate blocked the merge — merged result would regress on certified parent metrics:"
+                    "morph: merge blocked: {} scores worse than {}",
+                    outcome.other_label, outcome.head_label
                 );
                 for v in &outcome.violations {
                     eprintln!("  {}", v);
                 }
                 eprintln!(
-                    "  resolve by re-running tests on the merged tree and using `morph merge` (which gates with the merged metrics) or set MORPH_NO_GATE=1 to override one-off"
+                    "  undo with `git merge --abort`; to merge anyway: MORPH_NO_GATE=1 git merge {}",
+                    outcome.other_label
                 );
                 std::process::exit(1);
             }
@@ -1295,6 +1297,44 @@ fn version_json() -> String {
     serde_json::to_string(&value).expect("infallible: serializing serde_json::Value")
 }
 
+/// The merge gate, applied by every `morph merge` path.
+///
+/// With `merged` metrics (the scores of the merged result), they must
+/// be at least as good as both parents'. Without them there is no
+/// merged result to judge yet, so the incoming branch is compared with
+/// the current one and a worse branch is blocked.
+fn enforce_merge_gate(
+    plan: &morph_core::MergePlan,
+    policy: &morph_core::RepoPolicy,
+    merged: Option<&std::collections::BTreeMap<String, f64>>,
+) -> anyhow::Result<()> {
+    let (headline, hint, violations) = match merged {
+        Some(metrics) => (
+            "merge blocked: the merged result scores worse than a parent".to_string(),
+            "fix the regression, or drop a metric with --retire",
+            plan.check_dominance(metrics).violations,
+        ),
+        None => (
+            format!(
+                "merge blocked: {} scores worse than {}",
+                plan.other_branch,
+                plan.head_branch.as_deref().unwrap_or("HEAD")
+            ),
+            "pass the merged result's scores with --metrics, or drop a metric with --retire",
+            plan.incoming_regressions(&policy.required_metrics),
+        ),
+    };
+    if violations.is_empty() {
+        return Ok(());
+    }
+    let mut msg = headline;
+    for v in &violations {
+        msg.push_str(&format!("\n  {}", v));
+    }
+    msg.push_str(&format!("\n  {}", hint));
+    anyhow::bail!(msg)
+}
+
 /// PR 9: reference-mode `morph merge` wrapper. Symmetric with PR 5's
 /// `run_reference_commit` — `morph merge X` becomes the canonical
 /// way to merge in reference mode, driving `git merge` first (with
@@ -1348,12 +1388,14 @@ fn run_reference_merge(
     let retired: Option<Vec<String>> = retire
         .as_deref()
         .map(|s| s.split(',').map(|m| m.trim().to_string()).collect());
+    let policy = morph_core::read_policy(morph_dir)?;
     let mut plan = morph_core::prepare_merge(
         store,
         bare_branch,
         suite_hash_opt.as_ref(),
         retired.as_deref(),
-    )?;
+    )?
+    .with_directions(&policy.directions);
     plan.retire_reason = retire_reason.clone();
     warn_when_no_morph_claim(store, &plan);
 
@@ -1368,17 +1410,8 @@ fn run_reference_merge(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "morph-cli".to_string());
 
-    if let Some(ref obs) = observed {
-        let dominance = plan.check_dominance(obs);
-        if !dominance.passed {
-            let mut msg =
-                String::from("merge rejected: merged metrics do not dominate both parents\n");
-            for v in &dominance.violations {
-                msg.push_str(&format!("  {}\n", v));
-            }
-            anyhow::bail!(msg.trim().to_string());
-        }
-    }
+    // Before git is touched: a blocked merge must leave no trace.
+    enforce_merge_gate(&plan, &policy, observed.as_ref())?;
 
     let merge_message = message
         .clone()
@@ -1543,6 +1576,7 @@ fn run_reference_merge_continue(
         Some(s) => Some(resolve_obj_hash(store, s)?),
         None => None,
     };
+    let policy = morph_core::read_policy(morph_dir)?;
     let mut plan = morph_core::prepare_merge(
         store,
         &breadcrumb.other_branch,
@@ -1552,8 +1586,24 @@ fn run_reference_merge_continue(
         } else {
             Some(&breadcrumb.retired_metrics[..])
         },
-    )?;
+    )?
+    .with_directions(&policy.directions);
     plan.retire_reason = breadcrumb.retire_reason.clone();
+
+    // Parse and gate before the git merge commit exists, so a bad
+    // `--metrics` or a blocked merge leaves the merge in progress
+    // instead of half finished.
+    let observed_for_rebuild: std::collections::BTreeMap<String, f64> = match &metrics {
+        Some(m) => {
+            serde_json::from_str(m).map_err(|e| anyhow::anyhow!("invalid --metrics JSON: {}", e))?
+        }
+        None => std::collections::BTreeMap::new(),
+    };
+    enforce_merge_gate(
+        &plan,
+        &policy,
+        metrics.as_ref().map(|_| &observed_for_rebuild),
+    )?;
 
     // Drive `git commit -m <msg>` under MORPH_INTERNAL=1. Git will
     // create the merge commit using `.git/MERGE_HEAD` (still in
@@ -1575,12 +1625,6 @@ fn run_reference_merge_continue(
     // Apply the same v0.42 rebuild the single-shot path uses so
     // `--continue` finalizes a fully-fledged merge commit (suite,
     // pipeline-with-review-node, observed_metrics, evidence_refs).
-    let observed_for_rebuild: std::collections::BTreeMap<String, f64> = match &metrics {
-        Some(m) => {
-            serde_json::from_str(m).map_err(|e| anyhow::anyhow!("invalid --metrics JSON: {}", e))?
-        }
-        None => std::collections::BTreeMap::new(),
-    };
     let resolved_author = morph_core::resolve_author_for_repo(morph_dir, author.as_deref())
         .ok()
         .filter(|s| !s.is_empty())

@@ -4,13 +4,13 @@
 
 | Crate | Tests | Location |
 |-------|-------|----------|
-| **morph-core** | 707 unit tests | `#[cfg(test)]` blocks in each source file |
-| **morph-cli** | 447 YAML-driven CLI specs, 45 unit tests, 20 integration tests (8 `remote_helper_integration`, 10 `ssh_fetch_integration`, 2 `status_merge_integration`) | Specs in `morph-cli/tests/specs/*.yaml`, compiled by `build.rs`; unit tests in `main.rs`, `setup.rs`, `setup_claude.rs`; integration files under `morph-cli/tests/` |
+| **morph-core** | 714 unit tests | `#[cfg(test)]` blocks in each source file |
+| **morph-cli** | 452 YAML-driven CLI specs, 45 unit tests, 20 integration tests (8 `remote_helper_integration`, 10 `ssh_fetch_integration`, 2 `status_merge_integration`) | Specs in `morph-cli/tests/specs/*.yaml`, compiled by `build.rs`; unit tests in `main.rs`, `setup.rs`, `setup_claude.rs`; integration files under `morph-cli/tests/` |
 | **morph-mcp** | 31 integration tests | `#[cfg(test)]` in `morph-mcp/src/main.rs` |
 | **morph-serve** | 40 unit and API tests | `morph-serve/src/tests.rs`, `org_policy.rs`, `graph.rs` |
 | **morph-e2e** | 3 unit tests for the binary lookup; Cucumber suite of 16 features and 34 scenarios, 3 of them skipped (hosted service) | `morph-e2e/src/lib.rs`; `morph-e2e/features/*.feature`, step definitions in `morph-e2e/tests/cucumber.rs` |
 
-Total: 1,293 tests in `cargo test --workspace`, plus the Cucumber suite.
+Total: 1,305 tests in `cargo test --workspace`, plus the Cucumber suite.
 Reproduce the count with:
 
 ```bash

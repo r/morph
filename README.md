@@ -78,7 +78,13 @@ morph commit -m "fix retry logic"    # wraps git add -A and git commit
 
 `--no-test` skips the run. See [docs/EVAL-DRIVEN.md](docs/EVAL-DRIVEN.md).
 
-**A merge gate, in outline.** `morph merge` can compare the merged result's test metrics with both parents', and `morph merge-plan <branch>` previews what a merge needs. It does not reliably block a regression yet; this is the least finished part of Morph. See [docs/MERGE.md](docs/MERGE.md).
+**A merge gate.** `morph merge <branch>` blocks a branch that scores worse than the one you are on, and `morph merge-plan <branch>` shows the bar. `morph install-hooks --solo` applies the same rule to a plain `git merge`. Morph compares the scores on the commits; it does not run your tests. See [docs/MERGE.md](docs/MERGE.md).
+
+```
+$ git merge cheaper-model
+morph: merge blocked: cheaper-model scores worse than main
+  features_shipped: cheaper-model 11, main 13 (need >= 13)
+```
 
 **A shared record.** Code travels through your git remote. Sessions and evidence travel through a separate Morph remote:
 

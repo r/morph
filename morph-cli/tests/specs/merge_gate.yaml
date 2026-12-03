@@ -1,0 +1,97 @@
+# The merge gate, on the paths people use in a git repository.
+#
+# One rule: a branch that scores worse than the current branch is
+# blocked; a better or equal branch merges. Scores come from
+# `morph certify` (or `morph commit --metrics`). No eval suite has to
+# declare the metric.
+#
+#  - Solo hook: a plain `git merge` is blocked or allowed by that rule.
+#  - `morph merge <branch>` applies the same rule before it runs git.
+#  - `morph merge <branch> --metrics` judges the merged result instead:
+#    it must be at least as good as both parents.
+#  - `morph merge-plan` shows the bar.
+
+- name: solo_hook_blocks_git_merge_of_a_worse_branch
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && echo base > game.txt && git add -A && git commit -q -m base"
+    - morph: [init, "${repo}", --solo]
+    - shell: "echo main > main.txt && git add -A && git commit -q -m 'default model'"
+    - morph: [certify, --metrics, '{"features_shipped": 13}']
+    - shell: "git checkout -q -b cheaper-model HEAD~1 && echo cheap > agent.txt && git add -A && git commit -q -m 'swap to a cheaper model'"
+    - morph: [certify, --metrics, '{"features_shipped": 11}']
+    - shell: "git checkout -q main"
+    - shell: "git merge --no-edit cheaper-model > .git/merge.log 2>&1; test $? -ne 0"
+    - shell: "grep -q \"morph: merge blocked: cheaper-model scores worse than main\" .git/merge.log"
+    - shell: "grep -q \"features_shipped: cheaper-model 11, main 13 (need >= 13)\" .git/merge.log"
+    # No merge commit was made.
+    - shell: "test \"$(git log --oneline | wc -l | tr -d ' ')\" = 2"
+
+- name: solo_hook_lets_git_merge_a_better_branch
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && echo base > game.txt && git add -A && git commit -q -m base"
+    - morph: [init, "${repo}", --solo]
+    - shell: "echo main > main.txt && git add -A && git commit -q -m 'default model'"
+    - morph: [certify, --metrics, '{"features_shipped": 11}']
+    - shell: "git checkout -q -b better-model HEAD~1 && echo better > agent.txt && git add -A && git commit -q -m 'swap to a better model'"
+    - morph: [certify, --metrics, '{"features_shipped": 13}']
+    - shell: "git checkout -q main"
+    - shell: "git merge --no-edit better-model > .git/merge.log 2>&1"
+    - shell: "! grep -q 'merge blocked' .git/merge.log"
+    - shell: "git log --oneline -1 | grep -q \"Merge branch 'better-model'\""
+
+- name: morph_merge_blocks_a_worse_branch_before_git_runs
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && echo base > game.txt && git add -A && git commit -q -m base"
+    - morph: [init, "${repo}"]
+    - shell: "echo main > main.txt && git add -A && git commit -q -m 'default model'"
+    - morph: [certify, --metrics, '{"features_shipped": 13}']
+    - shell: "git checkout -q -b cheaper-model HEAD~1 && echo cheap > agent.txt && git add -A && git commit -q -m 'swap to a cheaper model'"
+    - morph: [certify, --metrics, '{"features_shipped": 11}']
+    - shell: "git checkout -q main"
+    - morph: [merge, cheaper-model]
+      expect_exit: 1
+      stderr_contains:
+        - "merge blocked: cheaper-model scores worse than main"
+        - "features_shipped: cheaper-model 11, main 13 (need >= 13)"
+    # Git was not touched: no merge in progress, no new commit.
+    - shell: "test ! -f .git/MERGE_HEAD && test \"$(git log --oneline | wc -l | tr -d ' ')\" = 2 && test -z \"$(git status --porcelain)\""
+
+- name: morph_merge_judges_the_merged_result_when_given_its_scores
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && echo base > game.txt && git add -A && git commit -q -m base"
+    - morph: [init, "${repo}"]
+    - shell: "echo main > main.txt && git add -A && git commit -q -m 'main work'"
+    - morph: [certify, --metrics, '{"pass_rate": 1.0}']
+    - shell: "git checkout -q -b feature HEAD~1 && echo f > f.txt && git add -A && git commit -q -m 'feature work'"
+    - morph: [certify, --metrics, '{"pass_rate": 0.75}']
+    - shell: "git checkout -q main"
+    # A merged result below a parent is blocked, though no suite
+    # declares pass_rate.
+    - morph: [merge, feature, --metrics, '{"pass_rate": 0.25}']
+      expect_exit: 1
+      stderr_contains:
+        - "merge blocked: the merged result scores worse than a parent"
+        - "pass_rate: merged 0.25, main 1 (need >= 1)"
+    - shell: "test \"$(git log --oneline | wc -l | tr -d ' ')\" = 2"
+    # The merged result was measured and matches the better parent.
+    - morph: [merge, feature, --metrics, '{"pass_rate": 1.0}']
+    - shell: "git log --oneline -1 | grep -q \"Merge branch 'feature'\""
+
+- name: merge_plan_shows_the_bar_without_a_declared_suite
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && echo base > game.txt && git add -A && git commit -q -m base"
+    - morph: [init, "${repo}"]
+    - shell: "echo main > main.txt && git add -A && git commit -q -m 'main work'"
+    - morph: [certify, --metrics, '{"features_shipped": 13}']
+    - shell: "git checkout -q -b cheaper-model HEAD~1 && echo c > c.txt && git add -A && git commit -q -m 'cheaper'"
+    - morph: [certify, --metrics, '{"features_shipped": 11}']
+    - shell: "git checkout -q main"
+    - morph: [merge-plan, cheaper-model]
+      stdout_contains:
+        - "Reference bar:"
+        - "features_shipped >= 13 (maximize)"
