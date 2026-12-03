@@ -597,6 +597,16 @@ fn refusal_text(alarm: &[String], hint: &str, loud: bool) -> String {
     out
 }
 
+/// Say what it costs when Morph left a project's own git hook in place.
+fn print_yielded_hooks(report: &morph_core::HookInstallReport) {
+    for name in &report.yielded {
+        println!(
+            "  kept your existing {name} hook; after a blocked merge, `git commit` can still \
+             complete it. Add `morph hook pre-merge-commit` to that hook to close the gap."
+        );
+    }
+}
+
 /// `1 thing` / `2 things`.
 fn count_noun(n: usize, noun: &str) -> String {
     format!("{} {}{}", n, noun, if n == 1 { "" } else { "s" })
@@ -2195,6 +2205,7 @@ fn main() -> anyhow::Result<()> {
                 hook_report.installed.len(),
                 hook_report.already_present.len()
             );
+            print_yielded_hooks(&hook_report);
             if exclude_added {
                 println!(
                     "  morph state is local to this clone (.morph/ added to .git/info/exclude)"
@@ -2323,6 +2334,7 @@ fn main() -> anyhow::Result<()> {
             };
             let report = morph_core::install_reference_hooks(&repo_root, submode)?;
             let exclude_added = morph_core::ensure_morph_in_git_info_exclude(&repo_root)?;
+            print_yielded_hooks(&report);
             if report.changed() {
                 if !report.installed.is_empty() {
                     println!(

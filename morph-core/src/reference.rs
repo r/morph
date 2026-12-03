@@ -114,6 +114,32 @@ fi
 exec morph hook pre-merge-commit "$@"
 "#;
 
+/// Solo's second gate. After `pre-merge-commit` blocks a merge, git
+/// leaves the merge in progress and prints "use 'git commit' to
+/// complete the merge". That commit runs `pre-commit`, not
+/// `pre-merge-commit`, so without this hook git's own advice walks
+/// around the gate. The same is true of a merge that stopped on
+/// conflicts and is concluded by hand.
+///
+/// The stub does nothing unless a merge is in progress (`MERGE_HEAD`
+/// exists), so an ordinary commit pays for one `git rev-parse`.
+pub const PRE_COMMIT_HOOK_SCRIPT: &str = r#"#!/bin/sh
+# Installed by morph in Solo submode. Applies the merge gate to a
+# commit that concludes a merge. Ordinary commits pass straight through.
+[ "$MORPH_INTERNAL" = "1" ] && exit 0
+[ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ] || exit 0
+if [ "$MORPH_NO_GATE" = "1" ]; then
+    echo "morph: pre-merge gate bypassed (MORPH_NO_GATE=1)" >&2
+    exit 0
+fi
+exec morph hook pre-merge-commit "$@"
+"#;
+
+/// Hooks Morph installs only when nothing else owns them. `pre-commit`
+/// is the hook projects most often use themselves (formatters,
+/// linters); Morph never replaces one, and says so instead.
+const YIELD_TO_EXISTING: &[&str] = &["pre-commit"];
+
 /// Stowaway hooks: passive observers only. Mirror after the fact;
 /// never block git. Installed by default for `morph init`.
 const STOWAWAY_HOOKS: &[(&str, &str)] = &[
@@ -123,7 +149,8 @@ const STOWAWAY_HOOKS: &[(&str, &str)] = &[
     ("post-merge", POST_MERGE_HOOK_SCRIPT),
 ];
 
-/// Solo hooks: Stowaway plus an active `pre-merge-commit` gate that
+/// Solo hooks: Stowaway plus the merge gate, as `pre-merge-commit` and
+/// (for a merge concluded by `git commit`) `pre-commit`. The gate
 /// blocks regressing merges. Installed when the user opts into Solo
 /// submode via `morph init --solo` or
 /// `morph install-hooks --solo`.
@@ -133,6 +160,7 @@ const SOLO_HOOKS: &[(&str, &str)] = &[
     ("post-rewrite", POST_REWRITE_HOOK_SCRIPT),
     ("post-merge", POST_MERGE_HOOK_SCRIPT),
     ("pre-merge-commit", PRE_MERGE_COMMIT_HOOK_SCRIPT),
+    ("pre-commit", PRE_COMMIT_HOOK_SCRIPT),
 ];
 
 /// Filename → contents for every reference-mode hook this binary
@@ -140,8 +168,8 @@ const SOLO_HOOKS: &[(&str, &str)] = &[
 /// `install_reference_hooks`, `morph init`, and the
 /// spec-test assertions in lock-step without copy/paste.
 ///
-/// Solo submode adds one extra hook (`pre-merge-commit`) on top of
-/// Stowaway's four passive observers. The active gate is exactly
+/// Solo submode adds the two gate hooks (`pre-merge-commit`,
+/// `pre-commit`) on top of Stowaway's four passive observers. The active gate is exactly
 /// the difference between the two submodes from git's perspective.
 pub fn reference_mode_hooks(
     submode: crate::repo::RepoSubmode,
@@ -1975,6 +2003,9 @@ pub struct HookInstallReport {
     /// when `install_reference_hooks` is called for Stowaway in a
     /// directory that previously had Solo's `pre-merge-commit` script.
     pub removed: Vec<String>,
+    /// Hooks Morph did not install because the project already has its
+    /// own (`pre-commit`). The caller should say what that costs.
+    pub yielded: Vec<String>,
 }
 
 impl HookInstallReport {
@@ -2020,6 +2051,7 @@ pub fn install_reference_hooks(
         "post-rewrite",
         "post-merge",
         "pre-merge-commit",
+        "pre-commit",
     ];
 
     let mut report = HookInstallReport::default();
@@ -2038,6 +2070,10 @@ pub fn install_reference_hooks(
             // assumed to be a user hook we mustn't clobber.
             let morph_authored =
                 existing.contains("morph hook") || existing.contains("morph reference-sync");
+            if !morph_authored && YIELD_TO_EXISTING.contains(name) {
+                report.yielded.push((*name).into());
+                continue;
+            }
             if !morph_authored {
                 return Err(MorphError::Other(format!(
                     "{} hook exists with foreign content; refusing to overwrite \
@@ -3018,8 +3054,18 @@ mod tests {
         run_git(dir.path(), &["init", "-q", "-b", "main"]);
         let _ = std::fs::remove_dir_all(dir.path().join(".git").join("hooks"));
         let report = install_reference_hooks(dir.path(), crate::repo::RepoSubmode::Solo).unwrap();
-        assert_eq!(report.installed.len(), 5);
+        assert_eq!(
+            report.installed.len(),
+            6,
+            "four observers and the two gate hooks"
+        );
         assert!(report.removed.is_empty());
+        assert!(report.yielded.is_empty());
+        let pre_commit = std::fs::read_to_string(dir.path().join(".git/hooks/pre-commit")).unwrap();
+        assert!(
+            pre_commit.contains("MERGE_HEAD"),
+            "inert unless a merge is in progress"
+        );
         let pre_merge =
             std::fs::read_to_string(dir.path().join(".git/hooks/pre-merge-commit")).unwrap();
         assert!(pre_merge.contains("morph hook pre-merge-commit"));
@@ -3040,10 +3086,11 @@ mod tests {
             install_reference_hooks(dir.path(), crate::repo::RepoSubmode::Stowaway).unwrap();
         assert_eq!(
             report.removed,
-            vec!["pre-merge-commit".to_string()],
-            "Solo→Stowaway should remove pre-merge-commit"
+            vec!["pre-merge-commit".to_string(), "pre-commit".to_string()],
+            "Solo→Stowaway should remove both gate hooks"
         );
         assert!(!dir.path().join(".git/hooks/pre-merge-commit").exists());
+        assert!(!dir.path().join(".git/hooks/pre-commit").exists());
         assert!(report.changed());
     }
 

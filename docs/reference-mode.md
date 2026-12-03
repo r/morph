@@ -27,8 +27,8 @@ A clone is in one of two submodes, stored as `repo_submode` in
 **Stowaway** (default). Four passive hooks. They observe git and never
 block it. Use it when teammates work with plain git.
 
-**Solo** (opt-in). Stowaway plus a `pre-merge-commit` hook that can
-block a plain `git merge`. Use it only when every committer on the
+**Solo** (opt-in). Stowaway plus two gate hooks, `pre-merge-commit` and
+`pre-commit`, that can block a plain `git merge`. Use it only when every committer on the
 project uses Morph.
 
 ```sh
@@ -46,6 +46,7 @@ morph install-hooks --stowaway # switch back; removes pre-merge-commit
 | `post-checkout` | after `git checkout` / `git switch` | yes | yes |
 | `post-rewrite` | after `git commit --amend` and `git rebase` | yes | yes |
 | `pre-merge-commit` | before `git merge` records its commit | | yes |
+| `pre-commit` | before `git commit`; acts only when a merge is in progress | | yes |
 
 Each hook is a short shell stub that calls `morph hook <event>`. The
 four passive stubs discard output and end in `|| true`, so git succeeds
@@ -77,6 +78,11 @@ result:
 ```
 
 Certify the new commit with `morph certify --commit HEAD --metrics '{...}'`.
+
+**pre-commit** (Solo) does nothing unless a merge is in progress. Then
+it applies the same check as `pre-merge-commit`, so `git commit` cannot
+complete a merge the gate blocked. Morph does not install it over a
+`pre-commit` hook the project already has.
 
 **pre-merge-commit** (Solo) compares the incoming branch's recorded
 metrics with the current branch's. If the incoming branch is worse on
@@ -135,7 +141,8 @@ passes hook-mirrored commits even after you add required metrics
 ```sh
 rm .git/hooks/post-commit .git/hooks/post-checkout \
    .git/hooks/post-rewrite .git/hooks/post-merge \
-   .git/hooks/pre-merge-commit   # the last one exists only in Solo
+   .git/hooks/pre-merge-commit .git/hooks/pre-commit   # the last two exist only in Solo;
+                                 # keep pre-commit if it is your own
 rm -rf .morph                    # deletes the recorded sessions too
 ```
 

@@ -103,8 +103,9 @@ metrics from the comparison for this merge.
 
 By default (Stowaway submode) a plain `git merge` is never checked; the
 post-merge hook only mirrors it. `morph init --solo` or
-`morph install-hooks --solo` adds a `pre-merge-commit` hook that applies
-the rule above:
+`morph install-hooks --solo` adds two hooks that apply the rule above:
+`pre-merge-commit`, and `pre-commit` for a merge concluded by
+`git commit`.
 
 ```
 $ git merge cheaper-model
@@ -125,9 +126,10 @@ judged on its own commits only, back to the merge base.
 ### Limits
 
 - After the Solo hook blocks a merge, git says "use 'git commit' to
-  complete the merge". That completes it unchecked: git runs
-  `pre-commit` there, and Morph installs no `pre-commit` hook. Run
-  `git merge --abort`.
+  complete the merge". Solo also installs a `pre-commit` hook, so that
+  commit is blocked too; run `git merge --abort`. If the project
+  already had its own `pre-commit` hook, Morph keeps it and the gap
+  stays open until you add `morph hook pre-merge-commit` to it.
 
 - Morph does not run your tests. A score is whatever was certified on
   the commit, and `--metrics` is whatever you pass.

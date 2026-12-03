@@ -15,6 +15,30 @@ metrics — see `.cursor/rules/behavioral-commits.mdc`.
 
 ## [Unreleased]
 
+## [0.50.3] — 2026-12-03
+
+### Fixed
+
+- **`git commit` could complete a merge the Solo hook had blocked.**
+  After a block, git leaves the merge in progress and prints "use 'git
+  commit' to complete the merge". That commit runs `pre-commit`, not
+  `pre-merge-commit`, so git's own advice walked around the gate. Solo
+  now also installs a `pre-commit` hook that applies the gate to a
+  commit that concludes a merge, including one that stopped on
+  conflicts. An ordinary commit passes straight through.
+
+### Changed
+
+- Morph never replaces a `pre-commit` hook a project already has. It
+  keeps yours, says so, and names the one line to add to it
+  (`morph hook pre-merge-commit`) to close the gap.
+- `morph install-hooks --stowaway` removes both gate hooks.
+
+### Known limits
+
+- git runs no hook before a fast-forward, so the Solo hook does not see
+  one. `morph merge` checks before git runs.
+
 ## [0.50.2] — 2026-12-03
 
 ### Fixed
@@ -1944,7 +1968,8 @@ Three coordinated changes to repo setup, adoption, and migration.
 - 15 new YAML acceptance spec cases in the default eval suite:
   `init_at_latest:*` ×4, `init_in_git_dir:*` ×6, `upgrade:*` ×5.
 
-[Unreleased]: https://github.com/r/morph/compare/v0.50.2...HEAD
+[Unreleased]: https://github.com/r/morph/compare/v0.50.3...HEAD
+[0.50.3]: https://github.com/r/morph/compare/v0.50.2...v0.50.3
 [0.50.2]: https://github.com/r/morph/compare/v0.50.1...v0.50.2
 [0.50.1]: https://github.com/r/morph/compare/v0.50.0...v0.50.1
 [0.50.0]: https://github.com/r/morph/compare/v0.49.1...v0.50.0

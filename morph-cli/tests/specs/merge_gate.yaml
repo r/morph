@@ -130,3 +130,65 @@
     - morph: [merge, cheaper-model]
       expect_exit: 1
       stderr_contains: "features_shipped: cheaper-model 11, main 13 (need >= 13)"
+
+# After the Solo hook blocks a merge, git prints "use 'git commit' to
+# complete the merge". Following that advice must not get around the
+# gate: Solo also checks a commit that concludes a merge.
+
+- name: git_commit_cannot_complete_a_blocked_merge
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && echo base > game.txt && git add -A && git commit -q -m base"
+    - morph: [init, "${repo}", --solo]
+    - shell: "echo main > main.txt && git add -A && git commit -q -m 'default model'"
+    - morph: [certify, --metrics, '{"features_shipped": 13}']
+    - shell: "git checkout -q -b cheaper-model HEAD~1 && echo cheap > agent.txt && git add -A && git commit -q -m 'cheaper model'"
+    - morph: [certify, --metrics, '{"features_shipped": 11}']
+    - shell: "git checkout -q main"
+    - shell: "git merge --no-edit cheaper-model > .git/merge.log 2>&1; test $? -ne 0"
+    # git's own advice, followed to the letter.
+    - shell: "git commit --no-edit > .git/commit.log 2>&1; test $? -ne 0"
+    - shell: "grep -q 'morph: merge blocked: cheaper-model scores worse than main' .git/commit.log"
+    - shell: "test \"$(git log --oneline | wc -l | tr -d ' ')\" = 2"
+    # The stated override still works.
+    - shell: "MORPH_NO_GATE=1 git commit --no-edit > .git/forced.log 2>&1"
+    - shell: "git log --oneline -1 | grep -q \"Merge branch 'cheaper-model'\""
+
+- name: solo_does_not_slow_or_block_ordinary_commits
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && echo base > game.txt && git add -A && git commit -q -m base"
+    - morph: [init, "${repo}", --solo]
+    - shell: "echo a > a.txt && git add -A && git commit -q -m 'ordinary commit' 2> .git/err.log"
+    - shell: "test ! -s .git/err.log"
+  assert:
+    - kind: file_contains
+      path: .git/hooks/pre-commit
+      contents: "MERGE_HEAD"
+
+- name: solo_leaves_an_existing_pre_commit_hook_alone
+  init: false
+  files:
+    mine.sh: "#!/bin/sh\necho my own pre-commit\n"
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && cp mine.sh .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit && git add -A && git commit -q -m base"
+    - morph: [init, "${repo}", --solo]
+      stdout_contains: "pre-commit"
+  assert:
+    - kind: file_contains
+      path: .git/hooks/pre-commit
+      contents: "my own pre-commit"
+    - kind: file_exists
+      path: .git/hooks/pre-merge-commit
+
+- name: stowaway_removes_the_solo_commit_hook
+  init: false
+  steps:
+    - shell: "git init -q -b main && git config user.email t@t && git config user.name t && git commit --allow-empty -q -m base"
+    - morph: [init, "${repo}", --solo]
+    - morph: [install-hooks, --stowaway]
+  assert:
+    - kind: file_not_exists
+      path: .git/hooks/pre-commit
+    - kind: file_not_exists
+      path: .git/hooks/pre-merge-commit

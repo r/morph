@@ -168,12 +168,11 @@ marked "plausible".
     `morph merge --continue` does not look for. In practice the merge
     gate does not gate today.
 
-10b. The Solo hook can be stepped around in two ways that git itself
-    offers: after a blocked merge, `git commit` completes it (git runs
-    `pre-commit`, not `pre-merge-commit`), and a fast-forward runs no
-    hook at all. A `pre-commit` check for an in-progress merge, and a
-    `reference-transaction` hook for fast-forwards, would close them.
-    `morph merge` is not affected.
+10b. The Solo hook can be stepped around by a fast-forward, which runs
+    no hook at all; a `reference-transaction` hook would close that.
+    (`git commit` after a blocked merge was the other way round it:
+    fixed in 0.50.3 with a `pre-commit` gate, except where a project
+    already owns `pre-commit`.) `morph merge` is not affected.
 
 ### Accuracy: evidence
 
