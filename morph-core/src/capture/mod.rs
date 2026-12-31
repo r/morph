@@ -7,9 +7,9 @@
 //! on every turn:
 //!
 //! - **A per-session cursor** (`.morph/hooks/sessions/<key>.json`) holds
-//!   the byte offset already consumed. A capture costs O(new bytes), not
-//!   O(session), and a transcript that lags the hook is picked up by the
-//!   next capture instead of being lost.
+//!   a digest of the consumed bytes and their length. New bytes are
+//!   parsed after verifying the prefix. A lagging transcript resumes on
+//!   the next capture.
 //! - **Segments are content-addressed.** A Run built from a segment holds
 //!   no wall-clock value, so capturing the same bytes twice yields the
 //!   same hashes. Two hooks racing on one session cannot duplicate data.
@@ -27,8 +27,13 @@
 //! ([`claude_code`]); everything here is agent-neutral.
 
 pub mod claude_code;
+mod pending;
+pub use pending::{session_status, Pending};
+mod report;
+mod turn;
+pub use report::{withheld, CaptureReport};
+pub use turn::{submit, SourceIds, Submission};
 
-use crate::identity::identity_pipeline;
 use crate::objects::{
     AgentInfo, CommitContributor, MorphObject, Run, RunEnvironment, Trace, TraceEvent,
 };
@@ -38,11 +43,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-
-/// Upper bound on one tool input or tool result stored in a trace event.
-/// Tool results are the bulk of a transcript (whole files, build logs);
-/// prompts and assistant text are never cut.
-pub const MAX_TOOL_TEXT_BYTES: usize = 16 * 1024;
 
 const PENDING_SESSIONS_FILE: &str = "PENDING_SESSIONS";
 const CURSOR_DIR: &str = "hooks/sessions";
@@ -82,6 +82,10 @@ pub struct SessionSegment {
     pub usage: TokenUsage,
     /// Byte offset just past the last complete line consumed.
     pub next_offset: u64,
+    pub start_offset: u64,
+    pub modified: Option<std::time::SystemTime>,
+    pub prefix_digest: Option<String>,
+    pub report: CaptureReport,
 }
 
 /// Identity of one captured conversation: an agent, its session, and
@@ -125,6 +129,17 @@ impl SessionKey {
         if stem.trim_matches('.').is_empty() {
             stem = "session".into();
         }
+        if stem != raw || self.session_id.contains("-agent-") {
+            let tail = turn::fingerprint(&(
+                &self.agent,
+                &self.session_id,
+                self.subagent.as_ref().map(|s| &s.id),
+            ))
+            .expect("strings serialize");
+            stem.truncate(MAX_KEY_LEN - 65);
+            stem.push('-');
+            stem.push_str(&tail);
+        }
         stem
     }
 }
@@ -134,6 +149,15 @@ impl SessionKey {
 pub struct CaptureCursor {
     /// Transcript bytes already consumed.
     pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<std::time::SystemTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// Written before enqueueing. Cleared after the run has reached the journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_delivery: Option<Hash>,
     /// Trace events already recorded; the next segment's first `seq`.
     pub events: u64,
     /// Runs recorded for this session, oldest first.
@@ -158,13 +182,52 @@ fn cursor_path(morph_dir: &Path, key: &SessionKey) -> PathBuf {
         .join(format!("{}.json", key.file_stem()))
 }
 
-/// Read the cursor for `key`. A missing or unreadable cursor is a fresh
-/// one: the worst case is re-capturing a session, which is idempotent.
+/// Serialize the complete read, record and advance operation, including
+/// flushes triggered by a concurrent Git commit. The kernel releases the
+/// lock when the returned file is dropped, including on process exit.
+pub fn lock_session(morph_dir: &Path, key: &SessionKey) -> Result<std::fs::File, MorphError> {
+    std::fs::create_dir_all(morph_dir.join(CURSOR_DIR))?;
+    lock_file(&cursor_path(morph_dir, key).with_extension("lock"))
+}
+
+pub(crate) fn lock_file(path: &Path) -> Result<std::fs::File, MorphError> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Read-only inspection. Capture uses resume_cursor to detect damaged state.
 pub fn read_cursor(morph_dir: &Path, key: &SessionKey) -> CaptureCursor {
-    std::fs::read_to_string(cursor_path(morph_dir, key))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_cursor(morph_dir, key).unwrap_or_default()
+}
+
+fn load_cursor(dir: &Path, key: &SessionKey) -> Result<CaptureCursor, MorphError> {
+    match std::fs::read(cursor_path(dir, key)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| MorphError::Serialization(format!("damaged session cursor: {e}"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CaptureCursor::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Resume under the per-session lock. If the process died between storing
+/// progress and queueing it, complete just that delivery first.
+pub fn resume_cursor(
+    store: &dyn Store,
+    dir: &Path,
+    key: &SessionKey,
+) -> Result<CaptureCursor, MorphError> {
+    let mut cursor = load_cursor(dir, key)?;
+    if let Some(run) = cursor.pending_delivery.take() {
+        if !store.is_forgotten(&run)? {
+            enqueue_unattached(store, dir, &run)?;
+        }
+        write_cursor(dir, key, &cursor)?;
+    }
+    Ok(cursor)
 }
 
 fn write_cursor(
@@ -172,16 +235,18 @@ fn write_cursor(
     key: &SessionKey,
     cursor: &CaptureCursor,
 ) -> Result<(), MorphError> {
-    let path = cursor_path(morph_dir, key);
+    atomic_json(&cursor_path(morph_dir, key), cursor)
+}
+
+pub(crate) fn atomic_json(path: &Path, data: &impl Serialize) -> Result<(), MorphError> {
     let dir = path
         .parent()
-        .ok_or_else(|| MorphError::Other("cursor path has no parent".into()))?;
+        .ok_or_else(|| MorphError::Other("path has no parent".into()))?;
     std::fs::create_dir_all(dir)?;
-    let json =
-        serde_json::to_string(cursor).map_err(|e| MorphError::Serialization(e.to_string()))?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(json.as_bytes())?;
-    tmp.persist(&path).map_err(|e| MorphError::Io(e.error))?;
+    serde_json::to_writer(&mut tmp, data).map_err(|e| MorphError::Serialization(e.to_string()))?;
+    tmp.as_file().sync_data()?;
+    tmp.persist(path).map_err(|e| MorphError::Io(e.error))?;
     Ok(())
 }
 
@@ -197,7 +262,8 @@ pub struct CaptureOutcome {
 /// during the first turn can still flush it. Keeps an existing cursor's
 /// progress; only the source is refreshed.
 pub fn register_session(morph_dir: &Path, source: &SessionSource) -> Result<(), MorphError> {
-    let mut cursor = read_cursor(morph_dir, &source.key);
+    let _guard = lock_session(morph_dir, &source.key)?;
+    let mut cursor = load_cursor(morph_dir, &source.key)?;
     if cursor.source.as_ref() == Some(source) {
         return Ok(());
     }
@@ -234,15 +300,28 @@ pub fn flush_open_sessions(
         let Some(source) = cursor.source.clone() else {
             continue;
         };
-        let grown = std::fs::metadata(&source.transcript)
-            .map(|m| m.len() != cursor.offset)
-            .unwrap_or(false);
-        if !grown {
+        let Ok(_guard) = lock_session(morph_dir, &source.key) else {
             continue;
+        };
+        let Ok(cursor) = resume_cursor(store, morph_dir, &source.key) else {
+            continue;
+        };
+        if cursor.source.as_ref() != Some(&source) {
+            continue;
+        }
+        // Avoid hashing every archived session on every commit. On a hook
+        // we always verify the prefix, regardless of the file timestamp.
+        if let Ok(meta) = std::fs::metadata(&source.transcript) {
+            if meta.len() == cursor.offset
+                && cursor.modified.is_some()
+                && meta.modified().ok() == cursor.modified
+            {
+                continue;
+            }
         }
         let segment = match source.key.agent.as_str() {
             claude_code::AGENT_ID => {
-                claude_code::read_segment(&source.transcript, cursor.offset, cursor.events, roots)
+                claude_code::read_from_cursor(&source.transcript, &cursor, roots)
             }
             _ => continue,
         };
@@ -273,9 +352,14 @@ pub fn record_segment(
     let key = &source.key;
     let mut next = cursor.clone();
     next.offset = segment.next_offset;
+    next.prefix_digest = segment.prefix_digest;
+    next.modified = segment.modified;
     next.source = Some(source.clone());
     let event_count = segment.events.len();
-    if event_count == 0 {
+    if event_count == 0
+        && segment.report.malformed_offsets.is_empty()
+        && segment.report.withheld.is_empty()
+    {
         if next != *cursor {
             write_cursor(morph_dir, key, &next)?;
         }
@@ -285,15 +369,29 @@ pub fn record_segment(
         });
     }
 
-    let trace_hash = store.put(&MorphObject::Trace(Trace {
-        events: segment.events,
-    }))?;
-    let pipeline_hash = store.put(&identity_pipeline())?;
+    let prompt_id = segment
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| event.payload.get("prompt_id"))
+        .cloned();
     let head = crate::commit::resolve_head(store)?.map(|h| h.to_string());
 
     let mut parameters: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     parameters.insert("session_id".into(), key.session_id.clone().into());
     parameters.insert("segment".into(), (cursor.runs.len() as u64).into());
+    parameters.insert("source_start".into(), segment.start_offset.into());
+    parameters.insert("source_end".into(), segment.next_offset.into());
+    if segment.report.rotated || segment.events.iter().any(|e| e.kind == "user") {
+        next.turn_id = None;
+    }
+    if let Some(id) = prompt_id {
+        next.turn_id = id.as_str().map(str::to_owned);
+        parameters.insert("prompt_id".into(), id);
+    }
+    if let Some(id) = &next.turn_id {
+        parameters.insert("turn_id".into(), id.clone().into());
+    }
     if let Some(prev) = cursor.runs.last() {
         parameters.insert("previous_run".into(), prev.clone().into());
     }
@@ -311,12 +409,20 @@ pub fn record_segment(
         }
     }
 
+    segment
+        .report
+        .record(store, &mut parameters, &segment.events)?;
+    let pipeline_hash = crate::extract::store_session_pipeline(store, &segment.events)?;
+    let trace_hash = store.put(&MorphObject::Trace(Trace {
+        events: segment.events,
+    }))?;
+
     let run = MorphObject::Run(Run {
         pipeline: pipeline_hash.to_string(),
         commit: head,
         environment: RunEnvironment {
             model: segment.model.unwrap_or_else(|| "unknown".into()),
-            version: "1.0".into(),
+            version: "unknown".into(),
             parameters,
             toolchain: BTreeMap::new(),
         },
@@ -335,9 +441,12 @@ pub fn record_segment(
     });
     let run_hash = store.put(&run)?;
 
-    append_pending_session(morph_dir, &run_hash)?;
     next.events += event_count as u64;
     next.runs.push(run_hash.to_string());
+    next.pending_delivery = Some(run_hash);
+    write_cursor(morph_dir, key, &next)?;
+    append_pending_session(morph_dir, &run_hash)?;
+    next.pending_delivery = None;
     write_cursor(morph_dir, key, &next)?;
 
     Ok(CaptureOutcome {
@@ -352,14 +461,43 @@ fn pending_path(morph_dir: &Path) -> PathBuf {
     morph_dir.join(PENDING_SESSIONS_FILE)
 }
 
+// Lock before opening the journal. A writer holding an open descriptor
+// across a rename would otherwise append to the already drained file.
+fn lock_journal(morph_dir: &Path) -> Result<std::fs::File, MorphError> {
+    lock_file(&pending_path(morph_dir).with_extension("lock"))
+}
+
+// Only used to finish an interrupted delivery. A post-commit hook
+// could have taken the run before the producer saved its final receipt.
+fn enqueue_unattached(store: &dyn Store, dir: &Path, run: &Hash) -> Result<(), MorphError> {
+    let _lock = lock_journal(dir)?;
+    if read_pending_sessions(dir)?.contains(run) {
+        return Ok(());
+    }
+    let id = run.to_string();
+    for hash in store.list(crate::ObjectType::Commit)? {
+        if matches!(store.get(&hash)?, MorphObject::Commit(c) if c.evidence_refs.as_ref().is_some_and(|refs| refs.contains(&id)))
+        {
+            return Ok(());
+        }
+    }
+    append_locked(dir, run)
+}
+
 /// Queue `run` as evidence for the next commit. One short `O_APPEND`
 /// write per Run, so concurrent hooks do not interleave lines.
 pub fn append_pending_session(morph_dir: &Path, run: &Hash) -> Result<(), MorphError> {
+    let _lock = lock_journal(morph_dir)?;
+    append_locked(morph_dir, run)
+}
+
+fn append_locked(morph_dir: &Path, run: &Hash) -> Result<(), MorphError> {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(pending_path(morph_dir))?;
     file.write_all(format!("{}\n", run).as_bytes())?;
+    file.sync_data()?;
     Ok(())
 }
 
@@ -380,25 +518,17 @@ pub fn read_pending_sessions(morph_dir: &Path) -> Result<Vec<Hash>, MorphError> 
     }
 }
 
-/// Drain the journal: return the queued Runs and leave it empty.
-///
-/// The journal is renamed before it is read, so a hook that appends
-/// during the drain writes a fresh journal and loses nothing.
+/// Legacy helper for callers that explicitly want to discard the whole queue.
+/// Commits use Pending and acknowledge only after publication.
+#[deprecated(note = "use Pending for recoverable attribution")]
 pub fn take_pending_sessions(morph_dir: &Path) -> Result<Vec<Hash>, MorphError> {
-    let path = pending_path(morph_dir);
-    let claimed = morph_dir.join(format!(
-        "{}.{}.taken",
-        PENDING_SESSIONS_FILE,
-        std::process::id()
-    ));
-    match std::fs::rename(&path, &claimed) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
+    let _guard = lock_file(&morph_dir.join("PENDING_COMMIT.lock"))?;
+    let _lock = lock_journal(morph_dir)?;
+    let runs = read_pending_sessions(morph_dir)?;
+    if !runs.is_empty() {
+        pending::write_pending(morph_dir, &[])?;
     }
-    let text = std::fs::read_to_string(&claimed);
-    let _ = std::fs::remove_file(&claimed);
-    Ok(parse_pending(&text?))
+    Ok(runs)
 }
 
 /// Evidence a commit inherits from the sessions that led to it.
@@ -408,6 +538,8 @@ pub struct SessionEvidence {
     pub evidence_refs: Vec<String>,
     /// One entry per distinct agent id.
     pub contributors: Vec<CommitContributor>,
+    /// Ordered prompt references, including repeated instructions.
+    pub prompts: Vec<String>,
     /// Number of sessions (Runs) the refs above cover.
     pub sessions: usize,
 }
@@ -429,6 +561,11 @@ pub fn session_evidence(store: &dyn Store, runs: &[Hash]) -> SessionEvidence {
         let Ok(MorphObject::Run(run)) = store.get(run_hash) else {
             continue;
         };
+        if let Ok(hash) = Hash::from_hex(&run.pipeline) {
+            if let Ok(MorphObject::Pipeline(pipeline)) = store.get(&hash) {
+                evidence.prompts.extend(pipeline.prompts);
+            }
+        }
         evidence.sessions += 1;
         evidence.evidence_refs.push(run_hash.to_string());
         if !evidence.evidence_refs.contains(&run.trace) {
@@ -442,19 +579,6 @@ pub fn session_evidence(store: &dyn Store, runs: &[Hash]) -> SessionEvidence {
         }
     }
     evidence
-}
-
-/// Cut `text` to at most [`MAX_TOOL_TEXT_BYTES`] on a char boundary.
-/// Returns the kept text and the original byte length when it was cut.
-pub(crate) fn cap_tool_text(text: &str) -> (&str, Option<usize>) {
-    if text.len() <= MAX_TOOL_TEXT_BYTES {
-        return (text, None);
-    }
-    let mut end = MAX_TOOL_TEXT_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&text[..end], Some(text.len()))
 }
 
 #[cfg(test)]
@@ -510,6 +634,7 @@ mod tests {
                 ..TokenUsage::default()
             },
             next_offset,
+            ..Default::default()
         }
     }
 
@@ -722,6 +847,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn take_pending_drains_and_dedupes() {
         let (_dir, _store, morph_dir) = setup();
         let h1 = Hash::from_hex(&"a".repeat(64)).unwrap();
@@ -804,18 +930,5 @@ mod tests {
             cursor_path(morph_dir, &hostile).parent().unwrap(),
             morph_dir.join(CURSOR_DIR)
         );
-    }
-
-    #[test]
-    fn cap_tool_text_cuts_on_a_char_boundary() {
-        let short = "abc";
-        assert_eq!(cap_tool_text(short), (short, None));
-
-        let long = "é".repeat(MAX_TOOL_TEXT_BYTES);
-        let (kept, original) = cap_tool_text(&long);
-
-        assert!(kept.len() <= MAX_TOOL_TEXT_BYTES);
-        assert_eq!(original, Some(long.len()));
-        assert!(long.starts_with(kept));
     }
 }

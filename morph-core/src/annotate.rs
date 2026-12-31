@@ -6,6 +6,24 @@ use crate::time::now_rfc3339_utc;
 use crate::Hash;
 use std::collections::BTreeMap;
 
+/// Keep historical metrics-only annotations readable. Only the certification
+/// API evaluates policy and can supply a verdict and comparison evidence.
+pub fn validate_manual(
+    kind: &str,
+    data: &BTreeMap<String, serde_json::Value>,
+) -> Result<(), MorphError> {
+    if kind == "certification"
+        && ["passed", "result", "evidence"]
+            .iter()
+            .any(|k| data.contains_key(*k))
+    {
+        return Err(MorphError::Other(
+            "use certify to record a certification verdict or evidence".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Create an Annotation object (caller puts it). Returns the object so store.put can be used.
 pub fn create_annotation(
     target: &Hash,

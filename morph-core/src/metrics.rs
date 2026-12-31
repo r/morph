@@ -107,13 +107,10 @@ pub fn check_dominance_with_suite(
 /// Compute the union of two eval suites (THEORY.md §13.1: T = T1 ⊔ T2).
 /// Metrics are merged by name. If both suites define the same metric name, they must agree
 /// on aggregation, threshold, and direction; otherwise returns an error.
-/// Cases are concatenated (deduplicated by id).
+/// Identical cases are deduplicated. Reusing an ID with another fixture is a conflict.
 pub fn union_suites(a: &EvalSuite, b: &EvalSuite) -> Result<EvalSuite, MorphError> {
     let mut metrics_map: BTreeMap<String, &crate::objects::EvalMetric> = BTreeMap::new();
-    for m in &a.metrics {
-        metrics_map.insert(m.name.clone(), m);
-    }
-    for m in &b.metrics {
+    for m in a.metrics.iter().chain(&b.metrics) {
         if let Some(existing) = metrics_map.get(&m.name) {
             if existing.aggregation != m.aggregation
                 || existing.direction != m.direction
@@ -129,11 +126,18 @@ pub fn union_suites(a: &EvalSuite, b: &EvalSuite) -> Result<EvalSuite, MorphErro
         }
     }
 
-    let mut case_ids = std::collections::BTreeSet::new();
+    let mut case_ids = BTreeMap::new();
     let mut cases = Vec::new();
-    for c in a.cases.iter().chain(b.cases.iter()) {
-        if case_ids.insert(c.id.clone()) {
-            cases.push(c.clone());
+    for c in a.cases.iter().chain(&b.cases) {
+        match case_ids.insert(&c.id, c) {
+            Some(old) if old != c => {
+                return Err(MorphError::Serialization(format!(
+                    "case '{}' has conflicting fixtures or metric definitions",
+                    c.id
+                )))
+            }
+            Some(_) => {}
+            None => cases.push(c.clone()),
         }
     }
 
@@ -154,19 +158,18 @@ pub fn retire_metrics(suite: &EvalSuite, retired: &[String]) -> Result<EvalSuite
             )));
         }
     }
-    let metrics = suite
-        .metrics
-        .iter()
-        .filter(|m| !retired_set.contains(m.name.as_str()))
-        .cloned()
-        .collect();
-    let cases = suite
-        .cases
-        .iter()
-        .filter(|c| !retired_set.contains(c.metric.as_str()))
-        .cloned()
-        .collect();
-    Ok(EvalSuite { cases, metrics })
+    Ok(without_retired(suite.clone(), retired))
+}
+
+/// A retired score can come from one side or from a later certification
+/// alone. Remove any corresponding definitions and fixtures *before*
+/// checking compatibility of the surviving suites.
+pub(crate) fn without_retired(mut suite: EvalSuite, retired: &[String]) -> EvalSuite {
+    if !retired.is_empty() {
+        suite.metrics.retain(|m| !retired.contains(&m.name));
+        suite.cases.retain(|c| !retired.contains(&c.metric));
+    }
+    suite
 }
 
 /// Compute aggregated metrics from per-case scores using suite's aggregation methods.

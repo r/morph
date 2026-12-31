@@ -18,19 +18,16 @@ Each agent session is stored as a `Run` (metadata and pointers) and a
   search results.
 - The **model id**, the agent version and token counts.
 
-Limits of the Claude Code capture (`morph capture claude-code`):
+Current capture integrations impose no length cap on supported prompt text, replies,
+tool arguments or results. The available content depends on what the upstream agent
+emits. Claude Code capture skips thinking, image and bookkeeping blocks. Suite
+historical exports withhold content by default and apply Suite's redactions when
+the person requests content. Direct hook capture has no secret scanner.
+Check each worktree's store before sharing it.
 
-- A tool input or tool result larger than 16 KiB is cut to 16 KiB. The
-  event is marked `truncated: true` and records the original size.
-  Prompts and reply text are never cut.
-- The model's thinking blocks are never recorded. Images are not
-  recorded either.
-
-Truncation is a size limit, not redaction. Morph does not scan for
-secrets and does not redact. If the agent read your `.env`, the first
-16 KiB of it are in the trace. If a command printed a token, the token
-is in the trace. If you pasted production data into a prompt, it is in
-the trace.
+If the agent read your `.env`, its entire output may be in the trace. A prompt can
+also exist as a shared prompt blob. Keep exports and downloads outside the worktree.
+Earlier versions may have left raw hook payloads in `.morph/hooks/debug/`.
 
 A Morph commit also stores a snapshot of the file tree, the metrics
 attached to it, and `evidence_refs`: the hashes of the Runs and Traces
@@ -50,12 +47,18 @@ your-project/
     refs/               # branches, tags, remote-tracking refs
     config.json         # policy, submode, instance id
     hooks/sessions/     # capture cursors: how far each transcript was read
+    hooks/turns/        # delivery fingerprints and run references
     hooks/logs/         # capture.log
+    PENDING_SESSIONS    # unacknowledged run IDs
+    PENDING_BINDINGS.json  # reserved Git commits
     forgotten/          # markers left by `morph forget`
 ```
 
-- `.morph/` is never tracked by git. `morph init` adds it to
-  `.git/info/exclude`.
+- `morph init` adds `.morph/` to Git's local exclude file, shared by linked
+  worktrees. Inside each store, `.morph/.gitignore` covers all contents so
+  project-level negations do not expose full copies in the indexes.
+  `morph install-hooks` restores a missing file and updates the old
+  objects-only template. It leaves custom files and symlinks alone.
 - `.morph/` is plain JSON and is not encrypted. Any process running as
   you can read it, and so can anyone with a backup of the directory.
   The agent's own transcripts have the same exposure. Use disk
@@ -66,10 +69,25 @@ your-project/
 
 ## What crosses the wire
 
-### `git push`: code only
+### Git history
 
-`.morph/` is not tracked, so `git push` cannot carry runs, traces or
-prompts. A teammate's `git pull` gives them ordinary git commits.
+Ordinarily Git has only the code. Local exclusions do not protect files
+already tracked, a forced add or custom rules inside the store. Check
+`git ls-files -- .morph` before pushing. Morph's Git staging excludes the
+root store. Its commit wrapper refuses staged additions or modifications
+under `.morph/`. Plain Git remains under the committer's control. A copied
+trace, prompt manifest or exported archive elsewhere in the tree is just
+another file to Git.
+
+### Explicit transfers
+
+[JSONL](SESSION-STREAM.md) and Suite exports can contain entire tool
+responses, IDs and execution context. Write them outside the repository.
+`--metadata-only` on a Morph stream still reveals lengths, order and kinds.
+On Unix, `session export -o FILE` and `inspect export -o FILE` publish an
+owner-only file after completing the transfer. This includes evaluation
+case JSON. Keep logs, shell redirects and browser downloads private.
+Deleting a stored object cannot recall an exported copy.
 
 ### `morph push`: opt-in, a separate remote
 
@@ -83,12 +101,17 @@ No Morph remote exists until you add one. `morph push <remote>
 
 - the commits and their file tree snapshots (so the remote holds the
   code as well),
-- pipelines and eval suites,
-- every Run and Trace named in a commit's `evidence_refs`.
+- pipelines, the prompt blobs they reference and eval suites,
+- every Run and Trace named in a commit's `evidence_refs`,
+- measurement context and whole-commit certification annotations for
+  reachable history, including late certifications at an unchanged tip.
 
 A session that no commit on the branch references is not sent. There
 is no filter: a session attached to a commit on the branch goes with
-it. To keep a trace off the remote, `morph forget` it before you push.
+it. A pipeline can still reference the prompt after the trace is gone.
+The filesystem store refuses to recreate a forgotten object. Trying to record
+the exact same prompt after forgetting its blob fails. Each other copy of
+its text in a trace or export still needs separate handling.
 
 ### `morph fetch` and `morph pull`
 
@@ -113,9 +136,11 @@ credential, a sensitive file, or data you are obliged to delete.
 
 Forget removes one object. The text of a session is in its **Trace**.
 Forgetting only the Run leaves the Trace, and the text, in the store.
-`morph session show <run-hash>` prints the trace hash. A session
-recorded with `morph session record` also has a prompt blob that holds
-the prompt and response; forget that too.
+Use `morph prompt show <run-hash> --json` to find prompt hashes before deletion.
+Each exact prompt can be shared by several runs. Check every trace that repeats
+it, any older standalone blobs that combined prompts and replies, and any exports,
+agent transcripts or backups. Forgetting a prompt leaves the text in traces.
+Forgetting the trace leaves the prompt blob. Review both before sharing.
 
 What it does:
 
@@ -124,7 +149,7 @@ What it does:
    `.morph/forgotten/`. The bytes are gone; the record of the deletion
    stays.
 3. With `--remote <name>`, reminds you to push. The next successful
-   `morph push <name> <branch>` sends the tombstone. The remote then
+   `morph push <name> <branch>` to a filesystem remote sends the tombstone. The remote then
    deletes its copy, and each teammate's next `morph fetch` deletes
    theirs.
 
@@ -161,9 +186,11 @@ deletes runs, traces, prompts or annotations.
 ```
 # 1. find the session and its trace
 morph session list
-morph session show <run-hash> --with-trace     # prints the trace hash
+morph session show <run-hash> --json
+morph prompt show <run-hash> --json           # review locally before deleting
 
-# 2. forget the trace (and the run, if you want the record gone)
+# 2. forget affected prompts and traces, then the run as needed
+morph forget <prompt-hash> --remote team --reason "sensitive prompt"
 morph forget <trace-hash> --remote team --reason "leaked db password; rotated"
 morph forget <run-hash>   --remote team --reason "leaked db password; rotated"
 

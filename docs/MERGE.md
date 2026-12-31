@@ -1,11 +1,9 @@
 # Merging in Morph
 
-Merging is git's job. A plain `git merge` or `git pull` works as before, and
-the post-merge hook mirrors the result into Morph. `morph merge` is optional:
-it runs `git merge` for you, records an eval suite, metrics and evidence on
-the mirrored merge commit, and applies the merge gate first: a branch that
-scores worse than the current one is blocked.
-[Section 2](#2-the-merge-gate) states the rule and its limits.
+Git merges the file tree. `morph merge` also reconciles [named prompts](NAMED-PROMPTS.md),
+checks the available scores and records both parents' evidence.
+A plain `git merge` works with the installed hooks. Choose `morph merge` for
+preflight checks on prompt conflicts and [measurement definitions](MEASUREMENTS.md).
 
 ---
 
@@ -17,22 +15,27 @@ scores worse than the current one is blocked.
    the two eval suites, each parent's metrics, and the union of their
    `evidence_refs`. `morph merge-plan <branch>` prints the same plan
    without merging.
-3. Prints a warning for each side that has no metrics.
+3. Checks the [named prompt snapshots](NAMED-PROMPTS.md) against the common
+   base. A clean result keeps the reconciled order. For a conflict, write a
+   resolved manifest with `morph prompt write` and supply `--pipeline HASH`.
+   Missing parent metrics produce a warning.
 4. Applies the merge gate. A blocked merge stops here, before git is
    touched.
 5. Runs `git merge`. With `-m` it passes `--no-ff`; without `-m` git may
    fast-forward.
-6. Mirrors the new git HEAD into Morph (`morph_origin = "cli"`). For a real
-   merge commit it then rewrites the mirror to carry the union suite (or
-   `--eval-suite`), the pipeline (HEAD's, or `--pipeline`), the `--metrics`
-   values, and the union of the parents' `evidence_refs`.
+6. Mirrors the new Git HEAD. A two-parent commit records the chosen pipeline,
+   union suite or explicit suite, both parents' evidence, frozen measurement
+   targets and any supplied observation. Use `morph comparison HEAD --json`
+   to distinguish a measured result from an unmeasured merge.
 
 ```bash
 morph merge feature
 # c8c6cdb898800aa0…   the Morph hash of the merge commit
 ```
 
-Other outcomes print `Already up to date.` or `Fast-forwarded to <sha>.`
+A fast-forward can reuse the existing commit. Two prompt histories can also
+share a Git SHA. When the Git tree is already up to date and Morph branches
+diverged, Morph can still create a two-parent source revision.
 
 ### Conflicts
 
@@ -59,8 +62,9 @@ morph merge --continue
 `morph add <file>` stages the path in Morph and runs `git add` on it.
 `--continue` refuses while git still lists unmerged paths. It then runs
 `git commit`, mirrors the merge commit, and rewrites it as in step 6.
-`--continue` accepts `-m` and `--metrics`. It applies the merge gate again
-before it commits, so a blocked merge stays in progress.
+`--continue` accepts `-m`, `--metrics` and `--measurement`. It checks the
+resolved result against the saved inputs before it commits. A blocked
+merge stays in progress.
 
 `morph merge --abort` runs `git merge --abort` and removes
 `.morph/MERGE_REF.json`.
@@ -69,12 +73,11 @@ before it commits, so a blocked merge stays in progress.
 
 ## 2. The merge gate
 
-One rule: **a candidate must be at least as good as the bar on every
-metric the bar has a score for.** "As good" follows the metric's
-direction: `maximize` (the default) or `minimize`, set in the policy's
-`directions` or by the eval suite. Scores are the ones on the commits,
-from `morph certify` or `morph commit --metrics`. No eval suite has to
-declare the metric.
+A supplied result must meet every surviving parent target. A metric can
+maximize (the default) or minimize. The measurement, evaluation suite and
+policy must agree on the direction. Conflicting measurement protocols,
+units, denominators, environments, fixtures or aggregations preclude a
+comparison. No suite declaration is required for an observed metric.
 
 What the candidate and the bar are depends on what you gave Morph:
 
@@ -84,10 +87,9 @@ What the candidate and the bar are depends on what you gave Morph:
 | `morph merge <branch> --metrics '{…}'` | the merged result | each parent | blocks |
 | `git merge <branch>` with the Solo hook | the incoming branch | the current branch | no claim, unless the policy requires the metric |
 
-So a branch that scores worse than the current one is blocked, and a
-better or equal branch merges. When you pass `--metrics`, you are
-stating the merged result's own scores, and those are judged against
-both parents instead.
+The branch check can allow a merge without scores for the combined result.
+A supplied observation is checked against both parents, even when it has
+fewer keys. For the full contract see [Measurements](MEASUREMENTS.md).
 
 ```
 $ morph merge cheaper-model
@@ -96,8 +98,9 @@ Error: merge blocked: cheaper-model scores worse than main
   pass the merged result's scores with --metrics, or drop a metric with --retire
 ```
 
-`morph merge-plan <branch>` prints the bar. `--retire m1,m2` drops
-metrics from the comparison for this merge.
+`morph merge-plan BRANCH --json` shows the named prompt proposal, frozen
+parent inputs, directions, targets and any conflicts. `--retire m1,m2` drops
+those metrics from this comparison. Use `--retire-reason TEXT` to explain it.
 
 ### Plain `git merge`
 
@@ -123,9 +126,11 @@ before the block, as the first command.
 
 ### Which score counts
 
-A branch's score is its most recent scored commit: the tip, or the
-nearest first-parent ancestor that has one. The incoming branch is
-judged on its own commits only, back to the merge base.
+Each parent records a tip and the nearest first-parent commit with scores,
+within 500 visits. On the incoming side the search stops before the common
+base. At the measured revision the latest certification takes precedence
+for keys it covers. Inspect `measured_at` and each metric's `source`.
+Stale measurements can still describe an earlier tree.
 
 ### Limits
 
@@ -142,21 +147,19 @@ judged on its own commits only, back to the merge base.
 - git runs no `pre-merge-commit` hook for a fast-forward, so the Solo
   hook does not see one. `morph merge` checks before git runs, so it
   does.
-- The store-level merge in section 4 (`morph pull --merge`, and the MCP
-  `morph_merge` tool) has its own older checks.
+- A plain Git merge can finish before the hook sees a named prompt conflict.
+  Inspect each parent, then supply a resolved manifest on a follow-up commit.
+  The store-level path in section 4 has separate conflict state.
 
 ---
 
 ## 3. What a Morph merge commit holds
 
-A Morph commit points at:
-
-- a **Tree**: the file snapshot;
-- a **Pipeline**: the operator DAG, a placeholder for mirrored commits;
-- an **EvalSuite** through `eval_contract.suite`;
-- `eval_contract.observed_metrics`;
-- optional `evidence_refs`: Run and Trace hashes;
-- `git_origin_sha`: the git commit it mirrors.
+A commit links the stored file tree when available, pipeline, evaluation
+suite and Git origin when present. `eval_contract.observed_metrics` contains
+only scores supplied for the result. `eval_contract.evidence` preserves
+the comparison and the sources of measurements. Use `morph show HEAD` for
+the original object and `morph comparison HEAD` for the latest observation.
 
 The merge commit's `evidence_refs` is the deduped, sorted union of both
 parents' lists (`merge::union_evidence_refs`), so `morph show` on a merge
@@ -175,9 +178,9 @@ ref into the local Morph branch. `morph pull` alone is fast-forward only.
 | Object | Reconciled by | Lives in |
 |---|---|---|
 | Two `Tree`s + ancestor | 3-way tree merge, `git merge-file` for text | `morph-core/src/treemerge.rs`, `text3way.rs` |
-| Two `Pipeline`s + ancestor | Node/edge merge | `morph-core/src/pipemerge.rs` |
+| Two `Pipeline`s + ancestor | Stable names and order, or graph nodes and edges | `morph-core/src/named/merge.rs`, `pipemerge.rs` |
 | Two `EvalSuite`s + ancestor | Case/metric merge | `morph-core/src/objmerge.rs` |
-| Two metric maps | Dominance check | `morph-core/src/merge.rs` |
+| Two observations | Targets and comparability | `morph-core/src/measurement/` |
 | Two `evidence_refs` lists | Deduped sorted union | `morph-core/src/merge.rs` |
 
 The ancestor is the lowest common ancestor in the Morph commit DAG
@@ -186,8 +189,10 @@ The ancestor is the lowest common ancestor in the Morph commit DAG
 - **EvalSuite**: cases are keyed by `id`, metrics by `name`. Identical
   edits are taken once, disjoint edits compose, different edits to the same
   entry are a conflict.
-- **Pipeline**: nodes are keyed by `id` with the same rules. Edge sets and
-  prompt lists are unioned. A node conflict is resolved with
+- **Named prompts** use the same three-way reconciliation as local merges.
+  Resolve a named conflict with `morph pull --merge --pipeline HASH` or
+  `morph sync --pipeline HASH`. Other pipeline graphs use node IDs and
+  edge sets. Resolve a graph node with
   `morph merge resolve-node <id> --pick ours|theirs|base`.
 - **Tree**: disjoint changes compose. When both sides change the same path
   differently, `git merge-file` writes conflict markers and the path is
@@ -195,21 +200,15 @@ The ancestor is the lowest common ancestor in the Morph commit DAG
 
 State for an in-progress store-level merge is kept in `.morph/`
 (`merge_state.rs`): `MERGE_HEAD`, `ORIG_HEAD`, `MERGE_MSG`,
-`MERGE_PIPELINE.json`, `MERGE_SUITE`.
+`MERGE_PIPELINE.json`, `MERGE_SUITE` and `MERGE_COMPARISON.json`.
 
-`continue_merge` (in `merge_flow.rs`) builds the merge commit. It does not
-take metrics from the user: it synthesizes them by taking the better value
-per metric from the two parents, then runs the dominance check on that
-result unless `merge_policy` is `"none"`. A map built that way dominates
-both parents for every metric with a declared direction, so the check does
-not measure the merged code.
-
-In a git working tree `morph merge --continue` and `--abort` always take the
-git path of section 1 and look for `.morph/MERGE_REF.json`. A
-`morph pull --merge` that stops on a conflict writes the store-level state
-files instead.
-UNVERIFIED: how to finish a conflicted `morph pull --merge` in a git
-project.
+The stateful engine freezes the parent measurements before resolving file
+conflicts. A clean automatic merge records no result scores. Evaluate the
+combined change and use `morph certify`. If a merge stops for conflicts,
+stage resolved files with `morph add` and use `morph merge --continue`
+with optional `--metrics` and `--measurement`, or `morph merge --abort`.
+The command recognizes store-level state even inside a Git worktree.
+A store-level merge updates Morph state separately from Git history.
 
 ---
 

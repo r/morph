@@ -45,6 +45,8 @@ pub struct CommitListResponse {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CommitSummary {
     pub hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_refs: Vec<String>,
     pub message: String,
     pub author: String,
     pub timestamp: String,
@@ -66,6 +68,8 @@ pub struct CommitDetailResponse {
     pub pipeline: String,
     pub tree: Option<String>,
     pub morph_version: Option<String>,
+    pub git_origin_sha: Option<String>,
+    pub morph_origin: Option<String>,
     pub eval_contract: EvalContractView,
     pub contributors: Option<Vec<ContributorView>>,
     pub evidence_refs: Option<Vec<String>>,
@@ -75,6 +79,8 @@ pub struct CommitDetailResponse {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EvalContractView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Box<morph_core::measurement::Evidence>>,
     pub suite: String,
     pub observed_metrics: BTreeMap<String, f64>,
 }
@@ -89,6 +95,9 @@ pub struct ContributorView {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BehavioralStatus {
+    /// Latest observation against the original comparison, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<morph_core::measurement::Evidence>,
     pub certified: bool,
     pub certification: Option<CertificationView>,
     pub gate_passed: Option<bool>,
@@ -127,6 +136,18 @@ pub struct RunListResponse {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RunSummary {
     pub hash: String,
+    #[serde(default)]
+    pub queued: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_run: Option<String>,
     pub trace: String,
     pub pipeline: String,
     pub agent: String,

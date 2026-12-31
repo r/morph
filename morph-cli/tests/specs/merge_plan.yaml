@@ -92,3 +92,19 @@
     - morph: [merge-plan, feature]
       expect_exit: 1
       stderr_contains: "defined differently"
+
+- name: merge_plan_obeys_policy_directions_for_scores_outside_the_suite
+  files:
+    .morph/config.json: '{"repo_version":"0.0","policy":{"required_metrics":[],"directions":{"latency_ms":"minimize"}}}'
+    a.txt: "a"
+  steps:
+    - morph: [add, a.txt]
+    - morph: [commit, -m, main, --metrics, '{"latency_ms":60}']
+    - morph: [branch, faster]
+    - morph: [checkout, faster]
+    - write_file: {path: b.txt, content: "b"}
+    - morph: [add, b.txt]
+    - morph: [commit, -m, feature, --metrics, '{"latency_ms":42}']
+    - morph: [checkout, main]
+    - morph: [merge-plan, faster]
+      stdout_contains: ["latency_ms <= 42 (minimize)"]

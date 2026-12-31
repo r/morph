@@ -68,13 +68,48 @@ fn write_config_pretty(path: &Path, value: &serde_json::Value) -> Result<(), Mor
     Ok(())
 }
 
+/// Project-level negations override .git/info/exclude. Protect the entire
+/// store (including duplicate indexes and this file) one level deeper.
+/// Only replace the exact legacy template. Leave local policy untouched.
+pub(crate) fn protect_store(dir: &Path) -> Result<(), MorphError> {
+    use std::io::{ErrorKind, Write};
+
+    const LEGACY: &[u8] = b"/objects/\n";
+    if !dir.symlink_metadata()?.is_dir() {
+        return Ok(());
+    }
+    let path = dir.join(".gitignore");
+    let upgrade = match path.symlink_metadata() {
+        Ok(meta)
+            if meta.is_file()
+                && meta.len() == LEGACY.len() as u64
+                && std::fs::read(&path)? == LEGACY =>
+        {
+            true
+        }
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    let mut guard = tempfile::NamedTempFile::new_in(dir)?;
+    guard.write_all(b"/objects/\n*\n")?;
+    if upgrade {
+        guard.persist(path).map_err(|e| e.error)?;
+    } else if let Err(e) = guard.persist_noclobber(path) {
+        if e.error.kind() != ErrorKind::AlreadyExists {
+            return Err(e.error.into());
+        }
+    }
+    Ok(())
+}
+
 /// Internal: create the on-disk layout at `morph_dir`. Used by both
 /// the working-repo `init_repo` (which calls us with
 /// `<root>/.morph`) and the bare-repo `init_bare` (which calls us
 /// with `<root>` directly). The only difference between the two
 /// shapes:
 ///   - `bare = true` → no `.gitignore`, `bare: true` in config.
-///   - `bare = false` → `.gitignore` ignoring `objects/`, no
+///   - `bare = false` → `.gitignore` protecting the full store, no
 ///     `bare` flag (treated as false on read).
 ///
 /// Fresh repos are written at [`STORE_VERSION_LATEST`] and the
@@ -139,7 +174,7 @@ fn init_morph_dir_at(morph_dir: &Path, bare: bool) -> Result<FsStore, MorphError
     std::fs::write(morph_dir.join("refs").join("HEAD"), "ref: heads/main\n")?;
 
     if !bare {
-        std::fs::write(morph_dir.join(".gitignore"), "/objects/\n")?;
+        protect_store(morph_dir)?;
     }
 
     Ok(FsStore::new_git_fanout(morph_dir))
@@ -930,6 +965,7 @@ mod tests {
             author: "a".into(),
             contributors: None,
             eval_contract: crate::objects::EvalContract {
+                evidence: None,
                 suite: suite_hash.to_string(),
                 observed_metrics: std::collections::BTreeMap::new(),
             },

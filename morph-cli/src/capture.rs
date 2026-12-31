@@ -10,7 +10,7 @@
 use crate::cli::CaptureAgent;
 use morph_core::capture::claude_code::{self, HookPayload};
 use morph_core::capture::{
-    read_cursor, record_segment, register_session, CaptureOutcome, SessionSource,
+    record_segment, register_session, resume_cursor, CaptureOutcome, SessionSource,
 };
 use morph_core::{find_repo, open_store, require_store_version, SUPPORTED_REPO_VERSIONS};
 use std::io::{Read, Write};
@@ -77,12 +77,12 @@ fn capture_claude_code(raw: &str) -> anyhow::Result<Option<CaptureOutcome>> {
     }
 
     let store = open_store(&morph_dir)?;
-    let cursor = read_cursor(&morph_dir, &source.key);
+    let _guard = morph_core::capture::lock_session(&morph_dir, &source.key)?;
+    let cursor = resume_cursor(store.as_ref(), &morph_dir, &source.key)?;
     let mut roots = morph_core::path_spellings(&repo_root);
     roots.extend(payload.cwd.iter().cloned());
 
-    let read =
-        || claude_code::read_segment(&source.transcript, cursor.offset, cursor.events, &roots);
+    let read = || claude_code::read_from_cursor(&source.transcript, &cursor, &roots);
     let mut segment = read()?;
     if let Some(final_message) = payload.last_assistant_message.as_deref() {
         for _ in 0..SETTLE_TRIES {
@@ -92,8 +92,18 @@ fn capture_claude_code(raw: &str) -> anyhow::Result<Option<CaptureOutcome>> {
             std::thread::sleep(SETTLE_INTERVAL);
             segment = read()?;
         }
+        if !claude_code::holds_final_message(&segment, final_message) {
+            segment.report.gaps.insert("awaiting_final_message".into());
+        }
     }
 
+    // A Stop can cover several prompts. Its ID describes only the last turn.
+    if let (Some(id), Some(event)) = (payload.prompt_id, segment.events.last_mut()) {
+        event
+            .payload
+            .entry("prompt_id".to_string())
+            .or_insert(id.into());
+    }
     let outcome = record_segment(
         store.as_ref(),
         &morph_dir,

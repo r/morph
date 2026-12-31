@@ -18,10 +18,11 @@
 //!   each repeating the message's `usage`; tokens are counted once per
 //!   `message.id`.
 
-use super::{cap_tool_text, SessionKey, SessionSegment, SubagentRef, TokenUsage};
+use super::{CaptureCursor, CaptureReport, SessionKey, SessionSegment, SubagentRef, TokenUsage};
 use crate::objects::TraceEvent;
 use crate::store::MorphError;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -45,6 +46,8 @@ pub struct HookPayload {
     pub session_id: Option<String>,
     #[serde(default)]
     pub transcript_path: Option<PathBuf>,
+    #[serde(default)]
+    pub prompt_id: Option<String>,
     #[serde(default)]
     pub cwd: Option<PathBuf>,
     #[serde(default)]
@@ -117,17 +120,58 @@ pub fn read_segment(
     first_seq: u64,
     roots: &[PathBuf],
 ) -> Result<SessionSegment, MorphError> {
-    let mut file = std::fs::File::open(transcript)?;
-    let len = file.metadata()?.len();
-    let start = if offset > len { 0 } else { offset };
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::with_capacity((len - start) as usize);
-    file.read_to_end(&mut bytes)?;
+    read_from_cursor(
+        transcript,
+        &CaptureCursor {
+            offset,
+            events: first_seq,
+            ..Default::default()
+        },
+        roots,
+    )
+}
 
+/// Verify the prefix before skipping it. A transcript can be replaced by a
+/// longer (or exactly same-size) file between two notifications. Prefix bytes
+/// are hashed in constant space, and only the new segment is parsed.
+pub fn read_from_cursor(
+    transcript: &Path,
+    cursor: &CaptureCursor,
+    roots: &[PathBuf],
+) -> Result<SessionSegment, MorphError> {
+    let mut file = std::fs::File::open(transcript)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(MorphError::Other(
+            "expected a regular transcript file".into(),
+        ));
+    }
+    let mut digest = Sha256::new();
+    let mut start = cursor.offset;
+    let rotated = start > meta.len()
+        || std::io::copy(&mut file.by_ref().take(start), &mut digest)? != start
+        || cursor
+            .prefix_digest
+            .as_ref()
+            .is_some_and(|was| *was != hex::encode(digest.clone().finalize()));
+    if rotated {
+        start = 0;
+        digest = Sha256::new();
+        file.seek(SeekFrom::Start(0))?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-    let text = String::from_utf8_lossy(&bytes[..complete]);
-    let mut segment = parse_lines(&text, first_seq, roots);
+    digest.update(&bytes[..complete]);
+    let mut segment = parse_bytes(&bytes[..complete], start, cursor.events, roots);
     segment.next_offset = start + complete as u64;
+    segment.start_offset = start;
+    segment.modified = meta.modified().ok();
+    segment.report.rotated = rotated;
+    if complete < bytes.len() {
+        segment.report.gaps.insert("incomplete_line".to_string());
+    }
+    segment.prefix_digest = Some(hex::encode(digest.finalize()));
     Ok(segment)
 }
 
@@ -138,6 +182,11 @@ pub fn read_segment(
 /// and its spellings) stripped from absolute file paths, which makes
 /// `payload.path` comparable with paths in a commit's tree.
 pub fn parse_lines(text: &str, first_seq: u64, roots: &[PathBuf]) -> SessionSegment {
+    parse_bytes(text.as_bytes(), 0, first_seq, roots)
+}
+
+fn parse_bytes(text: &[u8], start: u64, first_seq: u64, roots: &[PathBuf]) -> SessionSegment {
+    let mut report = CaptureReport::default();
     let mut out = Builder {
         events: Vec::new(),
         next_seq: first_seq,
@@ -148,8 +197,15 @@ pub fn parse_lines(text: &str, first_seq: u64, roots: &[PathBuf]) -> SessionSegm
     let mut usage_by_message: BTreeMap<String, TokenUsage> = BTreeMap::new();
     let mut usage = TokenUsage::default();
 
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let Ok(entry) = serde_json::from_str::<Entry>(line) else {
+    let mut offset = start;
+    for line in text.split_inclusive(|b| *b == b'\n') {
+        let source_offset = offset;
+        offset += line.len() as u64;
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<Entry>(line) else {
+            report.malformed_offsets.push(source_offset);
             continue;
         };
         let role = match entry.kind.as_str() {
@@ -158,6 +214,7 @@ pub fn parse_lines(text: &str, first_seq: u64, roots: &[PathBuf]) -> SessionSegm
             _ => continue,
         };
         let Some(message) = entry.message else {
+            report.malformed_offsets.push(source_offset);
             continue;
         };
         if entry.version.is_some() {
@@ -170,20 +227,41 @@ pub fn parse_lines(text: &str, first_seq: u64, roots: &[PathBuf]) -> SessionSegm
             model = Some(m);
         }
         if let Some(u) = message.usage {
-            match message.id {
+            match &message.id {
                 Some(id) => {
-                    usage_by_message.insert(id, u.into());
+                    usage_by_message.insert(id.clone(), u.into());
                 }
                 None => usage.add(&u.into()),
             }
         }
         let ts = entry.timestamp.unwrap_or_default();
+        let first = out.events.len();
         match message.content {
             Content::Text(text) => out.text(role, &text, &ts, entry.is_sidechain),
             Content::Blocks(blocks) => {
                 for block in blocks {
+                    if matches!(block, Block::Other) {
+                        report.withheld.insert("omitted_block".into());
+                    }
                     out.block(role, block, &ts, entry.is_sidechain);
                 }
+            }
+        }
+        for event in &mut out.events[first..] {
+            event
+                .payload
+                .insert("source_offset".into(), source_offset.into());
+            if let Some(id) = &entry.uuid {
+                event.payload.insert("record_id".into(), id.clone().into());
+            }
+            if let Some(id) = &entry.parent_id {
+                event.payload.insert("parent_id".into(), id.clone().into());
+            }
+            if let Some(id) = message.id.as_ref().or(entry.uuid.as_ref()) {
+                event.payload.insert("message_id".into(), id.clone().into());
+            }
+            if let Some(id) = &entry.prompt_id {
+                event.payload.insert("prompt_id".into(), id.clone().into());
             }
         }
     }
@@ -196,7 +274,8 @@ pub fn parse_lines(text: &str, first_seq: u64, roots: &[PathBuf]) -> SessionSegm
         model,
         agent_version,
         usage,
-        next_offset: 0,
+        report,
+        ..Default::default()
     }
 }
 
@@ -212,9 +291,10 @@ pub fn holds_final_message(segment: &SessionSegment, last_assistant_message: &st
         .events
         .iter()
         .rev()
+        .find(|e| matches!(e.kind.as_str(), "assistant" | "user"))
         .filter(|e| e.kind == "assistant")
-        .filter_map(|e| e.payload.get("text").and_then(|v| v.as_str()))
-        .any(|text| text.trim() == wanted)
+        .and_then(|e| e.payload.get("text")?.as_str())
+        .is_some_and(|text| text.trim() == wanted)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -237,11 +317,17 @@ struct Entry {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
+    uuid: Option<String>,
+    #[serde(default, rename = "parentUuid", alias = "parent_id")]
+    parent_id: Option<String>,
+    #[serde(default)]
     message: Option<Message>,
     #[serde(default)]
     timestamp: Option<String>,
     #[serde(default, rename = "isMeta")]
     is_meta: bool,
+    #[serde(default, rename = "promptId", alias = "prompt_id")]
+    prompt_id: Option<String>,
     #[serde(default, rename = "isSidechain")]
     is_sidechain: bool,
     #[serde(default)]
@@ -344,7 +430,7 @@ impl Builder<'_> {
     }
 
     fn text(&mut self, role: Role, text: &str, ts: &str, sidechain: bool) {
-        if text.trim().is_empty() {
+        if text.is_empty() {
             return;
         }
         let payload = Payload::from([("text".to_string(), text.into())]);
@@ -363,7 +449,7 @@ impl Builder<'_> {
                 content,
                 is_error,
             } => {
-                let payload = tool_result(&tool_use_id, &content, is_error);
+                let payload = tool_result(&tool_use_id, content, is_error);
                 self.push("tool_result", ts, sidechain, payload);
             }
             Block::Other => {}
@@ -385,19 +471,17 @@ impl Builder<'_> {
             }
             // Only `Write` states the whole file, so only it can back a
             // content-level authorship claim (`new_content`).
-            let mut shown = input.clone();
             if name == "Write" {
                 if let Some(content) = str_field("content") {
                     payload.insert("new_content".into(), content.into());
-                    shown["content"] = format!("<{} bytes>", content.len()).into();
                 }
             }
             let summary = str_field("new_string")
                 .or_else(|| str_field("new_source"))
                 .map(str::to_string)
                 .unwrap_or_else(|| path.map(|p| self.relative(p)).unwrap_or_default());
-            insert_capped(&mut payload, "text", &summary);
-            insert_capped(&mut payload, "input", &shown.to_string());
+            payload.insert("text".into(), summary.into());
+            payload.insert("input".into(), input.to_string().into());
             return ("file_edit", payload);
         }
 
@@ -409,8 +493,8 @@ impl Builder<'_> {
                 .or_else(|| str_field("pattern").map(str::to_string))
                 .unwrap_or_default();
             payload.insert("path".into(), path.clone().into());
-            insert_capped(&mut payload, "text", &path);
-            insert_capped(&mut payload, "input", &input.to_string());
+            payload.insert("text".into(), path.into());
+            payload.insert("input".into(), input.to_string().into());
             return ("file_read", payload);
         }
 
@@ -419,8 +503,8 @@ impl Builder<'_> {
             .or_else(|| str_field("description"))
             .or_else(|| str_field("prompt"))
             .unwrap_or(&input_json);
-        insert_capped(&mut payload, "text", summary);
-        insert_capped(&mut payload, "input", &input_json);
+        payload.insert("text".into(), summary.into());
+        payload.insert("input".into(), input_json.into());
         ("tool_call", payload)
     }
 
@@ -437,23 +521,37 @@ impl Builder<'_> {
     }
 }
 
-fn tool_result(tool_use_id: &str, content: &serde_json::Value, is_error: bool) -> Payload {
-    let text = flatten_result(content);
+fn tool_result(tool_use_id: &str, mut content: serde_json::Value, is_error: bool) -> Payload {
     let mut payload = Payload::new();
     if !tool_use_id.is_empty() {
         payload.insert("call_id".into(), tool_use_id.into());
     }
-    insert_capped(&mut payload, "text", &text);
+    // Apply the same exclusions as top-level blocks, retaining their position.
+    let parts = match &mut content {
+        serde_json::Value::Array(parts) => parts.as_mut_slice(),
+        other => std::slice::from_mut(other),
+    };
+    for part in parts {
+        if let Some(kind @ ("image" | "document" | "thinking" | "redacted_thinking")) =
+            part.get("type").and_then(|t| t.as_str())
+        {
+            payload.insert("withheld".into(), serde_json::json!(["content_block"]));
+            *part = serde_json::json!({"type":kind});
+        }
+    }
+    let text = flatten_result(&content);
+    if !content.is_string() {
+        payload.insert("content".into(), content);
+    }
     if is_error {
         payload.insert("is_error".into(), true.into());
-        let (kept, _) = cap_tool_text(&text);
-        payload.insert("error".into(), kept.into());
+        payload.insert("error".into(), text.clone().into());
     }
+    payload.insert("text".into(), text.into());
     payload
 }
 
-/// A tool result's content is a string or a list of blocks; keep the
-/// text and name what was dropped.
+/// Text view for existing readers. Structured results survive alongside it.
 fn flatten_result(content: &serde_json::Value) -> String {
     match content {
         serde_json::Value::String(s) => s.clone(),
@@ -475,21 +573,9 @@ fn flatten_result(content: &serde_json::Value) -> String {
     }
 }
 
-/// Insert `text` under `key`, cut to the tool-text cap. A cut is never
-/// silent: `truncated` and the original size go in beside it.
-fn insert_capped(payload: &mut Payload, key: &str, text: &str) {
-    let (kept, original) = cap_tool_text(text);
-    payload.insert(key.to_string(), kept.into());
-    if let Some(bytes) = original {
-        payload.insert("truncated".into(), true.into());
-        payload.insert(format!("{key}_bytes"), (bytes as u64).into());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::MAX_TOOL_TEXT_BYTES;
     use serde_json::json;
 
     fn user(content: serde_json::Value) -> String {
@@ -627,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn write_records_whole_content_once() {
+    fn write_records_whole_input_and_authorship_content() {
         let seg = parse(&[assistant(
             "m1",
             json!({"type": "tool_use", "id": "t1", "name": "Write",
@@ -640,8 +726,10 @@ mod tests {
         assert_eq!(write.payload["path"], "a.txt");
         assert_eq!(write.payload["new_content"], "hello\n");
         let input = write.payload["input"].as_str().unwrap();
-        assert!(input.contains("<6 bytes>"));
-        assert!(!input.contains("hello"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(input).unwrap()["content"],
+            "hello\n"
+        );
     }
 
     #[test]
@@ -676,21 +764,20 @@ mod tests {
     }
 
     #[test]
-    fn oversized_tool_output_is_cut_and_flagged() {
-        let big = "x".repeat(MAX_TOOL_TEXT_BYTES + 10);
+    fn oversized_tool_output_survives_exactly() {
+        let big = "μ".repeat(32_768);
         let seg = parse(&[user(
             json!([{"type": "tool_result", "tool_use_id": "t1", "content": big}]),
         )]);
 
         let payload = &seg.events[0].payload;
-        assert_eq!(payload["text"].as_str().unwrap().len(), MAX_TOOL_TEXT_BYTES);
-        assert_eq!(payload["truncated"], true);
-        assert_eq!(payload["text_bytes"], (MAX_TOOL_TEXT_BYTES + 10) as u64);
+        assert_eq!(payload["text"], big);
+        assert!(!payload.contains_key("truncated"));
     }
 
     #[test]
     fn user_prompts_are_never_cut() {
-        let big = "p".repeat(MAX_TOOL_TEXT_BYTES * 2);
+        let big = "p".repeat(32_768);
         let seg = parse(&[user(json!(big))]);
 
         assert_eq!(

@@ -1,0 +1,211 @@
+# External events are identified by source, independently of prompt text.
+- name: capture_integrity_retries_have_one_receipt_even_after_commit
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import concurrent.futures, json, pathlib, subprocess
+        def record(turn, answer="done"):
+            args=["morph","session","record","--json","--agent-id","worker","--session-id","job","--turn-id",turn,"--messages","-"]
+            messages=[dict(role="user",content="again",metadata=dict(message_id="u",parent_id="p")),
+                      dict(role="assistant",content=answer,metadata=dict(message_id="a",parent_id="u"))]
+            return json.loads(subprocess.check_output(args,input=json.dumps(messages).encode()))
+        def pending():
+            path=pathlib.Path(".morph/PENDING_SESSIONS")
+            return path.read_text().splitlines() if path.exists() else []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            receipts=list(pool.map(record,["one"]*6))
+        first=receipts[0]
+        assert all(r['turn_id']=='one' and r['run']==first['run'] and r['capture']['status']=='complete' for r in receipts)
+        assert sum(not r['replayed'] for r in receipts)==1
+        assert pending()==[first['run']]
+        try:
+            record("one","changed")
+            assert False,"conflicting data reused an accepted turn ID"
+        except subprocess.CalledProcessError:
+            pass
+        subprocess.check_call(['git','commit','--allow-empty','-qm','one'])
+        again=record("one")
+        assert again['run']==first['run'] and again['replayed'] and not again['queued'] and pending()==[]
+        second=record("two")
+        assert second['run']!=first['run'] and second['prompts']==first['prompts']
+        assert pending()==[second['run']]
+        assert json.loads(subprocess.check_output(["morph","session","list","--json"]))['count']==2
+        PY
+
+- name: capture_integrity_reports_partial_withheld_and_late_results
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, subprocess
+        def m(*args,data=None):
+            return json.loads(subprocess.check_output(["morph", *args],input=json.dumps(data).encode()))
+        def send(revision,*messages):
+            return m('session','record','--messages','-','--json',data=dict(messages=messages,
+                parameters=dict(session_id='job',turn_id='task',revision=revision)))
+        first=send(0,dict(role='user',content='do'),dict(role='tool_call',content='run',metadata={'call_id':'1'}))
+        assert first['capture']['status']=='partial' and first['capture']['missing_results']==['1'], first
+        second=send(1,dict(role='tool_result',content='ok',metadata={'call_id':'1'}),dict(role='assistant',content='done'))
+        assert second['capture']['status']=='complete' and second['capture']['missing_results']==[]
+        assert second['previous_run']==first['run'] and second['revision']==1
+        withheld=m('session','record','--messages','-','--json',data=[
+            dict(role='user',content='',metadata={'withheld':['text']}),
+            dict(role='assistant',content='done')])
+        assert withheld['capture']['status']=='withheld' and not withheld['prompts']
+        assert m("session","show",withheld['run'],"--json")["environment"]["parameters"]["capture"]==withheld['capture']
+        rows={r['hash']:r for r in m("session","list","--json")['runs']}
+        assert rows[first['run']]['capture']==first['capture']
+        assert rows[second['run']]['turn_id']=='task'
+        PY
+
+- name: capture_integrity_claude_tracks_delays_rotation_and_malformed_lines
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, pathlib, subprocess
+        p=pathlib.Path('.git/stream').resolve()
+        def line(role,text,id,parent):
+            return (json.dumps(dict(type=role,uuid=id,parentUuid=parent,promptId='q1',message=dict(id=id+'_m',content=text)))+'\n').encode()
+        def capture():
+            data=dict(transcript_path=str(p),session_id='s',hook_event_name='Stop',prompt_id='q1')
+            h=subprocess.check_output(['morph','capture','claude-code','--strict'],input=json.dumps(data).encode()).strip().decode()
+            if not h:
+                return None
+            run=json.loads(subprocess.check_output(['morph','session','show',h,'--with-trace','--json']))
+            return h,run['environment']['parameters'],run['trace_data']['events']
+        first=line('user','ask','A','p')
+        final=line('assistant','yes','B','A')
+        p.write_bytes(first+final[:13])
+        h,params,events=capture()
+        assert params['turn_id']=='q1' and params['capture']['status']=='partial'
+        assert params['source_start']==0 and params['source_end']==len(first)
+        assert events[0]['payload']['parent_id']=='p' and events[0]['payload']['record_id']=='A'
+        assert capture() is None
+        p.write_bytes(first+final)
+        h2,params,events=capture()
+        assert len(events)==1 and events[0]['payload']['text']=='yes'
+        assert params['source_start']==len(first) and params['previous_run']==h and params['capture']['status']=='complete'
+        # Same length, same file name, entirely different turn.
+        p.write_bytes(first.replace(b'"A"',b'"X"')+final.replace(b'yes',b'two'))
+        h3,params,events=capture()
+        assert [e['payload']['text'] for e in events]==['ask','two']
+        assert params['source_start']==0 and params['capture']['rotated']
+        assert capture() is None
+        offset=p.stat().st_size
+        with p.open('ab') as f:
+            f.write(b'{broken}\n'+line('assistant','done','C','B'))
+        _,params,events=capture()
+        assert params['capture']['malformed_offsets']==[offset] and params['capture']['status']=='partial'
+        assert events[0]['payload']['text']=='done' and capture() is None
+        with p.open('ab') as f:
+            f.write(b'\xff\n')
+        _,params,events=capture()
+        assert params['capture']['malformed_offsets'] and not events
+        assert not capture()
+        PY
+
+- name: capture_integrity_cursor_recovers_late_tools_and_retries
+  steps:
+    - morph: [setup, cursor]
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        root=pathlib.Path.cwd()
+        path=root/'.git/transcript'
+        def hook(name, generation="t1", **kw):
+            payload=dict(kw,generation_id=generation,workspace_roots=[str(root)],conversation_id='demo',transcript_path=str(path))
+            subprocess.run(['bash','.cursor/morph-record-'+name+'.sh'],input=json.dumps(payload).encode(),check=True)
+        def traces():
+            return [json.loads(subprocess.check_output(['morph','session','show',h,'--with-trace','--json']))
+                    for h in (root/'.morph/PENDING_SESSIONS').read_text().splitlines()]
+        hook('prompt',prompt='again')
+        hook('prompt',prompt='again')
+        hook('response',text='done')
+        assert len(traces())==1
+        assert traces()[0]['environment']['parameters']['capture']['status']=='partial'
+        records=[dict(role='user',id='u',content='again'),dict(role='assistant',id='a',parentId='u',content=[
+          dict(type="tool_use",id="tool",name="Shell",input={"command":"true"})]),
+          dict(role='user',content=[dict(type="tool_result",tool_use_id="tool",content="ok")]),
+          dict(role='assistant',content='done')]
+        path.write_text(''.join(json.dumps(r)+'\n' for r in records))
+        hook('stop')
+        hook('stop')
+        hook('prompt',prompt='again')
+        hook('response',text='done')
+        hook('prompt',generation='t2',prompt='again')
+        hook('response',generation='t2',text='yes')
+        runs=traces()
+        assert len(runs)==3, runs
+        events=[e for r in runs for e in r["trace_data"]["events"]]
+        assert [e["kind"] for e in events]==['user','assistant','tool_call','tool_result','user','assistant']
+        assert events[2]['payload']['parent_id']=='u'
+        assert runs[1]['environment']['parameters']['previous_run']==(root/'.morph/PENDING_SESSIONS').read_text().splitlines()[0]
+        PY
+
+- name: capture_integrity_distinct_unkeyed_observations_share_the_same_source_and_trace
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, subprocess
+        def morph(*args, data=None):
+            return json.loads(subprocess.check_output(["morph",*args,"--json"],input=data))
+        messages=[dict(role='user',content='repeat\n',timestamp='2026-12-31T00:00:00Z'),
+                  dict(role='assistant',content='done',timestamp='2026-12-31T00:00:01Z')]
+        data=json.dumps(messages).encode()
+        a,b=[morph('session','record','--messages','-',data=data) for _ in range(2)]
+        assert a['run'] != b['run'], "each unkeyed submission is a separate occurrence"
+        assert a['trace']==b['trace'] and a['prompts']==b['prompts'] and a['pipeline']==b['pipeline']
+        assert [p['run'] for p in morph('session','status')['pending']]==[a['run'],b['run']]
+        morph('commit','--staged','--no-auto-run','-m','twice')
+        prompts=morph('prompt','show','HEAD','--recorded')
+        assert [p['text'] for p in prompts]==['repeat\n','repeat\n']
+        assert [p['run'] for p in prompts]==[a['run'],b['run']]
+        assert morph('session','status')['pending']==[]
+        PY
+
+- name: capture_integrity_keep_reported_versions_and_record_the_local_producer
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, pathlib, subprocess
+        def morph(*args, data=None):
+            return json.loads(subprocess.check_output(["morph",*args,"--json"],input=data))
+        def send(params):
+            return morph('session','record','--agent-id','bot','--model-name','small','--messages','-',
+                data=json.dumps(dict(messages=[dict(role='user',content='ask')],parameters=params)).encode())['run']
+        params=dict(session_id='s',turn_id='t',agent_version='adapter 2.3',model_version='r8')
+        first=send(params)
+        assert first==send(params)
+        run=morph('session','show',first)
+        assert run['agent']['version']=='adapter 2.3' and run['environment']['version']=='r8',run
+        assert run['morph_version']==morph('version')['version']
+        assert run['agent']['instance_id']==json.loads(pathlib.Path('.morph/config.json').read_text())['agent']['instance_id']
+        assert all(run['environment']['parameters'][k]==v for k,v in params.items())
+        unversioned=send({})
+        second=morph('session','show',unversioned)
+        assert second['agent']['version']==second['environment']['version']=='unknown'
+        rows={r['hash']:r for r in morph('session','list')['runs']}
+        assert rows[first]['agent_version']=='adapter 2.3' and rows[first]['model_version']=='r8'
+        assert rows[unversioned]['agent_version']==rows[unversioned]['model_version']=='unknown'
+        PY
+
+- name: capture_integrity_report_source_versions_across_hooks_and_eval
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, pathlib, subprocess
+        def morph(*args,data=None):
+            return subprocess.check_output(['morph',*args],input=data)
+        def show(h):
+            return json.loads(morph('show',h))
+        version=json.loads(morph('version','--json'))['version']
+        path=pathlib.Path('.git/transcript.jsonl').resolve()
+        path.write_text(json.dumps(dict(type='assistant',version='2.1',message=dict(model='demo',content='ok')))+'\n')
+        hook=json.dumps(dict(hook_event_name='Stop',session_id='s',transcript_path=str(path))).encode()
+        run=show(morph('capture','claude-code','--strict',data=hook).decode().strip())
+        script="print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')"
+        check=show(json.loads(morph('eval','run','--runner','cargo','--json','--','python3','-c',script))['run'])
+        assert run['agent']['version']=='2.1' and run['environment']['model']=='demo'
+        assert run['morph_version']==version
+        assert run['environment']['version']=='unknown'
+        assert check['agent']['version']==check['morph_version']==version
+        PY

@@ -1,0 +1,453 @@
+# A target is derived from the two parent records. Only a new score can
+# be attributed to the result. Historical comparisons must never drift.
+- name: measurement_parent_protocol_and_candidate_are_pinned
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def cmd(*a,**kw):
+            return subprocess.check_output(['morph',*a],**kw)
+        def doc(*a,**kw):
+            return json.loads(cmd(*a,'--json',**kw))
+        def context(**changes):
+            c=dict(protocol='suite-v2',fixtures='edge-cases@4', environment='runner@7',
+                   units={'pass_rate':'ratio','latency':'ms'},denominators={'pass_rate':100},
+                   directions={'latency':'minimize','pass_rate':'maximize'})
+            c.update(changes)
+            return json.dumps(c).encode()
+        def commit(name,rate,latency):
+            scores=json.dumps(dict(pass_rate=rate,latency=latency))
+            return doc('commit','-m',name,'--metrics',scores,'--measurement','-',input=context())['hash']
+        commit('base',.8,200)
+        cmd('branch','fast')
+        cmd('checkout','fast')
+        other=commit('other',.85,110)
+        cmd('checkout','main')
+        head=commit('ours',.9,140)
+        # A late certification of the incoming tip wins over its recorded value.
+        cmd('certify','--commit',other,'--metrics','{"latency":100,"pass_rate":0.88}',
+            '--runner','bench','--measurement','-',input=context())
+        plan=doc('merge-plan','fast')
+        pins=plan['comparison']
+        assert pins['status']=='unmeasured' and pins['targets']=={'latency':100,'pass_rate':.9}
+        assert pins['head']['measured_at']==head and pins['other']['measured_at']==other
+        score=pins['other']['scores']['latency']
+        assert score['value']==100 and score['unit']=='ms' and score['protocol']=='suite-v2'
+        assert score['fixtures']=='edge-cases@4' and score['environment']=='runner@7' and score['direction']=='minimize'
+        assert score['source']['runner']=='bench' and len(score['source']['certification'])==64
+        assert pins['head']['scores']['pass_rate']['denominator']==100
+        bad=subprocess.run(['morph','merge','fast','--metrics','{"latency":101,"pass_rate":1}','--measurement','-'],input=context(),capture_output=True)
+        assert bad.returncode and b'latency' in bad.stderr
+        assert json.loads(cmd('show','HEAD'))['git_origin_sha']==subprocess.check_output(['git','rev-parse','HEAD']).decode().strip()
+        good='{"latency":99,"pass_rate":0.93}'
+        cmd('merge','fast','--metrics',good,'--measurement','-',input=context())
+        contract=json.loads(cmd('show','HEAD'))['eval_contract']
+        assert contract['observed_metrics']==json.loads(good)
+        evidence=contract['evidence']
+        assert evidence['scores']['latency']['value']==99 and evidence['scores']['pass_rate']['unit']=='ratio'
+        comp=evidence['comparison']
+        assert comp['status']=='meets_targets' and comp['other']==pins['other']
+        assert doc('comparison','HEAD')['comparison']==comp
+        cmd('certify','--commit',other,'--metrics','{"latency":1,"pass_rate":1}','--measurement','-',input=context())
+        assert doc('comparison','HEAD')['comparison']==comp
+        assert b'meets_targets' in cmd('comparison')
+        PY
+
+- name: measurement_mismatched_contracts_and_denominators_never_compare
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        def m(*a,**kw):
+            return subprocess.check_output(['morph',*a],**kw)
+        def ctx(**patch):
+            spec={'protocol':'v1','environment':'py3','fixtures':'set-2','units':{'quality':'ratio'},
+                  'directions':{'quality':'maximize'},'denominators':{'quality':10}}
+            spec.update(patch)
+            return json.dumps(spec).encode()
+        def certify(s):
+            m('certify','--commit','side','--metrics','{"quality":1}','--measurement','-',input=s)
+        def blocked(*flags,body=None):
+            result=subprocess.run(['morph','merge','side',*flags],input=body,capture_output=True)
+            assert result.returncode and b'quality' in result.stderr and b'compar' in result.stderr.lower(),result
+            assert m('show','HEAD')==before and git()==sha
+        m('commit','-m','base','--allow-empty-metrics')
+        m('branch','side')
+        m('checkout','side')
+        m('commit','-m','their change','--allow-empty-metrics')
+        m('checkout','main')
+        m('commit','-m','ours','--measurement','-','--metrics','{"quality":0.9}',input=ctx())
+        before=m('show','HEAD')
+        git=lambda:subprocess.check_output(['git','rev-parse','HEAD'])
+        sha=git()
+        for patch in [dict(protocol='v2'),dict(environment='py2'),dict(fixtures='new'),
+                      dict(units={'quality':'percent'}),dict(denominators={'quality':20}),
+                      dict(directions={'quality':'minimize'})]:
+            certify(ctx(**patch))
+            preview=json.loads(m('merge-plan','side','--json'))['comparison']
+            assert preview['status']=='incomparable' and preview['issues'] and 'quality' not in preview['targets'],preview
+            blocked()
+        certify(ctx())
+        blocked('--metrics','{"quality":1}')
+        blocked('--metrics','{"quality":1}','--measurement','-',body=ctx(denominators={'quality':9}))
+        m('merge','side','--metrics','{"quality":1}','--measurement','-',input=ctx())
+        assert json.loads(m('comparison','--json'))['comparison']['status']=='meets_targets'
+        PY
+
+- name: measurement_unmeasured_merge_later_certification_and_retirement
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        def m(*a,**kw):
+            return subprocess.check_output(['morph',*a],**kw)
+        def history():
+            return json.loads(m('comparison','--json'))
+        def spec(keys):
+            return json.dumps({'protocol':'cases/v1','environment':'ci','fixtures':'v3',
+                      'units':{k:'points' for k in keys}}).encode()
+        def commit(name,metrics):
+            return json.loads(m('commit','-m',name,'--metrics',json.dumps(metrics),'--measurement','-','--json',input=spec(metrics)))['hash']
+        commit('base',dict(a=1,b=1))
+        m('branch','side')
+        m('checkout','side')
+        parent=commit('measured',dict(a=8,b=1))
+        subprocess.check_call(['git','commit','--allow-empty','-qm','docs'])
+        m('checkout','main')
+        commit('ours',dict(a=4,b=3))
+        m('merge','side','--retire','b','--retire-reason','benchmark replaced','--author','Reviewer')
+        c=json.loads(m('show','HEAD'))['eval_contract']
+        original=history()
+        assert original==c['evidence'] and c['observed_metrics']=={} and original['scores']=={}
+        check=original['comparison']
+        assert check['status']=='unmeasured' and check['targets']=={'a':8}
+        assert check['other']['measured_at']==parent and check['other']['tip']!=parent
+        assert check['retirements']==[{'metric':'b','author':'Reviewer','reason':'benchmark replaced'}]
+        assert b'unmeasured' in m('comparison')
+        rejected=subprocess.run(['morph','certify','--metrics','{"a":7}','--measurement','-','--json'],capture_output=True,input=spec('a'))
+        assert rejected.returncode and not json.loads(rejected.stdout)['passed']
+        assert history()['comparison']['status']=='regression'
+        assert subprocess.run(['morph','gate','--json'],capture_output=True).returncode
+        m('certify','--metrics','{"a":9}','--measurement','-',input=spec('a'))
+        assert history()['comparison']['status']=='meets_targets'
+        assert history()['comparison']['head']==check['head']
+        assert json.loads(m('show','HEAD'))['eval_contract']==c
+        PY
+
+- name: measurement_implicit_runner_denominator_and_unverified_legacy
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        def m(*a,**kw):
+            return subprocess.check_output(['morph',*a],**kw)
+        def scored(n):
+            text='test result: ok. %d passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'%n
+            run=m('eval','run','--runner','cargo','--','printf','%s\n',text).decode().strip().splitlines()[-1]
+            m('commit','-m','tests','--from-run',run)
+            return run
+        m('commit','-m','initial','--allow-empty-metrics')
+        m('branch','new')
+        m('checkout','new')
+        r=scored(20)
+        m('checkout','main')
+        scored(10)
+        plan=json.loads(m('merge-plan','new','--json'))['comparison']
+        assert plan['status']=='incomparable' and any('denominator' in s for s in plan['issues']),plan
+        assert plan['other']['scores']['pass_rate']['source']['run']==r
+        assert subprocess.run(['morph','merge','new'],capture_output=True).returncode
+        m('merge','new','--retire','pass_rate','--retire-reason','split suite')
+        assert json.loads(m('comparison','--json'))['comparison']['status']=='unmeasured'
+        m('branch','raw')
+        m('checkout','raw')
+        m('commit','-m','legacy','--metrics','{"x":1}')
+        m('checkout','main')
+        m('commit','-m','raw','--metrics','{"x":1}')
+        m('merge','raw','--metrics','{"x":1}')
+        assert json.loads(m('comparison','--json'))['comparison']['status']=='unverified'
+        PY
+
+- name: measurement_remote_merge_never_synthesizes_ideal_scores_and_preserves_sources
+  init: false
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        a,b=pathlib.Path('a').absolute(),pathlib.Path('b').absolute()
+        def m(path,*args,**kw):
+            return subprocess.check_output(['morph',*args],cwd=path,**kw)
+        def setsource(work,names):
+            body=[dict(name=n,text=n.upper()) for n in names]
+            return m(work,'prompt','write','-',input=json.dumps(body).encode()).decode().strip()
+        a.mkdir()
+        b.mkdir()
+        for r in (a,b):
+            m(r,'init','--git-init','--no-agent-capture')
+        m(a,'commit','-m','base','--pipeline',setsource(a,'ad'),'--allow-empty-metrics')
+        m(b,'remote','add','origin',str(a))
+        m(b,'pull','origin','main')
+        for r,s,measure in [(a,'abd',{'x':9,'y':1}),(b,'acd',{'x':1,'y':9})]:
+            (r/r.name).write_text('unique')
+            m(r,'commit','--pipeline',setsource(r,s),'-m',s,'--metrics',json.dumps(measure))
+        m(b,'pull','origin','main','--merge')
+        out=json.loads(m(b,'show','HEAD'))
+        contract=out['eval_contract']
+        assert not contract['observed_metrics'],contract
+        comp=contract['evidence']['comparison']
+        assert comp['status']=='unmeasured' and comp['targets']=={'x':9,'y':9}
+        assert ''.join(e['name'] for e in json.loads(m(b,'prompt','show','HEAD','--manifest')))=='abcd'
+        PY
+
+- name: measurement_latest_certification_and_pinned_comparison_cross_stores
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess,tempfile
+        def m(*a,**kw):
+            return subprocess.check_output(['morph',*a],**kw)
+        with tempfile.TemporaryDirectory() as other:
+            m('init','--git-init','--no-agent-capture',other)
+            m('remote','add','origin',other)
+            m('commit','-m','base','--metrics','{"score":1}')
+            m('branch','topic')
+            m('checkout','topic')
+            m('commit','-m','side','--metrics','{"score":2}')
+            m('checkout','main')
+            m('commit','-m','local','--metrics','{"score":2}')
+            m('merge','topic','--metrics','{"score":3}')
+            m('push','origin','main')
+            before=json.loads(m('comparison','--json'))
+            assert json.loads(m('comparison','--json',cwd=other))==before
+            for h in ['head','other']:
+                source=before['comparison'][h]['scores']['score']['source']['certification']
+                assert json.loads(m('show',source,cwd=other))['kind']=='certification'
+            r=subprocess.run(['morph','certify','--metrics','{"score":1}','--json'],capture_output=True)
+            assert r.returncode and not json.loads(r.stdout)['passed']
+            assert subprocess.run(['morph','gate','--json'],capture_output=True).returncode
+            m('push','origin','main')
+            updated=json.loads(m('comparison','--json',cwd=other))
+            assert updated['comparison']['status']=='regression'
+            assert subprocess.run(['morph','gate','--json'],cwd=other,capture_output=True).returncode
+        PY
+
+- name: measurement_conflict_keeps_original_inputs_and_checks_resolved_candidate
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def m(*a,**kw):
+            return subprocess.check_output(['morph',*a],**kw)
+        spec=json.dumps(dict(protocol='v2',fixtures='suite-1',environment='app-5',
+                    units={'x':'points'})).encode()
+        def commit(text,value):
+            pathlib.Path('f').write_text(text+'\n')
+            m('commit','-m',text,'--metrics',json.dumps({'x':value}),'--measurement','-',input=spec)
+        commit('base',1)
+        m('branch','side')
+        m('checkout','side')
+        commit('theirs',3)
+        m('checkout','main')
+        commit('ours',2)
+        before=json.loads(m('merge-plan','side','--json'))['comparison']
+        assert subprocess.run(['morph','merge','side'],capture_output=True).returncode
+        assert pathlib.Path('.git/MERGE_HEAD').exists()
+        m('certify','--commit','side','--metrics','{"x":12}','--measurement','-',input=spec)
+        pathlib.Path('f').write_text('fixed\n')
+        subprocess.check_call(['git','add','f'])
+        def resume(n):
+            return subprocess.run(['morph','merge','--continue','--metrics',json.dumps({'x':n}),'--measurement','-'],capture_output=True,input=spec)
+        assert resume(2).returncode and pathlib.Path('.git/MERGE_HEAD').exists()
+        ok=resume(4)
+        assert ok.returncode==0,ok
+        after=json.loads(m('comparison','--json'))['comparison']
+        assert after['status']=='meets_targets' and after['other']==before['other']
+        assert after['targets']=={'x':3}
+        PY
+
+- name: measurement_plain_git_merge_stays_unmeasured_and_gate_sees_new_failure
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import subprocess,json
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        m('commit','-m','root','--allow-empty-metrics')
+        m('branch','topic')
+        m('checkout','topic')
+        m('commit','-m','side','--metrics','{"x":3}')
+        m('checkout','main')
+        m('commit','-m','own','--metrics','{"x":2}')
+        subprocess.check_call(['git','merge','--no-ff','-qm','result','topic'])
+        e=json.loads(m('comparison','--json'))
+        assert e['comparison']['status']=='unmeasured' and e['comparison']['targets']=={'x':3} and not e['scores']
+        assert subprocess.run(['morph','certify','--metrics','{"x":1}'],capture_output=True).returncode
+        assert subprocess.run(['morph','gate'],capture_output=True).returncode
+        PY
+
+- name: measurement_validation_happens_before_git_and_override_does_not_impersonate_run
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import subprocess,json
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        m('commit','-m','root','--allow-empty-metrics')
+        before=m('show','HEAD')
+        for patch in [dict(protocol=''),dict(directions={'cost':'maybe'}),dict(units={}),
+                      dict(denominators={'cost':0}),dict(denominator=10),dict(aggregations={'cost':''})]:
+            spec=dict(protocol='p',environment='ci',fixtures='one',units={'cost':'USD'})
+            spec.update(patch)
+            r=subprocess.run(['morph','commit','-m','bad','--metrics','{"cost":1}','--measurement','-'],input=json.dumps(spec).encode(),capture_output=True)
+            assert r.returncode and m('show','HEAD')==before
+            assert json.loads(before)['git_origin_sha']==subprocess.check_output(['git','rev-parse','HEAD']).decode().strip()
+        run=m('eval','run','--runner','cargo','--','echo','test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out').decode().strip().splitlines()[-1]
+        m('commit','-m','override','--from-run',run,'--metrics','{"x":2}')
+        c=json.loads(m('show','HEAD'))
+        assert run in c['evidence_refs']
+        src=c['eval_contract']['evidence']['scores']['x']['source']
+        assert src['kind']=='inline' and not src.get('run')
+        PY
+
+- name: measurement_ssh_certifications_follow_branch_scope_and_update_without_tip_change
+  init: false
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import subprocess,json,os,pathlib,shutil
+        root=pathlib.Path.cwd()
+        peer=root/'helper'
+        peer.write_text('#!/bin/sh\nshift\nexec "$@"\n')
+        peer.chmod(0o700)
+        os.environ['MORPH_SSH']=str(peer)
+        os.environ['MORPH_REMOTE_BIN']=shutil.which('morph')
+        a,b,c=[root/name for name in ('a','b','c')]
+        def m(dir,*a):
+            return subprocess.check_output(['morph',*a],cwd=dir)
+        def comparison(dir):
+            return json.loads(m(dir,'comparison','--json'))
+        for d in (a,b,c):
+            m(root,'init','--git-init','--no-agent-capture',str(d))
+        for d in (a,c):
+            m(d,'remote','add','origin','ssh://fake.host'+str(b))
+        m(a,'commit','-m','main change','--metrics','{"x":2}')
+        m(a,'branch','private')
+        m(a,'checkout','private')
+        m(a,'commit','-m','separate branch','--metrics','{"x":99}')
+        private=comparison(a)['scores']['x']['source']['certification']
+        m(a,'checkout','main')
+        m(a,'certify','--metrics','{"x":3}','--runner','late')
+        m(a,'push','origin','main')
+        m(c,'pull','origin','main')
+        for d in b,c:
+            assert subprocess.run(['morph','show',private],cwd=d,capture_output=True).returncode
+            assert comparison(d)==comparison(a)
+        m(a,'certify','--metrics','{"x":4}')
+        m(a,'push','origin','main')
+        m(c,'fetch','origin')
+        assert comparison(a)==comparison(b)==comparison(c)
+        PY
+
+- name: measurement_solo_checks_pinned_directions_and_fixture_mismatch
+  init: false
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import subprocess,json
+        def m(*a,**kw):
+            return subprocess.check_output(['morph',*a],**kw)
+        def ctx(f):
+            return json.dumps(dict(protocol='bench',environment='hw',fixtures=f,
+                                   units={'latency':'ms'},directions={'latency':'minimize'})).encode()
+        def edit(name,value,f):
+            m('commit','-m',name,'--metrics',json.dumps({'latency':value}),'--measurement','-',input=ctx(f))
+        def blocked(branch,field):
+            r=subprocess.run(['git','merge','--no-edit',branch],capture_output=True)
+            assert r.returncode and field in r.stderr,r
+            subprocess.check_call(['git','merge','--abort'])
+        m('init','--git-init','--no-agent-capture','--solo')
+        m('commit','-m','init','--allow-empty-metrics')
+        for b in ['slow','different','faster']:
+            m('branch',b)
+        for b,x,f in [('slow',100,'v1'),('different',110,'v2'),('faster',20,'v1'),('main',40,'v1')]:
+            m('checkout',b)
+            edit(b,x,f)
+        blocked('slow',b'latency')
+        blocked('different',b'fixtures')
+        subprocess.check_call(['git','merge','--no-edit','faster'])
+        c=json.loads(m('comparison','--json'))['comparison']
+        assert c['targets']=={'latency':20} and c['status']=='unmeasured'
+        PY
+
+- name: measurement_retire_incompatible_definitions_before_suite_union
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        def commit(direction):
+            suite=dict(cases=[dict(id='obsolete',metric='old',input=direction,expected=1)],
+                metrics=[dict(name='old',aggregation='mean',direction=direction,threshold=0),
+                         dict(name='active',aggregation='sum',threshold=1)])
+            path=pathlib.Path('.morph/evals')/(direction+'.json')
+            path.write_text(json.dumps(suite))
+            h=m('add',str(path)).decode().splitlines()[0]
+            m('commit','-m',direction,'--eval-suite',h,'--metrics','{"old":1,"active":2}')
+        m('commit','-m','base')
+        m('branch','other')
+        m('checkout','other')
+        commit('maximize')
+        m('checkout','main')
+        commit('minimize')
+        assert subprocess.run(['morph','merge-plan','other'],capture_output=True).returncode
+        flags=['other','--retire','old']
+        assert json.loads(m('merge-plan',*flags,'--json'))['comparison']['targets']=={'active':2}
+        m('merge',*flags,'--retire-reason','incompatible historical cases','--metrics','{"active":2}')
+        c=json.loads(m('show','HEAD'))['eval_contract']
+        suite=json.loads(m('show',c['suite']))
+        assert suite['cases']==[] and [x['name'] for x in suite['metrics']]==['active']
+        assert c['evidence']['comparison']['retirements'][0]['reason']=='incompatible historical cases'
+        PY
+
+- name: measurement_cannot_choose_one_of_two_different_fixtures_with_same_id
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        def commit(fixture):
+            suite=dict(cases=[dict(id='edge',metric='quality',input=fixture,expected=1)],
+                metrics=[dict(name='quality',aggregation='mean',threshold=0)])
+            path=pathlib.Path('.morph/evals')/(fixture+'.json')
+            path.write_text(json.dumps(suite))
+            h=m('add',str(path)).decode().splitlines()[0]
+            m('commit','-m',fixture,'--eval-suite',h,'--metrics','{"quality":1}')
+        m('commit','-m','base')
+        m('branch','other')
+        m('checkout','other')
+        commit('theirs')
+        m('checkout','main')
+        commit('ours')
+        before=m('show','HEAD')
+        for action in ['merge-plan','merge']:
+            r=subprocess.run(['morph',action,'other'],capture_output=True)
+            assert r.returncode and b'edge' in r.stderr, r
+        assert m('show','HEAD')==before
+        PY
+
+- name: measurement_manual_annotation_cannot_claim_a_gate_pass
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        m('commit','-m','pending')
+        for claims in [dict(passed=True,metrics={}),dict(evidence={}),dict(result=dict(passed=True))]:
+            r=subprocess.run(['morph','annotate','HEAD','--kind','certification','--data',json.dumps(claims)],capture_output=True)
+            assert r.returncode and b'certify' in r.stderr, r
+        assert subprocess.run(['morph','gate','--json'],capture_output=True).returncode
+        m('certify','--metrics','{"quality":1}')
+        assert json.loads(m('gate','--json'))['passed']
+        PY

@@ -95,6 +95,12 @@ morph eval from-output --runner pytest --record ci-output.txt
 morph eval from-output --runner pytest --record - < ci-output.txt
 ```
 
+For a harness use `morph eval run --json -- cargo test --workspace` or
+`morph_eval_run`. Read `success` and `exit_code` separately from `metrics`.
+A runner can print passing tests and then fail. Both interfaces return the
+`run` and `trace` IDs even on a nonzero process exit. CLI callers should
+save stdout and check the exit status.
+
 ## 4. Implement
 
 Run `morph eval run` after each change. To see where evidence is missing:
@@ -128,11 +134,16 @@ morph commit -m "implement login"
 
 - `commit.test_command` lives in `.morph/config.json`. It is split with
   POSIX shell quoting.
-- A non-zero exit aborts the commit. The failing run is still stored, and
-  its breadcrumb stays: the next `morph commit` at the same HEAD attaches
-  that failing run unless you pass `--rerun`.
-- The run is recorded in `.morph/LAST_RUN.json`. A commit consumes and
-  clears it.
+- A nonzero exit or signal stops the configured commit. Morph keeps the
+  run and its trace for review. A retry runs the command again.
+- After a successful command, `.morph/LAST_RUN.json` points to the
+  observation. Reuse checks Morph HEAD and index, the Git branch, HEAD
+  and index state, and the contents of Git-visible working changes.
+  A staged-only commit skips automatic evidence if the worktree differs
+  from the index. A successful commit clears the saved selection.
+- These checks cannot certify the state a runner saw while executing.
+  Ignored files, data services and the environment can affect the result.
+  Rerun after a fixture or environment change.
 - Cases the commit adds to the default suite are recorded as
   `introduces_cases` and shown by `morph merge-plan`.
 
@@ -141,7 +152,7 @@ Flags:
 - `--no-test` skips the configured command for this commit. An existing
   breadcrumb is still picked up.
 - `--rerun` runs the command even when a breadcrumb exists.
-- `--no-auto-run` ignores the breadcrumb. Metrics then come only from
+- `--no-auto-run` skips the configured command and ignores the breadcrumb. Metrics then come only from
   `--metrics` or `--from-run`.
 - `--from-run <hash>` attaches a specific run.
 - `--new-cases <ids>` overrides case auto-detection. Pass `""` to suppress
@@ -160,9 +171,15 @@ morph commit -m "implement login"
 A plain `git commit` is mirrored without metrics. Attach them afterwards
 with `morph certify --metrics '{"tests_passed": 42, "tests_total": 42}'`.
 
-Commit with `git commit` or the `morph commit` CLI. The MCP tool
-`morph_commit` does not call git: it creates a Morph commit with no git
-commit behind it.
+For a comparable result pass `--measurement FILE` on `commit` or `certify`.
+Include the protocol, fixture and environment versions and the units for
+each score. Check [the worked example](MEASUREMENTS.md). With `--staged`
+confirm your tests exercised the selected tree. An unstaged change can
+affect a test even if excluded from the commit.
+
+With MCP use `morph_git_stage` and `morph_commit` with `git_staged:true`
+for the Git index. `morph_stage` and the default `morph_commit` operate
+only on the Morph store. See the [harness guide](HARNESSES.md).
 
 ## 6. Merge
 

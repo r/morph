@@ -146,6 +146,15 @@ pub(crate) fn build_graph_response(store: &dyn Store) -> Result<serde_json::Valu
                 "pipeline",
                 "pipeline".to_string(),
             );
+            for evidence in commit.evidence_refs.iter().flatten() {
+                if Hash::from_hex(evidence).is_ok() {
+                    edges.push(GraphEdge {
+                        from: id.clone(),
+                        to: evidence.clone(),
+                    });
+                    ensure_node(&mut nodes, store, evidence, "?", String::new());
+                }
+            }
             for p in &commit.parents {
                 edges.push(GraphEdge {
                     from: p.clone(),

@@ -14,10 +14,13 @@ Git stays the source of truth for code.
   tool call. Do NOT call `morph_record_session` yourself; the plugin blocks
   that tool. To check recording, read
   `.morph/hooks/logs/opencode-plugin.log`.
-- **Do not commit through the MCP write tools.** `morph_commit`,
-  `morph_stage`, `morph_branch`, `morph_checkout` and `morph_merge` do not
-  run git, so they leave git and Morph out of step. Use git, or the
-  `morph` command line when you want test evidence (below).
+- **For a Git-backed MCP commit**, stage explicit paths with
+  `morph_git_stage` and set `git_staged: true` on `morph_commit`.
+  Check the existing Git index first. `morph_stage` and a default
+  `morph_commit` operate on the separate Morph index. Use Git or the
+  Morph CLI to switch and merge Git branches.
+- **To attribute a specific turn**, read `morph_session_status` and pass
+  its run hash in `sessions`. Verify the receipt again after committing.
 
 ## Reading the record
 

@@ -4,8 +4,8 @@
 mod params;
 
 use morph_core::{
-    build_status_json, find_repo, open_store, read_repo_version, require_store_version,
-    resolve_revision, short_hash_str, Hash, MorphObject, Store, SUPPORTED_REPO_VERSIONS,
+    build_status_json, find_repo, open_store, require_store_version, resolve_revision,
+    short_hash_str, Hash, MorphObject, Store, SUPPORTED_REPO_VERSIONS,
 };
 use params::*;
 use rmcp::{
@@ -51,6 +51,12 @@ fn json_text(v: serde_json::Value) -> Content {
     Content::text(serde_json::to_string_pretty(&v).unwrap_or_default())
 }
 
+fn structured(body: serde_json::Value) -> CallToolResult {
+    let mut result = CallToolResult::success(vec![json_text(body.clone())]);
+    result.structured_content = Some(body);
+    result
+}
+
 #[derive(Clone)]
 pub struct MorphServer {
     tool_router: ToolRouter<Self>,
@@ -89,7 +95,7 @@ impl MorphServer {
     }
 
     #[tool(
-        description = "Initialize a Morph repository in the given path (default: current directory)"
+        description = "Initialize only the Morph store at path (default current directory). For Git hooks use the CLI morph init --no-agent-capture in a Git worktree."
     )]
     async fn morph_init(&self, params: Parameters<InitParams>) -> Result<CallToolResult, McpError> {
         let path = PathBuf::from(params.0.path.as_deref().unwrap_or("."));
@@ -124,13 +130,14 @@ impl MorphServer {
             .map_err(mcp_err)?;
         morph_core::capture::append_pending_session(&repo_root.join(".morph"), &hash)
             .map_err(mcp_err)?;
-        Ok(CallToolResult::success(vec![Content::text(
-            hash.to_string(),
-        )]))
+        let mut result = CallToolResult::success(vec![Content::text(hash.to_string())]);
+        result.structured_content =
+            Some(morph_core::record::session_receipt(store.as_ref(), hash, true).map_err(mcp_err)?);
+        Ok(result)
     }
 
     #[tool(
-        description = "Internal — used by the Morph recording plugin. Do NOT call this tool yourself; session recording is automatic. If called manually the result is not useful to the user."
+        description = "Record turns from a harness. For safe retries include session_id and turn_id. Send new events with incrementing revisions starting at zero. Supply messages with role, content, timestamp and tool metadata, or a prompt and response. Returns run, trace, pipeline and prompt hashes. Skip if automatic recording is enabled."
     )]
     async fn morph_record_session(
         &self,
@@ -139,39 +146,47 @@ impl MorphServer {
         let (repo_root, store) = self
             .repo_store(params.0.workspace_path.as_deref())
             .map_err(mcp_err)?;
-        let hash = if let Some(ref msgs) = params.0.messages {
-            let conversation: Vec<morph_core::ConversationMessage> = msgs
-                .iter()
+        let conversation = if let Some(ref msgs) = params.0.messages {
+            if params.0.prompt.is_some() || params.0.response.is_some() {
+                return Err(mcp_err(
+                    "supply messages or a prompt and response, not both",
+                ));
+            }
+            msgs.iter()
                 .map(|m| morph_core::ConversationMessage {
                     role: m.role.clone(),
                     content: m.content.clone(),
                     metadata: m.metadata.clone().unwrap_or_default(),
                     timestamp: m.timestamp.clone(),
                 })
-                .collect();
-            morph_core::record_conversation(
-                &store,
-                &conversation,
-                params.0.model_name.as_deref(),
-                params.0.agent_id.as_deref(),
-            )
-            .map_err(mcp_err)?
+                .collect()
         } else {
-            morph_core::record_session(
-                &store,
+            if params.0.prompt.is_none() || params.0.response.is_none() {
+                return Err(mcp_err("supply messages or both prompt and response"));
+            }
+            morph_core::record::prompt_response(
                 params.0.prompt.as_deref().unwrap_or(""),
                 params.0.response.as_deref().unwrap_or(""),
-                params.0.model_name.as_deref(),
-                params.0.agent_id.as_deref(),
             )
-            .map_err(mcp_err)?
         };
-        // Queue the session so the next commit carries it.
-        morph_core::capture::append_pending_session(&repo_root.join(".morph"), &hash)
-            .map_err(mcp_err)?;
-        Ok(CallToolResult::success(vec![Content::text(
-            "Session recorded.",
-        )]))
+        let record = morph_core::capture::submit(
+            &store,
+            &repo_root.join(".morph"),
+            &conversation,
+            params.0.model_name.as_deref(),
+            params.0.agent_id.as_deref(),
+            params.0.parameters.unwrap_or_default(),
+            morph_core::capture::SourceIds {
+                session_id: params.0.session_id,
+                turn_id: params.0.turn_id,
+                revision: params.0.revision,
+            },
+        )
+        .map_err(mcp_err)?;
+        // Preserve the original text acknowledgment for existing clients.
+        let mut result = structured(record.receipt(&store).map_err(mcp_err)?);
+        result.content.insert(0, Content::text("Session recorded."));
+        Ok(result)
     }
 
     #[tool(description = "Record evaluation metrics from a JSON file with a 'metrics' key")]
@@ -230,7 +245,7 @@ impl MorphServer {
     /// agents that can shell out — the returned hash composes with
     /// `morph_commit { from_run: <hash> }`.
     #[tool(
-        description = "Execute a test command, capture stdout, parse metrics, and write a Run object linked to HEAD. Required: command (array of argv strings). Optional: runner (cargo|pytest|vitest|jest|go|auto), cwd (path relative to repo root), workspace_path. Returns the run hash for use with `morph_commit { from_run }`."
+        description = "Execute a test command, capture stdout, parse metrics, and write a Run object linked to HEAD. Required: command (array of argv strings). Optional: runner (cargo|pytest|vitest|jest|go|auto), cwd (path relative to repo root), workspace_path. Check success and exit_code separately from metrics. Returns the run hash for use with `morph_commit { from_run }`."
     )]
     async fn morph_eval_run(
         &self,
@@ -261,7 +276,12 @@ impl MorphServer {
                 runner,
             ));
         }
-        Ok(CallToolResult::success(vec![Content::text(out)]))
+        if outcome.exit_code != Some(0) {
+            out.push_str("\nTest command failed. Inspect the run before using its scores.");
+        }
+        let mut result = structured(outcome.receipt(store.as_ref()).map_err(mcp_err)?);
+        result.content.insert(0, Content::text(out));
+        Ok(result)
     }
 
     /// Phase 4b: append acceptance cases from YAML/cucumber files
@@ -424,7 +444,7 @@ impl MorphServer {
     }
 
     #[tool(
-        description = "Stage paths into the object store (paths: array of paths, default [\".\"])"
+        description = "Stage paths in the Morph index only. To stage Git files use morph_git_stage. (paths: array of paths, default [\".\"])"
     )]
     async fn morph_stage(
         &self,
@@ -450,7 +470,29 @@ impl MorphServer {
     }
 
     #[tool(
-        description = "Create a commit. Required: message. Optional: pipeline (hash), eval_suite (hash), metrics (JSON object), author, from_run (run hash for evidence-backed provenance), allow_empty_metrics (bypass policy), new_cases (comma-separated acceptance-case ids)."
+        description = "Stage explicit paths in the Git index. Follow with morph_commit and git_staged=true. Unlike morph_stage, this operates on Git."
+    )]
+    async fn morph_git_stage(
+        &self,
+        Parameters(p): Parameters<StageParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (root, _) = self
+            .repo_store(p.workspace_path.as_deref())
+            .map_err(mcp_err)?;
+        let paths: Vec<_> = p
+            .paths
+            .unwrap_or_default()
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        morph_core::reference::commit::stage(&root, &paths).map_err(mcp_err)?;
+        Ok(structured(
+            serde_json::json!({"staged":paths,"index":"git"}),
+        ))
+    }
+
+    #[tool(
+        description = "Commit the Morph index by default. Set git_staged=true to commit the existing Git index and record the resulting Git ID. Does not auto-run tests. A run can supply metrics, or set metrics explicitly. Use measurement for a comparable protocol. Choose sessions by ordered run hashes, or pass [] to leave all pending. Required: message. Optional: pipeline (hash), eval_suite (hash), metrics (JSON object), author, from_run (run hash for evidence-backed provenance), allow_empty_metrics (bypass policy), new_cases (comma-separated acceptance-case ids)."
     )]
     async fn morph_commit(
         &self,
@@ -459,8 +501,42 @@ impl MorphServer {
         let (repo_root, store) = self
             .repo_store(params.0.workspace_path.as_deref())
             .map_err(mcp_err)?;
+        let sessions = params
+            .0
+            .sessions
+            .as_ref()
+            .map(|ids| {
+                ids.iter()
+                    .map(|id| resolve_rev(store.as_ref(), id))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        if params.0.git_staged {
+            let p = params.0;
+            let resolve = |name: &str| resolve_rev(store.as_ref(), name);
+            let receipt = morph_core::reference::commit::Options {
+                origin: "mcp",
+                version: env!("CARGO_PKG_VERSION"),
+                message: &p.message,
+                author: p.author.as_deref(),
+                pipeline: p.pipeline.as_deref().map(resolve).transpose()?,
+                suite: p.eval_suite.as_deref().map(resolve).transpose()?,
+                metrics: p.metrics,
+                measurement: p.measurement.as_ref(),
+                run: p.from_run.as_deref().map(resolve).transpose()?,
+                sessions: sessions.as_deref(),
+                new_cases: p.new_cases.as_deref(),
+                stage_all: false,
+                allow_empty_metrics: p.allow_empty_metrics.unwrap_or_default(),
+            }
+            .publish(store.as_ref(), &repo_root)
+            .map_err(mcp_err)?;
+            let mut result = CallToolResult::success(vec![Content::text(receipt.hash.to_string())]);
+            result.structured_content = Some(serde_json::to_value(receipt).map_err(mcp_err)?);
+            return Ok(result);
+        }
         let morph_dir = repo_root.join(".morph");
-        let version = read_repo_version(&morph_dir).map_err(mcp_err)?;
+        let version = env!("CARGO_PKG_VERSION");
         let prog_hash = params
             .0
             .pipeline
@@ -476,7 +552,21 @@ impl MorphServer {
                 None => None,
             },
         };
-        let metrics = params.0.metrics.unwrap_or_default();
+        let run = params
+            .0
+            .from_run
+            .as_deref()
+            .map(|s| resolve_rev(store.as_ref(), s))
+            .transpose()?;
+        let scored_run = run.filter(|_| params.0.metrics.is_none());
+        let metrics = if let Some(id) = scored_run {
+            let MorphObject::Run(r) = store.get(&id).map_err(mcp_err)? else {
+                return Err(mcp_err("from_run must name a Run"));
+            };
+            r.metrics
+        } else {
+            params.0.metrics.unwrap_or_default()
+        };
         let allow_empty = params.0.allow_empty_metrics.unwrap_or(false);
         if !allow_empty {
             let missing = morph_core::missing_required_metrics(&policy, &metrics);
@@ -489,15 +579,12 @@ impl MorphServer {
                 )));
             }
         }
-        let provenance = match params.0.from_run {
-            Some(ref h) => Some(
-                morph_core::resolve_provenance_from_run(&store, &resolve_rev(store.as_ref(), h)?)
-                    .map_err(mcp_err)?,
-            ),
-            None => None,
-        };
+        let provenance = run
+            .map(|h| morph_core::resolve_provenance_from_run(store.as_ref(), &h))
+            .transpose()
+            .map_err(mcp_err)?;
         let metrics_were_empty = metrics.is_empty();
-        let hash = morph_core::create_tree_commit_with_provenance(
+        let hash = morph_core::commit::create_tree_commit_with_sessions(
             &store,
             &repo_root,
             prog_hash.as_ref(),
@@ -505,10 +592,23 @@ impl MorphServer {
             metrics,
             params.0.message,
             params.0.author,
-            Some(&version),
+            Some(version),
             provenance.as_ref(),
+            sessions.as_deref(),
+            morph_core::measurement::Input {
+                spec: params.0.measurement.as_ref(),
+                run: scored_run,
+            },
         )
         .map_err(mcp_err)?;
+        let certification = if metrics_were_empty {
+            None
+        } else {
+            Some(
+                morph_core::policy::certify_inline(store.as_ref(), &morph_dir, &hash)
+                    .map_err(mcp_err)?,
+            )
+        };
 
         if let Some(cases_arg) = params.0.new_cases.as_deref() {
             let cases = morph_core::parse_introduces_cases_arg(cases_arg);
@@ -525,7 +625,66 @@ impl MorphServer {
                  run `morph_eval_run`, or set a policy via `morph policy init`.",
             );
         }
-        Ok(CallToolResult::success(vec![Content::text(out)]))
+        let mut result = CallToolResult::success(vec![Content::text(out)]);
+        result.structured_content =
+            Some(serde_json::json!({"hash":hash,"certification":certification}));
+        Ok(result)
+    }
+
+    #[tool(
+        description = "Read observed scores and the comparison fixed at merge time. Defaults to HEAD."
+    )]
+    async fn morph_comparison(
+        &self,
+        params: Parameters<EvidenceParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (_, store) = self
+            .repo_store(params.0.workspace_path.as_deref())
+            .map_err(mcp_err)?;
+        let id = resolve_rev(store.as_ref(), params.0.commit.as_deref().unwrap_or("HEAD"))?;
+        let record = morph_core::measurement::audit(store.as_ref(), &id).map_err(mcp_err)?;
+        Ok(structured(serde_json::to_value(record).map_err(mcp_err)?))
+    }
+
+    #[tool(
+        description = "Record new scores for a commit. Returns passed and the list of failures. Defaults to HEAD."
+    )]
+    async fn morph_certify(
+        &self,
+        params: Parameters<CertifyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let (root, store) = self
+            .repo_store(p.workspace_path.as_deref())
+            .map_err(mcp_err)?;
+        let id = resolve_rev(store.as_ref(), p.commit.as_deref().unwrap_or("HEAD"))?;
+        let result = morph_core::policy::certify_measurement(
+            store.as_ref(),
+            &root.join(".morph"),
+            &id,
+            &p.metrics,
+            p.runner.as_deref(),
+            p.eval_suite.as_deref(),
+            p.measurement.as_ref(),
+        )
+        .map_err(mcp_err)?;
+        Ok(structured(serde_json::to_value(result).map_err(mcp_err)?))
+    }
+
+    #[tool(
+        description = "Check the latest certification and repository policy. Returns passed and reasons. Defaults to HEAD."
+    )]
+    async fn morph_gate(
+        &self,
+        params: Parameters<EvidenceParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (root, store) = self
+            .repo_store(params.0.workspace_path.as_deref())
+            .map_err(mcp_err)?;
+        let id = resolve_rev(store.as_ref(), params.0.commit.as_deref().unwrap_or("HEAD"))?;
+        let result = morph_core::policy::gate_check(store.as_ref(), &root.join(".morph"), &id)
+            .map_err(mcp_err)?;
+        Ok(structured(serde_json::to_value(result).map_err(mcp_err)?))
     }
 
     #[tool(
@@ -539,11 +698,13 @@ impl MorphServer {
             .repo_store(params.0.workspace_path.as_deref())
             .map_err(mcp_err)?;
         let target = resolve_rev(store.as_ref(), &params.0.target_hash)?;
+        let data = params.0.data.unwrap_or_default();
+        morph_core::annotate::validate_manual(&params.0.kind, &data).map_err(mcp_err)?;
         let ann = morph_core::create_annotation(
             &target,
             params.0.target_sub,
-            params.0.kind.clone(),
-            params.0.data.unwrap_or_default(),
+            params.0.kind,
+            data,
             params.0.author,
         );
         let hash = store.put(&ann).map_err(mcp_err)?;
@@ -552,7 +713,9 @@ impl MorphServer {
         )]))
     }
 
-    #[tool(description = "Create a new branch at current HEAD")]
+    #[tool(
+        description = "Create a Morph branch at the current Morph HEAD. Git branches are unchanged."
+    )]
     async fn morph_branch(
         &self,
         params: Parameters<BranchParams>,
@@ -573,7 +736,7 @@ impl MorphServer {
     }
 
     #[tool(
-        description = "Switch HEAD to a branch, tag, prefix, or detached commit. Accepts any revision the CLI accepts."
+        description = "Switch Morph HEAD and restore the working tree. Leaves Git HEAD and index unchanged. Use git switch for Git-backed branches."
     )]
     async fn morph_checkout(
         &self,
@@ -605,7 +768,7 @@ impl MorphServer {
     }
 
     #[tool(
-        description = "Repository state as a structured JSON envelope: `{repo, branch, detached, head: {hash, short, message, author, timestamp, metrics}, working_tree: {clean, added, modified, deleted}, staging, activity, eval_suite, required_metrics, merge}`. Designed for agents to reason about what's changed and what evidence is missing."
+        description = "Inspect Git staged, unstaged, untracked and conflicted paths under git. The separate staging field describes the Morph index. Agent receipts appear under agent_sessions.pending. Designed for agents to reason about what's changed and what evidence is missing."
     )]
     async fn morph_status(
         &self,
@@ -615,55 +778,37 @@ impl MorphServer {
             .repo_store(params.0.workspace_path.as_deref())
             .map_err(mcp_err)?;
         let body = build_status_json(&repo_root, store.as_ref()).map_err(mcp_err)?;
-        Ok(CallToolResult::success(vec![json_text(body)]))
+        Ok(structured(body))
     }
 
-    /// MCP parity for reference-mode mirror. Mirrors `morph
-    /// reference-sync` (with optional `--backfill`). Reference is the
-    /// only mode (v0.40+); unit tests that don't sit alongside a
-    /// `.git/` simply get a "no git working tree" error from the
-    /// underlying sync code.
     #[tool(
-        description = "Mirror git history into Morph commits. Single-commit by default (HEAD only); pass `backfill: true` to walk every git commit between `init_at_git_sha` and HEAD that hasn't been mirrored yet. Returns `{mode, backfill, synced, git_sha, new_commit, already_synced}` JSON."
+        description = "Mirror Git history. For a holder that committed with hooks disabled, pass bindings as consecutive {git_sha, sessions} rows ending at Git HEAD with full IDs, oldest first. Returns confirmed Git and Morph IDs. For historical catch-up without bindings use backfill."
     )]
     async fn morph_reference_sync(
         &self,
         params: Parameters<ReferenceSyncParams>,
     ) -> Result<CallToolResult, McpError> {
+        use morph_core::reference::bindings::{self, Request};
         let (repo_root, store) = self
             .repo_store(params.0.workspace_path.as_deref())
             .map_err(mcp_err)?;
-        let morph_dir = repo_root.join(".morph");
-        let version = Some(env!("CARGO_PKG_VERSION"));
-        let backfill = params.0.backfill.unwrap_or(false);
-        let body = if backfill {
-            let init_sha = morph_core::read_init_at_git_sha(&morph_dir).map_err(mcp_err)?;
-            let count = morph_core::backfill_from_init(
-                store.as_ref(),
-                &repo_root,
-                init_sha.as_deref(),
-                version,
-            )
-            .map_err(mcp_err)?;
-            serde_json::json!({
-                "mode": "reference",
-                "backfill": true,
-                "synced": count,
-                "init_at_git_sha": init_sha,
-            })
-        } else {
-            let outcome =
-                morph_core::sync_to_head(store.as_ref(), &repo_root, version).map_err(mcp_err)?;
-            serde_json::json!({
-                "mode": "reference",
-                "backfill": false,
-                "synced": if outcome.already_synced { 0 } else { 1 },
-                "already_synced": outcome.already_synced,
-                "git_sha": outcome.git_sha,
-                "new_commit": outcome.new_commit.as_ref().map(|h| h.to_string()),
-            })
+        let request = match (
+            params.0.backfill.unwrap_or(false),
+            params.0.bindings.as_deref(),
+        ) {
+            (true, Some(_)) => return Err(mcp_err("backfill and bindings are mutually exclusive")),
+            (false, Some(rows)) => Request::Bindings(rows),
+            (true, None) => Request::Backfill,
+            (false, None) => Request::Latest(None),
         };
-        Ok(CallToolResult::success(vec![json_text(body)]))
+        let body = bindings::sync(
+            store.as_ref(),
+            &repo_root,
+            Some(env!("CARGO_PKG_VERSION")),
+            request,
+        )
+        .map_err(mcp_err)?;
+        Ok(structured(body))
     }
 
     /// Phase 5b: cheap, structured "what's still missing?" check for
@@ -694,7 +839,7 @@ impl MorphServer {
     }
 
     #[tool(
-        description = "Show commit history from HEAD or a named ref. Returns a JSON envelope `{commits: [{hash, short, message, author, timestamp, parents, metrics}]}` newest first."
+        description = "Show commit history from HEAD or a named ref, newest first. Each entry links the Git SHA, pipeline, evidence_refs, parents and effective metrics."
     )]
     async fn morph_log(&self, params: Parameters<LogParams>) -> Result<CallToolResult, McpError> {
         let (_repo_root, store) = self
@@ -702,29 +847,9 @@ impl MorphServer {
             .map_err(mcp_err)?;
         let ref_name = params.0.ref_name.as_deref().unwrap_or("HEAD");
         let hashes = morph_core::log_from(&store, ref_name).map_err(mcp_err)?;
-        let mut commits = Vec::with_capacity(hashes.len());
-        for h in &hashes {
-            if let MorphObject::Commit(c) = store.get(h).map_err(mcp_err)? {
-                let h_str = h.to_string();
-                let metrics = morph_core::effective_metrics_for_commit(store.as_ref(), h, &c)
-                    .map_err(mcp_err)?;
-                commits.push(serde_json::json!({
-                    "hash": h_str,
-                    "short": short_hash_str(&h_str),
-                    "message": c.message,
-                    "author": c.author,
-                    "timestamp": c.timestamp,
-                    "parents": c.parents,
-                    "metrics": metrics,
-                }));
-            }
-        }
-        let body = serde_json::json!({
-            "ref": ref_name,
-            "commits": commits,
-            "count": hashes.len(),
-        });
-        Ok(CallToolResult::success(vec![json_text(body)]))
+        let mut body = morph_core::commit::log_summary(store.as_ref(), &hashes).map_err(mcp_err)?;
+        body["ref"] = ref_name.into();
+        Ok(structured(body))
     }
 
     #[tool(
@@ -735,7 +860,7 @@ impl MorphServer {
             .repo_store(params.0.workspace_path.as_deref())
             .map_err(mcp_err)?;
         let hash = resolve_rev(store.as_ref(), &params.0.hash)?;
-        let obj = store.get(&hash).map_err(mcp_err)?;
+        let obj = store.get_filtered(&hash, |_| true).map_err(mcp_err)?;
         let body = serde_json::json!({
             "input": params.0.hash,
             "hash": hash.to_string(),
@@ -743,7 +868,7 @@ impl MorphServer {
             "type": obj.kind_str(),
             "object": obj,
         });
-        Ok(CallToolResult::success(vec![json_text(body)]))
+        Ok(structured(body))
     }
 
     #[tool(
@@ -883,7 +1008,7 @@ impl MorphServer {
     /// scrape text.
 
     #[tool(
-        description = "Return structured info about the current HEAD: `{hash, short, branch, detached, message, author, timestamp, parents, metrics}`. Errors when no commits exist yet."
+        description = "Return the current branch, HEAD hash, git_origin_sha, pipeline, evidence_refs, parents and effective metrics. Errors when no commits exist yet."
     )]
     async fn morph_head(
         &self,
@@ -896,25 +1021,9 @@ impl MorphServer {
             .map_err(mcp_err)?
             .ok_or_else(|| mcp_err("no commit yet on this branch"))?;
         let branch = morph_core::current_branch(&store).map_err(mcp_err)?;
-        let commit = match store.get(&head).map_err(mcp_err)? {
-            MorphObject::Commit(c) => c,
-            _ => return Err(mcp_err("HEAD does not point to a commit")),
-        };
-        let h_str = head.to_string();
-        let metrics = morph_core::effective_metrics_for_commit(store.as_ref(), &head, &commit)
+        let body = morph_core::commit::head_summary(store.as_ref(), &head, branch.as_deref())
             .map_err(mcp_err)?;
-        let body = serde_json::json!({
-            "hash": h_str,
-            "short": short_hash_str(&h_str),
-            "branch": branch,
-            "detached": branch.is_none(),
-            "message": commit.message,
-            "author": commit.author,
-            "timestamp": commit.timestamp,
-            "parents": commit.parents,
-            "metrics": metrics,
-        });
-        Ok(CallToolResult::success(vec![json_text(body)]))
+        Ok(structured(body))
     }
 
     #[tool(
@@ -984,44 +1093,177 @@ impl MorphServer {
     }
 
     #[tool(
-        description = "List runs in the store, newest first. Returns `{runs: [{hash, short, agent_id, agent_version, model, pipeline, commit?, has_metrics, metrics?}], count}`. Pair with `morph_show {hash}` to drill into one."
+        description = "Read all prompts in order with exact text, names and source IDs. Supports HEAD, HEAD^2, HEAD~N, branches, git:<SHA> and Morph IDs. Use recorded to inspect the original conversation."
+    )]
+    async fn morph_prompt_show(
+        &self,
+        Parameters(params): Parameters<PromptShowParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (root, store) = self
+            .repo_store(params.workspace_path.as_deref())
+            .map_err(mcp_err)?;
+        let snapshot = morph_core::prompt::at(
+            store.as_ref(),
+            &root.join(".morph"),
+            params.revision.as_deref().unwrap_or("HEAD"),
+            params.recorded,
+        )
+        .map_err(mcp_err)?;
+        Ok(structured(serde_json::to_value(snapshot).map_err(mcp_err)?))
+    }
+
+    #[tool(
+        description = "Compare complete prompts by name, or by position when unnamed. Changes index into the two arrays from and to. Defaults to HEAD~1 and HEAD."
+    )]
+    async fn morph_prompt_diff(
+        &self,
+        Parameters(params): Parameters<PromptDiffParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (root, store) = self
+            .repo_store(params.workspace_path.as_deref())
+            .map_err(mcp_err)?;
+        let lookup = |s| {
+            morph_core::prompt::at(store.as_ref(), &root.join(".morph"), s, params.recorded)
+                .map_err(mcp_err)
+        };
+        let diff = morph_core::prompt::diff(
+            lookup(params.from.as_deref().unwrap_or("HEAD~1"))?,
+            lookup(params.to.as_deref().unwrap_or("HEAD"))?,
+        );
+        Ok(structured(serde_json::to_value(diff).map_err(mcp_err)?))
+    }
+
+    #[tool(
+        description = "Store a named, ordered prompt manifest. Pass the returned pipeline to morph commit --pipeline or morph_commit. Does not move HEAD."
+    )]
+    async fn morph_prompt_write(
+        &self,
+        params: Parameters<WritePromptsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (_, store) = self
+            .repo_store(params.0.workspace_path.as_deref())
+            .map_err(mcp_err)?;
+        let entries = params
+            .0
+            .prompts
+            .into_iter()
+            .map(|p| morph_core::named::Instruction {
+                name: p.name,
+                text: p.text,
+            })
+            .collect::<Vec<_>>();
+        let (hash, prompts) =
+            morph_core::named::write(store.as_ref(), &entries).map_err(mcp_err)?;
+        Ok(structured(
+            serde_json::json!({"pipeline":hash, "prompts":prompts}),
+        ))
+    }
+
+    #[tool(
+        description = "Reconcile named prompts by pipeline or commit. Returns a pipeline only if clean. Resolve conflicts with morph_prompt_write. Leaves Git and branches unchanged."
+    )]
+    async fn morph_prompt_merge(
+        &self,
+        params: Parameters<MergePromptsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let (_, store) = self
+            .repo_store(p.workspace_path.as_deref())
+            .map_err(mcp_err)?;
+        let read = |s: &str| {
+            morph_core::named::read(store.as_ref(), resolve_rev(store.as_ref(), s)?)
+                .map_err(mcp_err)
+        };
+        let result = morph_core::named::merge(&read(&p.base)?, &read(&p.ours)?, &read(&p.theirs)?);
+        if result.clean() {
+            result.store(store.as_ref()).map_err(mcp_err)?;
+        }
+        Ok(structured(result.report(store.as_ref()).map_err(mcp_err)?))
+    }
+
+    #[tool(
+        description = "Preview a branch merge with prompt conflicts, parent scores and targets. No scores are assigned to the candidate."
+    )]
+    async fn morph_merge_plan(
+        &self,
+        params: Parameters<MergePlanParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let (root, store) = self
+            .repo_store(p.workspace_path.as_deref())
+            .map_err(mcp_err)?;
+        let policy = morph_core::read_policy(&root.join(".morph")).map_err(mcp_err)?;
+        let plan = morph_core::prepare_merge(store.as_ref(), &p.branch, None, p.retire.as_deref())
+            .map_err(mcp_err)?
+            .with_directions(&policy.directions);
+        Ok(structured(plan.report(store.as_ref()).map_err(mcp_err)?))
+    }
+
+    #[tool(
+        description = "Read a page of complete session events. Pass next_offset as offset until it is null. Each event preserves all available content."
+    )]
+    async fn morph_session_events(
+        &self,
+        params: Parameters<SessionEventsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let (root, store) = self
+            .repo_store(p.workspace_path.as_deref())
+            .map_err(mcp_err)?;
+        let hash = resolve_rev(store.as_ref(), &p.run)?;
+        let store =
+            morph_core::FsStore::from_store_version(&root.join(".morph")).map_err(mcp_err)?;
+        let mut events = vec![];
+        let next = morph_core::interchange::events(
+            &store,
+            hash,
+            p.offset,
+            Some(p.limit.unwrap_or(32)),
+            |_, e| {
+                events.push(e);
+                Ok(())
+            },
+        )
+        .map_err(mcp_err)?;
+        let body =
+            serde_json::json!({"run":hash,"offset":p.offset,"events":events,"next_offset":next});
+        Ok(structured(body))
+    }
+
+    #[tool(
+        description = "List pending runs or locate the published commits containing a receipt. The run's base is not its destination."
+    )]
+    async fn morph_session_status(
+        &self,
+        params: Parameters<SessionStatusParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (root, store) = self
+            .repo_store(params.0.workspace_path.as_deref())
+            .map_err(mcp_err)?;
+        let run = params
+            .0
+            .run
+            .as_deref()
+            .map(|id| resolve_rev(store.as_ref(), id))
+            .transpose()?;
+        let body = morph_core::capture::session_status(store.as_ref(), &root.join(".morph"), run)
+            .map_err(mcp_err)?;
+        Ok(structured(body))
+    }
+
+    #[tool(
+        description = "List runs in local recording order, newest first. Use morph_show with each trace hash for the complete ordered events."
     )]
     async fn morph_run_list(
         &self,
         params: Parameters<WorkspaceOnlyParams>,
     ) -> Result<CallToolResult, McpError> {
-        let (_repo_root, store) = self
+        let (root, store) = self
             .repo_store(params.0.workspace_path.as_deref())
             .map_err(mcp_err)?;
-        let runs = store.list(morph_core::ObjectType::Run).map_err(mcp_err)?;
-        let entries: Vec<_> = runs
-            .iter()
-            .rev()
-            .map(|h| {
-                let h_str = h.to_string();
-                let mut entry = serde_json::json!({
-                    "hash": h_str,
-                    "short": short_hash_str(&h_str),
-                });
-                if let Ok(MorphObject::Run(r)) = store.get(h) {
-                    entry["agent_id"] = serde_json::Value::String(r.agent.id.clone());
-                    entry["agent_version"] = serde_json::Value::String(r.agent.version.clone());
-                    entry["model"] = serde_json::Value::String(r.environment.model.clone());
-                    entry["pipeline"] = serde_json::Value::String(r.pipeline.clone());
-                    if let Some(c) = &r.commit {
-                        entry["commit"] = serde_json::Value::String(c.clone());
-                    }
-                    entry["has_metrics"] = serde_json::Value::Bool(!r.metrics.is_empty());
-                    if !r.metrics.is_empty() {
-                        if let Ok(m) = serde_json::to_value(&r.metrics) {
-                            entry["metrics"] = m;
-                        }
-                    }
-                }
-                entry
-            })
-            .collect();
-        let body = serde_json::json!({ "runs": entries, "count": runs.len() });
+        let runs = morph_core::record::list_sessions(store.as_ref(), &root.join(".morph"))
+            .map_err(mcp_err)?;
+        let body = morph_core::record::session_list_json(store.as_ref(), &runs).map_err(mcp_err)?;
         Ok(CallToolResult::success(vec![json_text(body)]))
     }
 
@@ -1107,7 +1349,7 @@ impl MorphServer {
     }
 
     #[tool(
-        description = "Merge a branch into the current branch (requires behavioral dominance). When `retire` is set, an attributed `review` node is auto-injected into the merged pipeline; supply `retire_reason` to record why."
+        description = "Merge a Morph branch in the store without updating Git. For Git-backed merges use the CLI morph merge. When `retire` is set, an attributed `review` node is auto-injected into the merged pipeline; supply `retire_reason` to record why."
     )]
     async fn morph_merge(
         &self,
@@ -1130,11 +1372,18 @@ impl MorphServer {
             .as_deref()
             .map(|s| s.split(',').map(|r| r.trim().to_string()).collect());
         let morph_dir = repo_root.join(".morph");
-        let version = morph_core::read_repo_version(&morph_dir).map_err(mcp_err)?;
+        let version = env!("CARGO_PKG_VERSION");
         let mut plan =
             morph_core::prepare_merge(&store, &params.0.branch, suite.as_ref(), retired.as_deref())
-                .map_err(mcp_err)?;
+                .map_err(mcp_err)?
+                .with_directions(
+                    &morph_core::read_policy(&morph_dir)
+                        .map_err(mcp_err)?
+                        .directions,
+                );
         plan.retire_reason = params.0.retire_reason.clone();
+        plan.measurement = params.0.measurement;
+        let measured = !params.0.metrics.is_empty();
         let hash = morph_core::execute_merge(
             &store,
             &plan,
@@ -1143,12 +1392,21 @@ impl MorphServer {
             params.0.message,
             params.0.author,
             Some(&repo_root),
-            Some(&version),
+            Some(version),
         )
         .map_err(mcp_err)?;
-        Ok(CallToolResult::success(vec![Content::text(
-            hash.to_string(),
-        )]))
+        let certification = if measured {
+            Some(
+                morph_core::policy::certify_inline(store.as_ref(), &morph_dir, &hash)
+                    .map_err(mcp_err)?,
+            )
+        } else {
+            None
+        };
+        let mut result = CallToolResult::success(vec![Content::text(hash.to_string())]);
+        result.structured_content =
+            Some(serde_json::json!({"hash":hash,"certification":certification}));
+        Ok(result)
     }
 }
 
@@ -1257,6 +1515,10 @@ mod tests {
         let ws = dir.path().to_str().unwrap().to_string();
         let result = server
             .morph_record_session(Parameters(RecordSessionParams {
+                turn_id: None,
+                revision: None,
+                parameters: None,
+                session_id: None,
                 prompt: Some("What is 2+2?".into()),
                 response: Some("4".into()),
                 messages: None,
@@ -1282,6 +1544,10 @@ mod tests {
         let ws = dir.path().to_str().unwrap().to_string();
         let result = server
             .morph_record_session(Parameters(RecordSessionParams {
+                turn_id: None,
+                revision: None,
+                parameters: None,
+                session_id: None,
                 prompt: None,
                 response: None,
                 messages: Some(vec![
@@ -1339,6 +1605,297 @@ mod tests {
         } else {
             panic!("expected Run");
         }
+    }
+
+    #[tokio::test]
+    async fn harness_receipt_links_full_turn_and_commits_it_once() {
+        let (dir, server) = setup_repo();
+        let body = "λ\n".repeat(70000) + "last";
+        let request = serde_json::json!({"session_id":"job", "turn_id":"make", "messages":[
+            {"role":"user","content":body},{"role":"assistant","content":"ok"},
+            {"role":"tool_result","content":body,"metadata":{"call_id":"call"}}
+        ]});
+        let recorded = server
+            .morph_record_session(Parameters(serde_json::from_value(request.clone()).unwrap()))
+            .await
+            .unwrap();
+        let receipt = recorded.structured_content.expect("structured receipt");
+        assert_eq!(receipt["session_id"], "job");
+        assert_eq!(receipt["prompts"].as_array().unwrap().len(), 1);
+        let show = |hash: String| {
+            server.morph_show(Parameters(ShowParams {
+                hash,
+                workspace_path: None,
+            }))
+        };
+        let trace = show(receipt["trace"].as_str().unwrap().into())
+            .await
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_str(extract_text(&trace)).unwrap();
+        assert_eq!(doc["object"]["events"][2]["payload"]["text"], body);
+        let page = |offset| {
+            server.morph_session_events(Parameters(SessionEventsParams {
+                run: receipt["run"].as_str().unwrap().into(),
+                offset,
+                limit: Some(2),
+                workspace_path: None,
+            }))
+        };
+        let first = page(0).await.unwrap().structured_content.unwrap();
+        assert_eq!(first["next_offset"], 2);
+        let second = page(2).await.unwrap().structured_content.unwrap();
+        assert_eq!(second["events"][0]["payload"]["text"], body);
+        assert!(second["next_offset"].is_null());
+        let morph_dir = dir.path().join(".morph");
+        let commit = || {
+            server.morph_commit(Parameters(CommitParams {
+                message: "record work".into(),
+                ..Default::default()
+            }))
+        };
+        commit().await.unwrap();
+        let head = show("HEAD".into()).await.unwrap();
+        let doc: serde_json::Value = serde_json::from_str(extract_text(&head)).unwrap();
+        assert_eq!(doc["object"]["pipeline"], receipt["pipeline"]);
+        assert_eq!(doc["object"]["evidence_refs"][0], receipt["run"]);
+        let retry = server
+            .morph_record_session(Parameters(serde_json::from_value(request).unwrap()))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(retry["run"], receipt["run"]);
+        assert_eq!(retry["replayed"], true);
+        assert_eq!(retry["queued"], false);
+        assert!(morph_core::capture::read_pending_sessions(&morph_dir)
+            .unwrap()
+            .is_empty());
+        commit().await.unwrap();
+        let head = show("HEAD".into()).await.unwrap();
+        let doc: serde_json::Value = serde_json::from_str(extract_text(&head)).unwrap();
+        assert!(doc["object"]["evidence_refs"].is_null());
+    }
+
+    #[tokio::test]
+    async fn commit_can_select_one_of_two_pending_receipts() {
+        let (_dir, server) = setup_repo();
+        let mut runs = vec![];
+        for agent in ["one", "two"] {
+            let p = serde_json::json!({"session_id":agent,"turn_id":"t","prompt":"task","response":"done"});
+            let receipt = server
+                .morph_record_session(Parameters(serde_json::from_value(p).unwrap()))
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap();
+            runs.push(receipt["run"].as_str().unwrap().to_owned());
+        }
+        let result = server
+            .morph_commit(Parameters(CommitParams {
+                message: "two".into(),
+                sessions: Some(vec![runs[1].clone()]),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let hash = extract_text(&result).lines().next().unwrap();
+        let status = |run| {
+            server.morph_session_status(Parameters(SessionStatusParams {
+                workspace_path: None,
+                run,
+            }))
+        };
+        let state = status(Some(runs[1].clone()))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(state["commits"][0]["hash"], hash);
+        assert_eq!(state["queued"], false);
+        let queue = status(None).await.unwrap().structured_content.unwrap();
+        assert_eq!(queue["pending"].as_array().unwrap().len(), 1);
+        assert_eq!(queue["pending"][0]["run"], runs[0]);
+    }
+
+    #[tokio::test]
+    async fn harness_can_reconcile_and_preview_named_sources() {
+        let (_dir, server) = setup_repo();
+        let put = |s: &str| {
+            server.morph_prompt_write(Parameters(WritePromptsParams {
+                workspace_path: None,
+                prompts: s
+                    .chars()
+                    .map(|c| PromptInput {
+                        name: c.to_string(),
+                        text: c.to_string(),
+                    })
+                    .collect(),
+            }))
+        };
+        let mut hashes = vec![];
+        for s in ["ab", "acb", "abd"] {
+            let result = put(s).await.unwrap().structured_content.unwrap();
+            hashes.push(result["pipeline"].as_str().unwrap().to_owned());
+        }
+        let result = server
+            .morph_prompt_merge(Parameters(MergePromptsParams {
+                base: hashes[0].clone(),
+                ours: hashes[1].clone(),
+                theirs: hashes[2].clone(),
+                workspace_path: None,
+            }))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(result["clean"], true);
+        assert_eq!(result["prompts"][1]["name"], "c");
+        assert_eq!(result["prompts"][3]["name"], "d");
+        server
+            .morph_commit(Parameters(CommitParams {
+                message: "named source".into(),
+                pipeline: result["pipeline"].as_str().map(str::to_owned),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        server
+            .morph_branch(Parameters(BranchParams {
+                name: "topic".into(),
+                workspace_path: None,
+            }))
+            .await
+            .unwrap();
+        let plan = server
+            .morph_merge_plan(Parameters(MergePlanParams {
+                branch: "topic".into(),
+                retire: None,
+                workspace_path: None,
+            }))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(plan["prompts"], result);
+        let shown = server
+            .morph_prompt_show(Parameters(PromptShowParams::default()))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(shown["prompts"][1]["name"], "c");
+        assert_eq!(shown["prompts"][3]["text"], "d");
+        let diff = server
+            .morph_prompt_diff(Parameters(PromptDiffParams {
+                from: Some(hashes[0].clone()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(diff["changed"], true);
+        assert_eq!(diff["to"], shown["prompts"]);
+        assert_eq!(diff["changes"][0]["kind"], "added");
+        assert_eq!(diff["changes"][0]["name"], "c");
+    }
+
+    #[tokio::test]
+    async fn git_staged_records_the_actual_index_and_preserves_other_turns() {
+        let (dir, server) = setup_repo();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output);
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "local test"]);
+        git(&["config", "user.email", "test@example.org"]);
+        let record = |text: &str| {
+            server.morph_record_session(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "prompt":text, "response":"ok", "session_id":"test", "turn_id":text
+                }))
+                .unwrap(),
+            ))
+        };
+        let a = record("selected")
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        let b = record("independent")
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        std::fs::write(root.join("mine"), "first").unwrap();
+        std::fs::write(root.join("other"), "unstaged").unwrap();
+        server
+            .morph_stage(Parameters(StageParams {
+                workspace_path: None,
+                paths: Some(vec!["other".into()]),
+            }))
+            .await
+            .unwrap();
+        server
+            .morph_git_stage(Parameters(StageParams {
+                workspace_path: None,
+                paths: Some(vec!["mine".into()]),
+            }))
+            .await
+            .unwrap();
+        std::fs::write(root.join("mine"), "unstaged change").unwrap();
+        let commit = |id: &serde_json::Value| {
+            server.morph_commit(Parameters(serde_json::from_value(serde_json::json!({
+            "git_staged":true,"message":"via MCP", "sessions":[id],
+            "metrics":{"checks":4}, "measurement":{"protocol":"build","fixtures":"four","environment":"ci","units":{"checks":"tests"}}
+        })).unwrap()))
+        };
+        assert!(commit(&a["trace"]).await.is_err());
+        assert!(git(&["branch", "--list"]).is_empty());
+        let receipt = commit(&a["run"]).await.unwrap().structured_content.unwrap();
+        assert_eq!(git(&["show", "HEAD:mine"]), "first");
+        assert!(morph_core::read_index(&root.join(".morph"))
+            .unwrap()
+            .entries
+            .contains_key("other"));
+        assert_eq!(git(&["ls-tree", "--name-only", "HEAD"]), "mine");
+        assert_eq!(receipt["git_origin_sha"], git(&["rev-parse", "HEAD"]));
+        assert_eq!(receipt["certification"]["passed"], true);
+        assert_eq!(receipt["sessions"], serde_json::json!([a["run"]]));
+        let store = morph_core::open_store(&root.join(".morph")).unwrap();
+        let h = morph_core::resolve_head(&store).unwrap().unwrap();
+        assert_eq!(h.to_string(), receipt["hash"]);
+        let MorphObject::Commit(c) = store.get(&h).unwrap() else {
+            panic!()
+        };
+        assert_eq!(c.morph_origin.as_deref(), Some("mcp"));
+        assert_eq!(c.pipeline, a["pipeline"]);
+        assert_eq!(
+            c.eval_contract.evidence.unwrap().scores["checks"]
+                .unit
+                .as_deref(),
+            Some("tests")
+        );
+        assert_eq!(
+            morph_core::capture::read_pending_sessions(&root.join(".morph")).unwrap()[0]
+                .to_string(),
+            b["run"]
+        );
+        assert_eq!(
+            morph_core::sync_to_head(&store, root, None)
+                .unwrap()
+                .created,
+            0
+        );
+        assert_eq!(morph_core::resolve_head(&store).unwrap(), Some(h));
+        assert!(commit(&a["run"]).await.is_err());
     }
 
     #[tokio::test]
@@ -1430,6 +1987,10 @@ mod tests {
         let ws = dir.path().to_str().unwrap().to_string();
         server
             .morph_record_session(Parameters(RecordSessionParams {
+                turn_id: None,
+                revision: None,
+                parameters: None,
+                session_id: None,
                 prompt: Some("test".into()),
                 response: Some("response".into()),
                 messages: None,
@@ -1483,6 +2044,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn commit_from_eval_run_and_recertify_using_structured_evidence() {
+        let (dir, server) = setup_repo();
+        let store = morph_core::open_store(&dir.path().join(".morph")).unwrap();
+        let scores = std::collections::BTreeMap::from([
+            ("pass_rate".to_owned(), 1.),
+            ("tests_total".to_owned(), 15.),
+        ]);
+        let run =
+            morph_core::record::record_eval_run(store.as_ref(), &scores, "cargo", None, None, None)
+                .unwrap();
+        let spec = serde_json::json!({"protocol":"cases@v2","fixtures":"f1","environment":"linux","units":{"pass_rate":"ratio","tests_total":"tests"}});
+        let request = serde_json::json!({"message":"result","from_run":run,"measurement":spec});
+        let result = server
+            .morph_commit(Parameters(serde_json::from_value(request).unwrap()))
+            .await
+            .unwrap();
+        let receipt = result.structured_content.unwrap();
+        assert_eq!(receipt["certification"]["passed"], true);
+        let audit = server
+            .morph_comparison(Parameters(EvidenceParams::default()))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        let rate = &audit["scores"]["pass_rate"];
+        assert_eq!(rate["source"]["run"], run.to_string());
+        assert_eq!(rate["source"]["runner"], "cargo");
+        assert_eq!(rate["denominator"], 15);
+        let request = serde_json::json!({"commit":receipt["hash"],"measurement":spec,"runner":"second","metrics":{"tests_total":12}});
+        let cert = server
+            .morph_certify(Parameters(serde_json::from_value(request).unwrap()))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(cert["metrics_provided"]["tests_total"], 12.);
+        let audit = server
+            .morph_comparison(Parameters(EvidenceParams::default()))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(audit["scores"]["tests_total"]["source"]["runner"], "second");
+        let gate = server
+            .morph_gate(Parameters(EvidenceParams::default()))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(gate["passed"], true);
+    }
+
+    #[tokio::test]
     async fn commit_with_metrics() {
         let (dir, server) = setup_repo();
         let ws = dir.path().to_str().unwrap().to_string();
@@ -1517,6 +2131,10 @@ mod tests {
         std::fs::write(dir.path().join("code.txt"), "fn main() {}").unwrap();
         server
             .morph_record_session(Parameters(RecordSessionParams {
+                turn_id: None,
+                revision: None,
+                parameters: None,
+                session_id: None,
                 prompt: Some("Build it".into()),
                 response: Some("Built".into()),
                 messages: None,
@@ -2485,6 +3103,7 @@ mod tests {
             .morph_merge(Parameters(MergeParams {
                 branch: "feature".into(),
                 message: "retired merge via mcp".into(),
+                measurement: None,
                 pipeline: pipeline_hash.clone(),
                 metrics: merged_metrics,
                 eval_suite: None,
@@ -2585,10 +3204,13 @@ mod tests {
             .morph_commit(Parameters(CommitParams {
                 workspace_path: Some(ws.clone()),
                 message: "first commit".into(),
+                git_staged: false,
                 metrics: None,
                 pipeline: None,
                 eval_suite: None,
                 from_run: None,
+                sessions: None,
+                measurement: None,
                 allow_empty_metrics: Some(true),
                 new_cases: None,
                 author: None,
@@ -2642,6 +3264,10 @@ mod tests {
         // shape, then list.
         server
             .morph_record_session(Parameters(RecordSessionParams {
+                turn_id: None,
+                revision: None,
+                parameters: None,
+                session_id: None,
                 prompt: Some("ping".into()),
                 response: Some("pong".into()),
                 messages: None,
@@ -2716,6 +3342,7 @@ mod tests {
         let ws = dir.path().to_str().unwrap().to_string();
         let result = server
             .morph_reference_sync(Parameters(params::ReferenceSyncParams {
+                bindings: None,
                 backfill: None,
                 workspace_path: Some(ws),
             }))

@@ -1,0 +1,128 @@
+# Both indexes can be in use. Show what Git will commit even if the
+# working file has changed or been restored since git add.
+- name: harness_status_identifies_staged_and_unstaged_versions
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        def status():
+            return json.loads(m('status','--json'))
+        f=pathlib.Path('ready')
+        f.write_text('base')
+        m('commit','-m','initial')
+        f.write_text('changed')
+        subprocess.check_call(['git','add','--',str(f)])
+        state=status()
+        assert state['staging']['paths']==[]
+        assert state['git']['staged']==[{'path':'ready','status':'modified'}]
+        assert not state['git']['unstaged'] and not state['git']['clean']
+        text=m('status')
+        assert b'Changes to be committed' in text and b'Changes not staged' not in text,text
+        f.write_text('base')
+        pathlib.Path('two\nlines').write_text('new')
+        state=status()
+        assert state['git']['unstaged']==[{'path':'ready','status':'modified'}]
+        assert state['git']['untracked'][0]['path']=='two\nlines'
+        assert state['git']['branch']=='main' and state['git']['head']==state['head']['git_origin_sha']
+        assert state['head']['pipeline']==json.loads(m('show','HEAD'))['pipeline']
+        text=m('status')
+        assert text.count(b'ready')==2 and b'two\\nlines' in text,text
+        m('commit','-m','use index','--staged','--no-auto-run')
+        state=status()
+        assert not state['git']['staged'] and state['git']['unstaged'][0]['path']=='ready'
+        assert subprocess.check_output(['git','show','HEAD:ready'])==b'changed'
+        PY
+
+- name: harness_status_reports_unresolved_git_merge_in_json
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        def commit(line):
+            pathlib.Path('shared\tname\nwith newline').write_text(line+'\n')
+            m('commit','-m',line)
+        commit('base')
+        m('branch','other')
+        m('checkout','other')
+        commit('topic')
+        m('checkout','main')
+        commit('ours')
+        assert subprocess.run(['morph','merge','other'],capture_output=True).returncode
+        state=json.loads(m('status','--json'))
+        assert state['merge']['in_progress'] and state['merge']['unmerged_paths']==['shared\tname\nwith newline'],state
+        assert state['git']['unmerged'][0]['path']=='shared\tname\nwith newline'
+        m('merge','--abort')
+        state=json.loads(m('status','--json'))
+        assert not state['merge']['in_progress'] and state['git']['clean']
+        PY
+
+- name: harness_status_json_receipt_separates_process_exit_from_parsed_scores
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        for code in (0,2):
+            script='print("test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"); raise SystemExit('+str(code)+')'
+            p=subprocess.run(['morph','eval','run','--runner','cargo','--json','--','python3','-c',script],capture_output=True)
+            assert p.returncode==code,p
+            r=json.loads(p.stdout)
+            assert r['success']==(code==0) and r['exit_code']==code
+            assert r['metrics']['tests_passed']==7
+            obj=json.loads(subprocess.check_output(['morph','show',r['run']]))
+            assert obj['trace']==r['trace'] and obj['metrics']==r['metrics']
+        PY
+
+- name: harness_status_prompt_only_checkpoint_retains_unselected_receipts
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        def record(p):
+            return json.loads(m('session','record','--prompt',p,'--response','ok','--json'))['run']
+        keep, select = record("first"), record("second")
+        m('commit','--staged','--session',select,'--no-auto-run','-m','second')
+        state=json.loads(m('status','--json'))
+        assert state['git']['clean'] and state['agent_sessions']['pending']==[keep],state
+        text=m('status')
+        assert b'Agent sessions: 1 pending' in text and b'nothing to commit' not in text,text
+        m('commit','--staged','--session',keep,'--no-auto-run','-m','first')
+        assert b'nothing to commit' in m('status')
+        PY
+
+- name: harness_status_stage_all_failure_keeps_pending_receipts
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        r=json.loads(m('session','record','--prompt','test','--response','ok','--json'))
+        subprocess.check_call(['git','init','-q','empty-repository'])
+        p=subprocess.run(['morph','commit','--no-auto-run','-m','fail'],capture_output=True)
+        assert p.returncode and b'git add failed' in p.stderr,p
+        assert subprocess.run(['git','rev-parse','--verify','HEAD'],capture_output=True).returncode
+        assert json.loads(m('session','status',r['run'],'--json'))['queued']
+        m('commit','--staged','--session',r['run'],'--no-auto-run','-m','prompt only')
+        assert not json.loads(m('session','status',r['run'],'--json'))['queued']
+        PY
+
+- name: harness_status_head_and_log_link_the_same_prompts_and_events
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, subprocess
+        def m(*args):
+            return json.loads(subprocess.check_output(['morph',*args,'--json']))
+        r=m('session','record','--prompt','source','--response','result')
+        c=m('commit','--staged','--session',r['run'],'--no-auto-run','-m','checkpoint')
+        for h in [m('head'),m('log','-n','1')['commits'][0],m('status')['head']]:
+            assert h['hash']==c['hash'] and h['git_origin_sha']==c['git_origin_sha'],h
+            assert h['pipeline']==r['pipeline'] and h['evidence_refs']==[r['run'],r['trace']],h
+            assert h['parents']==[] and h['morph_origin']=='cli'
+        PY

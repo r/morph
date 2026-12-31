@@ -1,72 +1,32 @@
 # Morph Theory
 
-**The Algebraic Foundations of a Distributed Version Control System for Transformation Pipelines**
+**Versioning prompts and reasoning about recorded runs**
 
 ---
 
 ## 1. Purpose of This Document
 
-This document defines the mathematical model of Morph.
+Morph records prompt history alongside Git commits. This document gives the model and the assumptions behind its comparisons. See [the specification](v0-spec.md) for the storage format and [the paper](morph-paper.tex) for the proofs.
 
-It explains:
+## 2. Prompt identity
 
-- What Morph versions
-- How Morph generalizes Git
-- How effectful, probabilistic transformations can be version-controlled
-- The algebra underlying pipelines, commits, runs, evaluation, and merges
-- The axioms required for the system to be coherent
+Git records file trees. A harness can generate several different trees from the same instruction. A reviewer may also care about a change to the instruction that produced **no** change to the tree.
 
-This is not an implementation document.
-See `v0-spec.md` for concrete system design.
+For an observed text prompt \(p\) let \(h(p)\) be the hash of the canonical prompt blob containing its body. A recording with prompts \(p_1,\dots,p_k\) supplies the ordered list
+\[
+  L = (h(p_1),\ldots,h(p_k)).
+\]
+The list retains repeats. Whitespace counts. Time, tool results and the assistant's reply belong to a particular execution. Changing only the reply preserves \(L\) and can change both the trace and run hashes.
 
----
+## 3. What capture can establish
 
-## 2. The Problem Morph Solves
+Let \(\omega\) denote an execution and \(\pi_a(\omega)\) the ordered supported events exposed to recorder \(a\) after the producer's access controls and redactions. For a successful capture and retained objects the goal is
+\[
+ \operatorname{read}(\operatorname{store}(\pi_a(\omega)))=\pi_a(\omega).
+\]
+Equality here concerns the event data, including complete text and structured tool payloads. Many executions can produce the same observations. Neither the prompts nor the observed trace uniquely specify the execution. Unexposed model inputs, private reasoning and data already clipped upstream cannot be reconstructed.
 
-Git versions deterministic source code by tracking file trees.
-
-Modern AI-centric development workflows do not behave like deterministic text editing. They often:
-
-- Transform structured document state (codebases, datasets, trees, artifacts)
-- Use effectful operators (LLM calls, retrieval, tools, compilers, test runners)
-- Produce probabilistic outputs
-- Depend on model versions and runtime environments
-- Are authored by humans and agents together
-
-Git assumes:
-
-- Identity is byte equality
-- Reproducibility means identical output bytes
-- Merge is syntactic reconciliation
-
-In transformation-heavy systems, those assumptions break.
-
-Morph generalizes version control to:
-
-> Effectful, probabilistic transformations over structured state, with explicit evaluation-defined behavioral claims.
-
----
-
-## 3. Core Intuition
-
-In Git:
-
-- Files are versioned.
-- A commit freezes a file tree snapshot.
-
-In Morph:
-
-- Pipelines are versioned.
-- A commit freezes a pipeline plus a behavioral contract it is certified to satisfy.
-
-A Morph commit represents:
-
-> A stabilized transformation pipeline together with a declared evaluation contract and a certificate of achieved behavior, backed by immutable execution evidence.
-
-This is the key shift:
-
-- **Git** tracks *what the files are*.
-- **Morph** tracks *what the transformation does*, under declared evaluation and environment constraints.
+A commit links source, observed runs and the resulting tree. A separate evaluation may measure behavior in a declared environment.
 
 ---
 
@@ -84,9 +44,9 @@ Morph's core objects are content-addressed and immutable:
 | **Tree** | Structured document tree (like a filesystem tree) |
 | **Pipeline** | A transformation graph (DAG) of operators |
 | **Run** | One execution instance of a Pipeline |
-| **Trace** | Detailed execution record (often a DAG of events) |
+| **Trace** | Ordered event sequence with optional links |
 | **EvalSuite** | An evaluation contract (metrics + certification rule + fixtures) |
-| **Commit** | A certified behavioral identity (Pipeline + contract + certificate + evidence refs) |
+| **Commit** | Tree, pipeline, contract, parents and available evidence |
 | **Annotation** | Immutable metadata attached to any object by hash reference |
 
 Everything can be distributed and verified by hash. No central authority is required.
@@ -137,17 +97,14 @@ Environment is recorded because reproducibility is defined relative to it.
 
 ---
 
-## 5.3 Actors
+### 5.3 Actors
 
-Every worker --- human, agent, or a human and agent working together --- is an *Actor*:
-
+Let the actor space be
 \[
-\text{Actor} = (\text{id},\; \text{type} \in \{\texttt{human}, \texttt{agent}\},\; \text{env\_config} \cup \{\bot\})
+ \mathcal A = \mathrm{ID}\times\{\mathrm{human},\mathrm{agent}\}
+                 \times(\mathrm{EnvConfig}\cup\{\bot\}).
 \]
-
-where `env_config` records the model, sampling settings, toolchain, and runner for agent actors, and is ⊥ for humans. The model does not otherwise distinguish between human and agent workers. A human on a laptop, an agent in a CI environment, and a human+agent pair in a Cursor session are all just Actors with different types and environment configurations.
-
-Two agents working simultaneously in different environments is exactly the same situation as two humans working on two laptops. Both check out the tree, both work independently, both commit and push. That is the standard distributed version control problem, and Morph inherits the standard DVCS solution for it.
+Here \(\bot\) means unspecified. A cooperative node can name a set of actors, for example the agent proposing an edit and the person revising it.
 
 ---
 
@@ -155,14 +112,11 @@ Two agents working simultaneously in different environments is exactly the same 
 
 A Morph pipeline is a workflow that transforms state.
 
-Crucially:
-
-> A Morph pipeline is not "prompt-only."
-> It is a transformation DAG whose nodes may include prompts, tool calls, retrieval, deterministic transforms, and review decisions (human or agent acceptance/modification).
+A captured prompt sequence gives one simple pipeline. Explicit pipelines can also contain tools, retrieval, deterministic transformations and review decisions.
 
 ### 6.1 Pipeline Type
 
-A pipeline takes a workspace state and produces a new one, plus a full record of everything that happened along the way:
+A pipeline takes a workspace state and produces a new one, with observable effects
 
 \[
 P : S \to F(S)
@@ -242,7 +196,7 @@ The standard monad laws imply:
 - **Associativity**: pipelines compose without parentheses changing meaning
 - **Identity**: there is a no-op pipeline (do nothing)
 
-This is what makes "pipeline chaining" algebraically stable, and it is the mathematical reason DAG scheduling and refactoring preserve meaning.
+These laws permit regrouping sequential steps in the same order. Reordering I/O or sharing mutable state requires separate justification.
 
 ---
 
@@ -282,19 +236,7 @@ To run two effectful computations independently and combine results, require a n
 \mathrm{zip}_{A,B} : F(A) \times F(B) \to F(A \times B)
 \]
 
-Engineer equivalents:
-
-- `Promise.all`
-- "Product distribution" (independent sampling)
-- "Pair outputs and concatenate traces"
-
-This structure is satisfied by many practical effect models, including:
-
-- Distributions (with independence)
-- Traced IO (with trace combination)
-- Applicative effects
-
-It is the mathematical hook that turns parallel DAG execution into a lawful algebra rather than an implementation accident.
+Choose how to pair samples, propagate failures and combine observations. Independent sampling gives a product distribution. Traces may need branch IDs and a declared ordering rule. The monad laws alone give no guarantee that swapping branches preserves effects.
 
 ### 8.3 Parallel Composition of Pipelines
 
@@ -329,7 +271,11 @@ Then fork both branches from the same state:
 (P \otimes Q) \circ \Delta : S \to F(S \times S)
 \]
 
-An explicit **join** \(J : (S \times S) \to F(S)\) then reconciles the two results. The paper writes the full branch combinator as \(J \circ (P \otimes Q) \circ \Delta\) (same structure as `Promise.all` followed by a merge step). This mirrors real systems: branches generate candidates; a join selects or merges them.
+For an effectful join \(J:S\times S\to F(S)\), the whole computation is
+\[
+  s \longmapsto \mathrm{bind}(\mathrm{zip}(P(s),Q(s)), J).
+\]
+Both branches read the same snapshot. The join selects or reconciles their results.
 
 ### 8.4 Multiple Actors, Concurrent Work
 
@@ -341,19 +287,13 @@ The interesting cases are within a single session, where multiple actors contrib
 - **Parallel candidates:** Two actors generate independent candidate patches from the same starting state. A review node picks or merges them. This is the branch composition above.
 - **Human + agent on one node:** A human accepts and edits an agent's diff. This is a review node with attribution `{agent, human}`. No special case needed.
 
-**Certification is holistic.** The certificate vector \( \mathrm{cert}_T(P, E, s_0) \in V_T \) is a property of the composed pipeline as a whole. There is no natural decomposition:
-
-\[
-\mathrm{cert}_T(P, E, s_0) = \bigoplus_{a \in \mathcal{A}} \mathrm{cert}_T(P|_a, E, s_0)
-\]
-
-because the behavioral contribution of agent \( a \)'s nodes generally depends on the context provided by other agents' nodes. Morph records who touched which nodes (via \( \alpha \)), but cannot automatically decompose blame to individual actors. Credit decomposition remains an open problem.
+A score describes the composed result on a given evaluation. Attribution identifies contributors. It supplies no general rule for assigning each contributor a fraction of that score.
 
 **Distributed vs. cooperative multi-agent work.** The framework distinguishes two patterns:
 
 | Pattern | Description | Theory treatment |
 |---|---|---|
-| **Distributed** | Agents on separate branches, each independently certified | Merge-as-dominance (§13) ensures no regression. Identical to two humans on two branches. |
+| **Distributed** | Agents on separate branches, each independently certified | §13 compares the retained scores when measurements exist. |
 | **Cooperative** | Multiple agents contribute to a single pipeline | \( P \otimes Q \) with join models orchestrated parallelism. Attribution records provenance; certification evaluates the composed result. |
 
 Real-time concurrent edits to shared state (CRDT-style coordination) live below the VCS layer. Agents coordinate however they coordinate, produce a result, and that result is committed and certified by Morph.
@@ -376,15 +316,7 @@ Conceptually, if \( P_E : S \to F(S) \), a run is a realized outcome (a "sample"
 
 ### 9.2 Trace
 
-A run produces a **Trace**:
-
-- Tool calls
-- Model calls
-- Intermediate states
-- Timing/costs
-- Branching structure (often a DAG)
-
-A trace is immutable and addressable by event IDs, enabling fine-grained annotation.
+A trace is an ordered sequence of events. Sequence numbers describe the observed order. Event IDs, call IDs and parent links can express further relationships. The sequence can include user prompts, replies, tool arguments and results, edits, failures and timing. Recording two events in succession says nothing by itself about causality.
 
 ### 9.3 Artifacts
 
@@ -512,134 +444,51 @@ Morph does not force one statistical method, but the suite must specify it so ce
 
 ---
 
-## 11. Contracts, Certificates, and Behavioral Order
+## 11. Contracts, certificates and behavioral order
 
-### 11.1 Contract Satisfaction
+Fix a suite \(T\), fixture versions, environment constraints, initial conditions and sampling procedure. For a **fixed** collection of observations \(r\) of pipeline \(P\), let \(v_T(r)\) be its recorded score vector. A certification rule can accept or reject those observations.
 
-Write:
-
+For comparable, complete records use the product of metric orders
 \[
-P \models_{E, s_0} T
+  V_T=\prod_{m\in T}V_m,\qquad
+  x\leq_T y\ \Longleftrightarrow\ \forall m\in T,\;x_m\leq_m y_m .
 \]
-
-to mean: running `P` (under stated environment constraints and initial state distribution) produces observations that satisfy `T`'s certification rules.
-
-In practice:
-
-1. Execute evaluation runs (possibly multiple samples)
-2. Compute metric samples
-3. Apply certification rule
-4. Store evidence and certificate
-
-### 11.2 Certificate Vector
-
-For a suite `T`, define a certificate space:
-
+Then
 \[
-V_T = \prod_{m \in T} V_m
+ (P,r)\preceq_T(Q,s)\ \Longleftrightarrow\ v_T(r)\leq_T v_T(s).
 \]
+This is a preorder. Reflexivity and transitivity follow coordinate by coordinate. Different records may tie, and a gain in accuracy combined with a loss in speed can make two records incomparable. Resampling the middle term of a chain would invalidate the transitivity argument. Statistical significance requires a separate analysis.
 
-with componentwise ordering:
+The fixed domain matters as much as the fixed samples. For three metrics to maximize, take \(x=(2,\bot,1)\), \(y=(2,3,\bot)\), \(z=(\bot,3,0)\), with \(\bot\) meaning unmeasured. Comparing only on shared keys admits \(x\) to \(y\) and \(y\) to \(z\), yet the last coordinate decreases from \(x\) to \(z\). The incoming-branch check therefore provides no transitive improvement guarantee.
 
+## 12. Commits
+
+A commit records a tree hash, pipeline hash, evaluation suite, parents, environment constraints, observed metrics, evidence references and authorship. The Git workflow derives the default pipeline from attached prompt references in order and can use an identity pipeline when no prompts are available. An explicit pipeline takes precedence. A named snapshot can carry forward through file-only commits. Its ordered entries pair a stable author-supplied name with a text hash. The author can change the text without losing that name. The execution record retains the instructions actually observed.
+
+Observed metrics may be partial or empty. A later certification can supply effective metrics without changing the original commit. A comparison records the source of each score, including any run or certification identifier. Later certifications of a parent cannot change a saved comparison.
+
+## 13. Merge requirements
+
+Let \(M_i\) be the keys measured on parent \(i\) with scores \(v_i\). A shared key must have comparable units, direction, fixtures, environment and aggregation. If a pass rate changes denominator, remeasure the parents on common fixtures or use separate keys. Morph checks the recorded protocol, unit, denominator, environment, fixtures, aggregation and direction. It relies on the evaluator for honest identifiers. Legacy values with missing context can satisfy a numeric check and remain `unverified`.
+
+Remove explicitly retired keys \(D\) and put \(M=(M_1\cup M_2)\setminus D\). The reference on each surviving coordinate is
 \[
-x \leq_T y \iff \forall m,\; x_m \leq_m y_m
+ b_m=\max_{\leq_m}\{(v_i)_m:i\in\{1,2\},\,m\in M_i\}.
 \]
+A missing parent value contributes nothing. For accuracy to maximize and latency in milliseconds to minimize, parents \((0.95,200)\) and \((0.90,100)\) yield \((0.95,100)\). Neither parent reached that target. A feasible solution may not exist.
 
-A certification procedure yields:
-
+For a recorded candidate \(w\) covering \(M\), put \(I_i=M_i\cap M\). Then
 \[
-\mathrm{cert}_T(P, E, s_0) \in V_T
+ w\geq_M b\ \Longleftrightarrow\
+ \forall i,\quad w|_{I_i}\geq_{I_i}v_i|_{I_i}.
 \]
+On each coordinate, bounding the maximum is equivalent to bounding every contributing score. This proves the statement for projections of the **same** candidate measurement. A missing candidate score leaves the check incomplete. An empty set of retained metrics gives a vacuous check.
 
-Certificates are what commits store.
+`morph merge --metrics` checks supplied scores in the Git workflow. Without scores, the optional branch gate compares incoming and current branches. A claim about the merged result requires measurements of that result. An ordinary Git merge can carry no metrics.
 
-### 11.3 Behavioral Preorder (Dominance)
+The commit records the tips and the measured revisions used. The incoming search excludes the common base. A score found on an older revision can be stale. Use [the measurement guide](MEASUREMENTS.md) to interpret that distinction. A new certification of the merged candidate uses one observation against those saved parent scores.
 
-Define dominance:
-
-\[
-P \preceq_{E, s_0, T} Q \quad\text{iff}\quad \mathrm{cert}_T(P, E, s_0) \leq_T \mathrm{cert}_T(Q, E, s_0)
-\]
-
-This is a preorder (reflexive, transitive). It matches engineering reality: you compare certified claims, not unknowable "true" behaviors.
-
----
-
-## 12. Commits as Behavioral Identities
-
-A Morph commit freezes:
-
-- A **File tree hash** — the root hash of the working directory tree at commit time (same role as Git's tree object in a commit)
-- A **Pipeline ID** (hash of the pipeline DAG + referenced blobs/trees)
-- An **EvalSuite** (contract ID)
-- A **certificate vector** \( v \in V_T \) (the `observed_metrics`)
-- **Parent commit hashes** (forming the Merkle DAG)
-- **Environment constraints** — the environment in which the scores were captured
-- **Evidence refs** — hashes of supporting Run and Trace objects
-- **Author and timestamp**
-
-Conceptually:
-
-\[
-\mathrm{Commit} = (\mathrm{tree\_hash},\; \mathrm{pipeline\_id},\; T,\; v,\; \mathrm{parents},\; \mathrm{env\_constraints},\; \mathrm{evidence\_refs})
-\]
-
-A Morph commit is both a file snapshot (like Git) AND a behavioral certificate. The pipeline and eval contract default to the identity pipeline and empty suite when unspecified. A commit mirrored from Git has exactly that shape: the file snapshot of the Git commit, with no behavioral claim until evidence is attached.
-
-Commits are claims. Runs are receipts. History is immutable and verifiable.
-
----
-
-## 13. Merge as Join of Behavioral Requirements
-
-Git merge reconciles text. Morph merge reconciles behavioral requirements.
-
-### 13.1 Union of Contracts
-
-If parents have suites \( T_1 \) and \( T_2 \), the merge suite is:
-
-\[
-T = T_1 \uplus T_2
-\]
-
-(disjoint union by metric ID, not by name)
-
-This ensures metric definitions cannot silently collide.
-
-### 13.2 Join of Certificates
-
-Embed each parent certificate into \( V_T \), then define:
-
-\[
-v_{\mathrm{req}} = \mathrm{embed}(v_1) \sqcup \mathrm{embed}(v_2)
-\]
-
-where \( \sqcup \) is the componentwise least upper bound (e.g., max under each metric's order).
-
-This is where the word *join* is mathematically correct: it lives in certificate space.
-
-### 13.3 Merge Validity
-
-A merge candidate pipeline `R` is valid if it can be certified to dominate the joined requirement:
-
-\[
-\mathrm{cert}_T(R, E, s_0) \geq_T v_{\mathrm{req}}
-\]
-
-If no such `R` exists (or can't be found/certified), merge fails.
-
-### 13.4 Metric Retirement
-
-The merge record compares against the parent suites. That works when the parent metrics still make sense. But sometimes a branch changes what the pipeline fundamentally does --- switching retrieval strategy, replacing a model, restructuring the task entirely. The old metrics may no longer be the right thing to measure.
-
-Morph handles this with *metric retirement*. A commit can declare that one or more metrics from a parent's evaluation suite no longer apply, with a stated reason. A retired set \( D \subseteq T_1 \uplus T_2 \) is removed from the merge suite before recording the reference scores:
-
-\[
-T = (T_1 \uplus T_2) \setminus D, \quad
-v_{\mathrm{ref}} = \mathrm{embed}(v_1) \sqcup \mathrm{embed}(v_2) \text{ projected onto } T.
-\]
-
-The retirement is explicit and attributed: any merge that retires metrics must include a review node. The review actor --- human, agent, or both --- is recorded as the one who made the call. The merge record still shows improvement on every metric that survived. Morph does not prevent someone from retiring every metric --- that is a policy decision, not a recording one. What it does is make every retirement visible, attributed, and permanent in the object graph.
+Metric retirement removes a requirement from this comparison. The record carries retired names, author and any supplied reason. Morph can add a review node to a structured pipeline that lacks one. It can also reuse a pre-existing review node unchanged, so the node alone cannot prove who approved a retirement.
 
 ---
 
@@ -669,7 +518,7 @@ Commit space contains stabilized objects:
 
 - Content-addressed pipelines
 - Evaluation suites
-- Certified commits
+- Commits with optional certifications
 - Immutable evidence graphs
 
 Work can be "rolled up" by creating new commits that reference prior objects; nothing is rewritten.
@@ -715,7 +564,7 @@ The runner is recorded by immutable identifiers as much as possible (container d
 It produces a **Run** object:
 
 - Output state \( s_1 \) (including produced artifact tree \( D_1 \))
-- Trace DAG
+- Ordered trace with available event links
 - Raw tool/model receipts
 - Optional intermediate artifacts
 
@@ -746,7 +595,7 @@ In math terms, it realizes an element of \( \mathrm{Eval}_{T,E}(s) \in F(\mathrm
 
 No.
 
-Morph requires that merges be justified by *some* evaluation contract(s). Those contracts can be:
+A project can require evaluation before merging. Its contract can use any of the following.
 
 - The project's existing CI test suite
 - Manually written acceptance tests
@@ -758,9 +607,7 @@ Morph requires that merges be justified by *some* evaluation contract(s). Those 
 
 Agents may add or improve tests, but Morph does not assume they do.
 
-Morph's key requirement is:
-
-> If you claim "this is a safe merge," you must point to a contract and evidence that certifies it.
+To justify a claim about a merge, cite the relevant contract and the recorded measurements.
 
 ---
 
@@ -789,51 +636,16 @@ Provenance records references to the source run/trace/event that produced the pi
 
 ---
 
-## 18. Axioms of Morph
+## 18. Assumptions for an audit
 
-Morph rests on a small set of axioms. These are not philosophical claims. They are the design constraints the rest of the system depends on. Violate any of them in an implementation and something breaks.
-
-1. **Content-Addressed, Immutable Objects** — Every object is identified by a cryptographic hash of its contents. If the hash matches, the content is what you think it is. History cannot be tampered with.
-2. **Evidence Does Not Rewrite History** — Runs and evaluation results never mutate prior commits. New evidence produces new objects; old commits stay exactly as they were.
-3. **Pipeline Steps Compose Cleanly** — There is a well-defined way to chain pipeline steps sequentially and run them in parallel, such that the results stay consistent when you refactor or restructure. You can reorganize a pipeline without changing what it does, and there is a meaningful no-op step.
-4. **Evaluation Suites are Explicit Contracts** — "Better" is not implicit. Every evaluation suite declares its metrics, their directions, their fixture sources, and how samples get aggregated into scores. All of it is versioned and hashed like everything else.
-5. **Scores are Partially Ordered** — A scorecard is one number per metric. One scorecard dominates another only if it wins on every metric simultaneously. If pipeline A is more accurate but slower than pipeline B, they are incomparable.
-6. **Merge Records Scores From Both Parents** — A merge commit records what both parents achieved and what the merged pipeline achieved. This is the record that lets anyone verify, for any merge in history, whether the shared assumption held.
-7. **Environment is Part of the Record** — Every run records the environment that produced its scores --- model version, sampling settings, toolchain. Without this, scores from different environments are not comparable.
-8. **Reproducibility Means Re-Running the Checks** — You cannot get byte-identical outputs from an LLM pipeline. Reproducibility means something weaker: re-running the same evaluation suite in the same declared environment produces aggregate scores consistent with the recorded value.
-
----
-
-## 19. What Morph Is
-
-Morph is:
-
-- A semantic DVCS for transformation pipelines
-- A system of certified behavioral identities backed by immutable receipts
-- Merge gating defined by behavioral contracts
-- Compatible with human edits, agent edits, and mixed workflows
-- Usable across multi-language and binary ecosystems via runner-recorded environments
-
----
-
-## 20. What Morph Is Not
-
-Morph is not:
-
-- A prompt registry
-- A logging dashboard
-- A centralized audit database
-- A replacement for Git
-
-It runs alongside Git: Git holds the source history; Morph mirrors each Git commit and versions transformation behavior and its certified guarantees.
-
----
-
-## 21. Closing Statement
-
-Git versioned deterministic source code. Morph versions effectful transformations.
-
-Git tracked files. Morph tracks certified behavior, with receipts.
+1. Check retained object contents against a trusted hash. A content hash alone cannot establish who produced the object.
+2. Keep earlier commits immutable and refer to new evidence by hash.
+3. State the order and independence assumptions for effects.
+4. Record the contract, fixture sources, aggregation procedure and metric directions.
+5. Compare fixed records and retain the identity of each measurement.
+6. Distinguish the target derived from the parents from what the merged tree actually achieved.
+7. Record model, sampling parameters, tool versions and any missing environment data.
+8. State the tolerance and sampling procedure for a reproducibility claim. Identical prompt hashes alone imply no guarantee about the next run.
 
 ---
 
@@ -841,10 +653,10 @@ Git tracked files. Morph tracks certified behavior, with receipts.
 
 | Concept | Summary |
 |---|---|
-| **Actor** | `(id, type ∈ {human, agent}, env_config ∪ {⊥})` — any worker: human, agent, or pair |
+| **Actor** | One person or agent with an optional environment |
 | **Pipeline** | `S -> F[S]` — a transformer returning results in an effects-and-receipts box |
 | **Sequential composition** | `bind` / `flatMap` — lawful pipelines because monad laws |
-| **Parallel composition** | `zip` / `Promise.all` — lawful fork-join because state products + zipped effects |
+| **Parallel composition** | `zip` pairs effects under declared assumptions, then `bind` applies the join |
 | **Attribution** | \( \alpha : V \to 2^{\mathcal{A}} \) — maps operators to *sets* of actors; composes over sequential and parallel |
 | **Review node** | Explicit acceptance/modification decision — human approving a diff, agent evaluating a candidate |
 | **Per-node env** | \( \varepsilon : V \to \text{EnvConfig} \cup \{\bot\} \) — which model/toolchain ran each node |
@@ -852,5 +664,5 @@ Git tracked files. Morph tracks certified behavior, with receipts.
 | **EvalSuite** | Metric definitions (name, aggregation, threshold, direction) + optional test cases |
 | **Commit** | Tree hash + pipeline hash + eval contract + env constraints + evidence refs + parents |
 | **Merge** | Candidate must dominate the join of parent certificates under unified contract |
-| **Metric retirement** | Explicitly remove obsolete metrics from the merge suite (attributed via review node) |
+| **Metric retirement** | Explicitly remove obsolete coordinates from comparison |
 | **Direction** | Each metric is `maximize` (higher is better) or `minimize` (lower is better) |

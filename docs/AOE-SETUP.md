@@ -22,6 +22,12 @@ morph setup aoe
 
 Then use AoE as usual (`aoe add .`). AoE asks you to trust the new hooks the first time it sees them; see [AoE's hook trust system](https://www.agent-of-empires.com/guides/repo-config/#hook-trust-system). It asks again whenever `config.toml` changes, including after a re-run of `morph setup aoe`.
 
+Linked Git worktrees share hooks and the local Git exclude file. Each
+initialized worktree keeps its own Morph store and pending sessions. Check
+`morph session status --json` inside the same worktree where the agent ran.
+AoE lifecycle messages identify activity. The underlying agent integration
+supplies the prompt and tool events.
+
 ## 1. What the hooks do
 
 Setup writes these entries into `.agent-of-empires/config.toml`:
@@ -33,11 +39,11 @@ on_create = [
   "morph add . && morph commit -m \"aoe-create: ${AOE_INSTANCE_ID:-unknown}\" --allow-empty-metrics 2>/dev/null || true",
 ]
 on_launch = [
-  "morph session record --prompt \"aoe-launch instance=${AOE_INSTANCE_ID:-unknown} branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)\" --response \"\" --model-name aoe --agent-id aoe 2>/dev/null || true",
+  "morph session record --messages '[{\"role\":\"lifecycle\",\"content\":\"aoe-launch\"}]' --session-id \"${AOE_INSTANCE_ID:-unknown}\" --model-name aoe --agent-id aoe 2>/dev/null || true",
 ]
 on_destroy = [
   "morph add . && morph commit -m \"aoe-destroy: ${AOE_INSTANCE_ID:-unknown}\" --allow-empty-metrics 2>/dev/null || true",
-  "morph session record --prompt \"aoe-destroy instance=${AOE_INSTANCE_ID:-unknown}\" --response \"\" --model-name aoe --agent-id aoe 2>/dev/null || true",
+  "morph session record --messages '[{\"role\":\"lifecycle\",\"content\":\"aoe-destroy\"}]' --session-id \"${AOE_INSTANCE_ID:-unknown}\" --model-name aoe --agent-id aoe 2>/dev/null || true",
 ]
 ```
 
@@ -92,7 +98,7 @@ By default setup also installs recording for all three supported agents:
 - **Cursor**: the same files as `morph setup cursor` ([CURSOR-SETUP.md](CURSOR-SETUP.md)).
 - **OpenCode**: the same files as `morph setup opencode` ([OPENCODE-SETUP.md](OPENCODE-SETUP.md)).
 
-A commit carries the agent sessions recorded since the previous commit, whichever agent AoE launched.
+A commit carries the pending agent sessions, whichever agent AoE launched.
 
 ```bash
 morph setup aoe --agent claude-code   # only one agent; repeat --agent for more

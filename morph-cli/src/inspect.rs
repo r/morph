@@ -11,9 +11,9 @@
 use crate::cli::InspectCmd;
 use crate::resolve_obj_hash;
 use anyhow::Result;
-use morph_core::hex_prefix;
 use morph_core::store::{ObjectType, Store};
-use morph_core::MorphObject;
+use morph_core::{interchange, FsStore, Hash};
+use std::io::{self, Write};
 
 /// Top-level dispatch for `morph inspect <subcommand>`.
 pub(crate) fn run_inspect(verbose: bool, sub: InspectCmd) -> Result<()> {
@@ -43,7 +43,7 @@ pub(crate) fn run_summary(verbose: bool, json: bool) -> Result<()> {
     let (_repo_root, store) = crate::get_store(verbose)?;
     let summary = morph_core::summarize_repo(store.as_ref())?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
+        crate::print_json(&summary)?;
         return Ok(());
     }
     // Heading still says "Tap" so users running CI scripts that grep
@@ -82,7 +82,7 @@ pub(crate) fn run_recent(verbose: bool, limit: usize, json: bool) -> Result<()> 
     let (_repo_root, store) = crate::get_store(verbose)?;
     let summaries = morph_core::recent_trace_summaries(store.as_ref(), limit)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&summaries)?);
+        crate::print_json(&summaries)?;
         return Ok(());
     }
     println!("=== Recent Traces ({} shown) ===\n", summaries.len());
@@ -119,30 +119,28 @@ pub(crate) fn run_recent(verbose: bool, limit: usize, json: bool) -> Result<()> 
 /// only, errors on a Run) and `morph tap inspect` (task structure,
 /// errors on a Trace) into one user-facing command.
 pub(crate) fn run_show(verbose: bool, hash: &str) -> Result<()> {
-    let (_repo_root, store) = crate::get_store(verbose)?;
-    if hash == "all" {
-        let hashes = store.list(ObjectType::Run)?;
-        for h in &hashes {
-            match morph_core::extract_task(store.as_ref(), h) {
-                Ok(task) => print_tap_task(&task),
-                Err(e) => eprintln!("run {}: {}", h, e),
-            }
+    let (root, _) = crate::get_store(verbose)?;
+    let store = FsStore::from_store_version(&root.join(".morph"))?;
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let hashes = if hash == "all" {
+        store.list(ObjectType::Run)?
+    } else {
+        vec![resolve_obj_hash(&store, hash)?]
+    };
+    for id in hashes {
+        let (trace, run) = interchange::resolve_trace(&store, id)?;
+        if let Some(run) = run {
+            writeln!(out, "=== Run {id} ===")?;
+            writeln!(
+                out,
+                "  model: {}  agent: {}  trace: {trace}",
+                run.environment.model.escape_debug(),
+                run.agent.id.escape_debug()
+            )?;
         }
-        return Ok(());
+        print_trace_events(&store, trace, &mut out)?;
     }
-    let h = resolve_obj_hash(store.as_ref(), hash)?;
-    match store.get(&h)? {
-        MorphObject::Trace(t) => print_trace_events(&t),
-        MorphObject::Run(_) => {
-            let task = morph_core::extract_task(store.as_ref(), &h)?;
-            print_tap_task(&task);
-        }
-        other => anyhow::bail!(
-            "object {} is a {:?}; `morph inspect show` accepts trace or run hashes (or `all`)",
-            hash,
-            std::mem::discriminant(&other)
-        ),
-    }
+    out.flush()?;
     Ok(())
 }
 
@@ -173,7 +171,7 @@ pub(crate) fn run_diagnose(verbose: bool, run_hash: &str) -> Result<()> {
     } else {
         let h = resolve_obj_hash(store.as_ref(), run_hash)?;
         let diag = morph_core::diagnose_run(store.as_ref(), &h)?;
-        println!("{}", serde_json::to_string_pretty(&diag)?);
+        crate::print_json(&diag)?;
     }
     Ok(())
 }
@@ -189,32 +187,24 @@ pub(crate) fn run_export(
     let (_repo_root, store) = crate::get_store(verbose)?;
     let export_mode = parse_export_mode(mode)?;
 
-    let cases = if model.is_some() || agent.is_some() || min_steps.is_some() {
-        let filter = morph_core::TapFilter {
-            model,
-            agent,
-            min_steps,
-            has_tool_calls: None,
-        };
-        let run_hashes = morph_core::filter_runs(store.as_ref(), &filter)?;
-        let mut all_cases = Vec::new();
-        for run_hash in &run_hashes {
-            if let Ok(task) = morph_core::extract_task(store.as_ref(), run_hash) {
-                let task_cases = morph_core::task_to_eval_cases(&task, &export_mode);
-                all_cases.extend(task_cases);
-            }
-        }
-        all_cases
-    } else {
-        morph_core::export_eval_cases(store.as_ref(), &export_mode)?
+    let filter = morph_core::TapFilter {
+        model,
+        agent,
+        min_steps,
+        has_tool_calls: None,
     };
-
-    let json = serde_json::to_string_pretty(&cases)?;
-    if let Some(path) = output {
-        std::fs::write(path, &json)?;
-        println!("Exported {} eval cases to {}", cases.len(), path.display());
+    if let Some(path) = output.filter(|p| *p != std::path::Path::new("-")) {
+        let count = interchange::write_export_file(path, |out| {
+            morph_core::tap::write_eval_cases(store.as_ref(), &filter, &export_mode, out)
+        })?;
+        println!("Exported {} eval cases to {}", count, path.display());
     } else {
-        println!("{}", json);
+        morph_core::tap::write_eval_cases(
+            store.as_ref(),
+            &filter,
+            &export_mode,
+            io::stdout().lock(),
+        )?;
     }
     Ok(())
 }
@@ -382,7 +372,7 @@ pub(crate) fn run_task(verbose: bool, hash: &str) -> Result<()> {
     let (_repo_root, store) = crate::get_store(verbose)?;
     let run_hash = crate::resolve_run_hash(store.as_ref(), hash)?;
     let out = morph_core::task_structure(store.as_ref(), &run_hash)?;
-    println!("{}", serde_json::to_string_pretty(&out)?);
+    crate::print_json(&out)?;
     Ok(())
 }
 
@@ -390,7 +380,7 @@ pub(crate) fn run_target(verbose: bool, hash: &str) -> Result<()> {
     let (_repo_root, store) = crate::get_store(verbose)?;
     let run_hash = crate::resolve_run_hash(store.as_ref(), hash)?;
     let out = morph_core::target_context(store.as_ref(), &run_hash)?;
-    println!("{}", serde_json::to_string_pretty(&out)?);
+    crate::print_json(&out)?;
     Ok(())
 }
 
@@ -398,7 +388,7 @@ pub(crate) fn run_artifact(verbose: bool, hash: &str) -> Result<()> {
     let (_repo_root, store) = crate::get_store(verbose)?;
     let run_hash = crate::resolve_run_hash(store.as_ref(), hash)?;
     let out = morph_core::final_artifact(store.as_ref(), &run_hash)?;
-    println!("{}", serde_json::to_string_pretty(&out)?);
+    crate::print_json(&out)?;
     Ok(())
 }
 
@@ -406,7 +396,7 @@ pub(crate) fn run_semantics(verbose: bool, hash: &str) -> Result<()> {
     let (_repo_root, store) = crate::get_store(verbose)?;
     let run_hash = crate::resolve_run_hash(store.as_ref(), hash)?;
     let out = morph_core::change_semantics(store.as_ref(), &run_hash)?;
-    println!("{}", serde_json::to_string_pretty(&out)?);
+    crate::print_json(&out)?;
     Ok(())
 }
 
@@ -414,7 +404,7 @@ pub(crate) fn run_verification(verbose: bool, hash: &str) -> Result<()> {
     let (_repo_root, store) = crate::get_store(verbose)?;
     let run_hash = crate::resolve_run_hash(store.as_ref(), hash)?;
     let out = morph_core::verification_steps(store.as_ref(), &run_hash)?;
-    println!("{}", serde_json::to_string_pretty(&out)?);
+    crate::print_json(&out)?;
     Ok(())
 }
 
@@ -430,107 +420,49 @@ fn parse_export_mode(mode: &str) -> Result<morph_core::ExportMode> {
     }
 }
 
-pub(crate) fn print_tap_task(task: &morph_core::TapTask) {
-    println!("=== Run {} ===", hex_prefix(&task.run_hash, 12));
-    println!(
-        "  model: {}  agent: {}  events: {}  steps: {}",
-        task.model, task.agent, task.event_count, task.step_count
-    );
-    for (i, step) in task.steps.iter().enumerate() {
-        println!("\n  --- Step {} ---", i + 1);
-        let prompt_preview = if step.prompt.len() > 120 {
-            format!(
-                "{}...",
-                &step.prompt[..step.prompt.floor_char_boundary(120)]
-            )
-        } else {
-            step.prompt.clone()
-        };
-        println!("  Prompt: {}", prompt_preview);
-        if !step.tool_calls.is_empty() {
-            println!("  Tool calls: {}", step.tool_calls.len());
-            for tc in &step.tool_calls {
-                println!(
-                    "    - {}{}",
-                    tc.name.as_deref().unwrap_or("(unnamed)"),
-                    if tc.output.is_some() {
-                        " [has output]"
-                    } else {
-                        ""
-                    }
-                );
-            }
-        }
-        if !step.file_reads.is_empty() {
-            println!("  File reads: {}", step.file_reads.len());
-        }
-        if !step.file_edits.is_empty() {
-            println!("  File edits: {}", step.file_edits.len());
-        }
-        let resp_preview = if step.response.len() > 200 {
-            format!(
-                "{}...",
-                &step.response[..step.response.floor_char_boundary(200)]
-            )
-        } else {
-            step.response.clone()
-        };
-        if resp_preview.is_empty() {
-            println!("  Response: (empty)");
-        } else {
-            println!("  Response: {}", resp_preview);
-        }
-    }
-    println!();
-}
-
-pub(crate) fn print_trace_events(trace: &morph_core::objects::Trace) {
-    for ev in &trace.events {
-        let text = ev
-            .payload
-            .get("text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        match ev.kind.as_str() {
-            "prompt" | "user" => println!("--- prompt ---\n{}", text),
-            "response" | "assistant" => println!("--- response ---\n{}", text),
-            "tool_call" | "tool_use" | "function_call" => {
-                let name = ev
-                    .payload
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("(unnamed)");
-                println!("--- tool_call: {} ---\n{}", name, text);
-            }
-            "tool_result" | "tool_output" | "function_result" => {
-                let output = ev
-                    .payload
-                    .get("output")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(text);
-                let err = ev.payload.get("error").and_then(|v| v.as_str());
-                println!("--- tool_result ---\n{}", output);
-                if let Some(e) = err {
-                    println!("  error: {}", e);
+/// Show the events we received in producer order. In particular a tool may
+/// store everything of interest outside "text". Avoid a lossy task projection.
+pub(crate) fn print_trace_events(store: &FsStore, trace: Hash, out: &mut impl Write) -> Result<()> {
+    interchange::visit_trace(store, trace, |mut event| {
+        writeln!(
+            out,
+            "\n--- {}  {}  {}  {} ---",
+            event.seq,
+            event.kind.escape_debug(),
+            event.id.escape_debug(),
+            event.ts.escape_debug()
+        )?;
+        match event.payload.remove("text") {
+            Some(serde_json::Value::String(text)) => {
+                write_text(out, &text)?;
+                if !text.ends_with('\n') {
+                    writeln!(out)?;
                 }
             }
-            "file_read" | "read_file" => {
-                let path = ev
-                    .payload
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                println!("--- file_read: {} ---", path);
+            Some(value) => {
+                event.payload.insert("text".into(), value);
             }
-            "file_edit" | "edit_file" | "write_file" | "file_write" => {
-                let path = ev
-                    .payload
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                println!("--- file_edit: {} ---", path);
-            }
-            _ => println!("--- {} ---\n{}", ev.kind, text),
+            None => {}
+        }
+        if !event.payload.is_empty() {
+            serde_json::to_writer_pretty(&mut *out, &event.payload).map_err(io::Error::other)?;
+            writeln!(out)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+// Keep newlines, tabs and Unicode readable. Never interpret escape sequences
+// from tools as terminal commands. Raw content remains available in JSON.
+fn write_text(out: &mut impl Write, text: &str) -> io::Result<()> {
+    let mut start = 0;
+    for (index, ch) in text.char_indices() {
+        if ch.is_control() && !matches!(ch, '\n' | '\t') {
+            out.write_all(&text.as_bytes()[start..index])?;
+            write!(out, "{}", ch.escape_debug())?;
+            start = index + ch.len_utf8();
         }
     }
+    out.write_all(&text.as_bytes()[start..])
 }

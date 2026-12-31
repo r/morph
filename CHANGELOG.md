@@ -15,6 +15,90 @@ metrics — see `.cursor/rules/behavioral-commits.mdc`.
 
 ## [Unreleased]
 
+## [0.52.0] — 2026-12-31
+
+### Added
+
+- Each recorded text prompt has the same hash as `morph prompt create` on
+  its exact contents. Runs and Git mirrors link to the ordered prompt
+  hashes, including repetitions. Explicit pipelines take precedence.
+- `morph prompt log`, `prompt show HEAD` and `prompt diff HEAD~1` expose
+  prompt history with JSON output. The inspector links commits to
+  prompts and sessions and offers full trace JSON downloads.
+- Harnesses can stream input to `morph session record --messages -` and
+  request a JSON receipt. MCP supports recording and reading traces.
+  `morph session import DIR` reads a Suite Morph export as historical runs.
+  `morph pipeline from-trace` builds a reusable prompt sequence.
+- [Harness workflow](docs/HARNESSES.md) with retryable turn IDs and ordered
+  deltas, capture reports, explicit session selection and receipt lookup.
+  Use `morph commit --staged` or `morph_git_stage` followed by `morph_commit`
+  with `git_staged:true` to commit the existing Git index.
+- `morph reference-sync --bindings FILE --json` and MCP `morph_reference_sync`
+  recover ordered receipts for consecutive Git commits made without hooks.
+  A successful retry returns the same commit IDs.
+- [JSONL transfers](docs/SESSION-STREAM.md) with event paging, content and
+  metadata-only modes, attachment descriptors and integrity checks.
+  `morph session import --suite-native` keeps subagent and permission records.
+  Native import preserves repeated instructions, launch continuations, errors
+  and final results. Capture reports identify cut frames.
+- [Named prompt snapshots](docs/NAMED-PROMPTS.md) with three-way content
+  and order reconciliation, deterministic independent insertions and
+  explicit conflict resolution. CLI, MCP and the inspector distinguish
+  authored instructions from observed conversations.
+- [Measurement records](docs/MEASUREMENTS.md) with protocol, fixtures,
+  environment, units, denominator, direction and sources. `morph comparison`
+  inspects a result against its frozen parent evidence and retirement decisions.
+- The inspector compares branches, shows pending turns and links capture
+  reports to adjacent deliveries and citing commits. Search inside a trace
+  by text or call ID and filter by event type. `morph serve --port 0` now
+  prints the bound address. Revision readers accept parent selectors and Git IDs.
+  `morph status --json` exposes the Git index separately from Morph staging.
+  `morph eval run --json` and MCP report the test process outcome.
+
+### Fixed
+
+- Removed length limits on recorded prompt text, replies, tool arguments,
+  edits, results and evaluation context. Re-run `morph setup cursor`
+  or `morph setup opencode` to refresh copied scripts. Earlier recordings
+  need the original upstream data to recover omitted content.
+- `session show --json --with-trace` returns one JSON document. The
+  agentic evaluation export includes the original ordered events.
+- Cursor and OpenCode skip a verified, unchanged transcript prefix while
+  retaining repeated prompts in new turns.
+- Capture locks protect transcript offsets and pending sessions. New
+  local objects and full indexes use private temporary files and atomic
+  publication. Filesystem sync propagates deletions at an unchanged
+  branch tip and respects previously forgotten hashes.
+- Merge previews and the inspector respect metric direction and effective scores.
+  The inspector uses the newest certification for the runner and pass status.
+- Repeated unkeyed messages with identical timestamps now keep separate
+  receipts and share the same prompt and trace objects. Supplied agent and
+  model versions survive recording. Missing versions display as `unknown`.
+- `morph inspect show` prints full event text and structured fields, including
+  tool arguments and errors. `head`, `log` and `status` share the source and
+  evidence links in JSON and MCP. Pending sessions appear on clean trees.
+- Report Git hook coverage, preserve project-managed scripts and avoid
+  writing to a custom `core.hooksPath`. A conflicting Solo gate fails
+  before initialization changes the store.
+- Decimal test metrics and numeric tool fields survive reading a stored
+  object without changing its hash. Evaluation case exports now check
+  selected traces and publish owner-only files on Unix.
+- Reservations survive interrupted publication. Amend and rebase retain
+  session evidence without copying certifications to the rewritten tree.
+  Linked worktrees share Git hooks and keep independent queues.
+- Morph staging excludes the private store even when a project reverses
+  the local ignore rule. The nested ignore file now covers all indexes for
+  plain Git. The Git commit wrapper rejects staged store data.
+- Prompt reads, explicit attachment and delivery retries check content IDs.
+  A damaged source or missing trace can no longer confirm an intact receipt.
+- A structural merge no longer copies the best parent values into result
+  scores. Comparisons reject conflicting definitions. The latest failed
+  certification supersedes a pass. Late certifications transfer between
+  compatible stores even when a branch tip stays the same.
+- Automatic test reuse checks Git staging and visible worktree changes.
+  Failed and interrupted commands keep their runs for inspection and cannot
+  supply automatic scores on the next commit.
+
 ## [0.50.4] — 2026-12-03
 
 ### Fixed
@@ -1979,7 +2063,8 @@ Three coordinated changes to repo setup, adoption, and migration.
 - 15 new YAML acceptance spec cases in the default eval suite:
   `init_at_latest:*` ×4, `init_in_git_dir:*` ×6, `upgrade:*` ×5.
 
-[Unreleased]: https://github.com/r/morph/compare/v0.50.4...HEAD
+[Unreleased]: https://github.com/r/morph/compare/v0.52.0...HEAD
+[0.52.0]: https://github.com/r/morph/compare/v0.50.4...v0.52.0
 [0.50.4]: https://github.com/r/morph/compare/v0.50.3...v0.50.4
 [0.50.3]: https://github.com/r/morph/compare/v0.50.2...v0.50.3
 [0.50.2]: https://github.com/r/morph/compare/v0.50.1...v0.50.2

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "morph")]
-#[command(about = "Records agent sessions and test evidence alongside git")]
+#[command(about = "Version prompts and audit agent sessions alongside Git")]
 #[command(version = long_version())]
 #[command(after_help = GROUPED_OVERVIEW)]
 pub struct Cli {
@@ -34,11 +34,13 @@ fn long_version() -> &'static str {
 const GROUPED_OVERVIEW: &str = "\
 COMMANDS BY GROUP:
 
-  ESSENTIAL:        init, status, add, commit, log, diff, branch, checkout, merge
+  ESSENTIAL:        init, status, prompt, session, add, commit, log, diff, branch, checkout, merge
   REMOTES:          clone, remote, push, fetch, pull, sync
-  EVALS & METRICS:  eval, certify, gate, policy, merge-plan
-  SESSIONS:         session, inspect, show, head, identify, refs, annotate, annotations
-  ADVANCED:         prompt, pipeline, hash-object, rollup, files, config, tag, stash,
+  EVALS & METRICS:  eval, certify, gate, policy, merge-plan, comparison
+  SESSIONS:         session record --messages - --json, session status, session events, inspect
+  AUDIT:            prompt log, prompt show HEAD, prompt diff HEAD~1, show, head, identify, refs
+  ANNOTATIONS:      annotate, annotations
+  ADVANCED:         pipeline, hash-object, rollup, files, config, tag, stash,
                     revert, install-hooks, reference-sync, upgrade, gc, forget, version
   INTEGRATIONS:     setup, visualize, serve
 
@@ -66,19 +68,11 @@ pub enum Command {
         /// exclusive with the working-tree flags.
         #[arg(long, conflicts_with_all = ["solo", "git_init", "no_git_init"])]
         bare: bool,
-        /// Skip writing the opinionated default RepoPolicy. Used by
-        /// the spec-test harness to keep pre-Phase-2a fixtures
-        /// permissive; humans should leave this off so new repos
-        /// require behavioral evidence by default.
+        /// Skip writing the default policy for test fixtures.
         #[arg(long, hide = true)]
         no_default_policy: bool,
-        /// Initialize in *Solo submode* — a stronger contract than
-        /// the default Stowaway. Solo installs a `pre-merge-commit`
-        /// git hook that blocks plain `git merge` when the merged
-        /// result would regress on a parent's certified metrics. Use
-        /// this only when every developer on the project uses morph;
-        /// otherwise teammates' git workflows can be surprised by a
-        /// sudden gate.
+        /// Enable Solo hooks to check incoming scores on plain Git merges.
+        /// Fast-forwards skip Git's merge-commit hooks.
         #[arg(long)]
         solo: bool,
         /// Run `git init` first when `path` is not a Git working
@@ -117,6 +111,21 @@ pub enum Command {
         /// disabled while git history grew.
         #[arg(long)]
         backfill: bool,
+        /// Recover selected pending runs for an unmirrored Git HEAD after a missed hook.
+        #[arg(
+            long = "session",
+            value_name = "RUN",
+            value_delimiter = ',',
+            conflicts_with = "backfill"
+        )]
+        sessions: Vec<String>,
+        /// Bind consecutive Git commits through HEAD to ordered runs. Read a JSON array
+        /// of {git_sha,sessions} from a file or "-" for stdin, oldest commit first.
+        #[arg(long,value_name="FILE",conflicts_with_all=["sessions","backfill"])]
+        bindings: Option<PathBuf>,
+        /// Print the mirror hash, Git SHA, counts and any confirmed bindings.
+        #[arg(long)]
+        json: bool,
     },
     /// Install or refresh the git hooks.
     ///
@@ -222,7 +231,7 @@ pub enum Command {
         #[arg(long)]
         bare: bool,
     },
-    /// Prompt object operations
+    /// Show, compare and recover the prompts that produced a change
     Prompt {
         #[command(subcommand)]
         sub: PromptCmd,
@@ -249,8 +258,11 @@ pub enum Command {
         #[arg(default_value = ".")]
         paths: Vec<PathBuf>,
     },
-    /// Commit through git and attach test evidence (plain `git commit` works too)
+    /// Commit and attach selected runs. Stages the whole tree unless --staged is set.
     Commit {
+        /// Measurement protocol, fixtures, environment and units as JSON. Use - for stdin.
+        #[arg(long, value_name = "FILE")]
+        measurement: Option<PathBuf>,
         #[arg(short, long)]
         message: String,
         #[arg(long)]
@@ -270,9 +282,21 @@ pub enum Command {
         /// metrics map.
         #[arg(long)]
         from_run: Option<String>,
-        /// Bypass the policy.required_metrics gate. Pre-commit
-        /// hook still warns; the commit is recorded without
-        /// behavioral evidence. Use sparingly.
+        /// Attach only these pending runs in order. Repeat or comma-separate hashes.
+        #[arg(
+            long = "session",
+            value_name = "RUN",
+            value_delimiter = ',',
+            conflicts_with = "no_sessions"
+        )]
+        sessions: Vec<String>,
+        /// Skip automatic attachment. An explicit --from-run still contributes its run.
+        #[arg(long)]
+        no_sessions: bool,
+        /// Commit the current Git index without auto-staging the entire worktree.
+        #[arg(long)]
+        staged: bool,
+        /// Allow a commit even when policy-required metrics are missing.
         #[arg(long)]
         allow_empty_metrics: bool,
         /// Comma-separated acceptance-case ids this commit
@@ -282,22 +306,10 @@ pub enum Command {
         /// (which otherwise diffs the new suite against HEAD's).
         #[arg(long)]
         new_cases: Option<String>,
-        /// Disable automatic pickup of the most recent
-        /// `morph eval run` (the `.morph/LAST_RUN.json` breadcrumb).
-        /// With this flag the commit behaves exactly as if no
-        /// breadcrumb existed: metrics + evidence_refs are populated
-        /// only from `--metrics` / `--from-run`. Use to record an
-        /// audited metrics-less commit even when a fresh run is
-        /// available.
+        /// Skip the configured test and automatic reuse of a recent evaluation run.
         #[arg(long)]
         no_auto_run: bool,
-        /// Skip the auto-run of `commit.test_command` (Phase 2,
-        /// v0.44+). Use when the configured test suite is too slow
-        /// for an in-progress commit, when you've gathered metrics
-        /// out-of-band, or when you explicitly want a metrics-less
-        /// audit commit without removing the configured command.
-        /// `--no-test` does not disable the breadcrumb pickup; pair
-        /// with `--no-auto-run` to suppress that as well.
+        /// Skip the configured test. A fresh saved result can still be used.
         #[arg(long)]
         no_test: bool,
         /// Force the configured `commit.test_command` to re-run even
@@ -311,10 +323,7 @@ pub enum Command {
         /// Output structured JSON instead of human-readable summary
         #[arg(long)]
         json: bool,
-        /// Reference-mode only: pass `--allow-empty` to the underlying
-        /// `git commit`. Lets you record an audit-only morph commit
-        /// (e.g. a certification milestone) when there is no staged
-        /// diff.
+        /// Compatibility option. Prompt-only commits already allow an unchanged Git tree.
         #[arg(long)]
         allow_empty_commit: bool,
     },
@@ -398,6 +407,8 @@ pub enum Command {
     MergePlan {
         branch: String,
         #[arg(long)]
+        json: bool,
+        #[arg(long)]
         retire: Option<String>,
     },
     /// Merge a branch through git and check its test metrics.
@@ -409,13 +420,13 @@ pub enum Command {
     ///   morph merge resolve-node <id> --pick ours|theirs|base
     ///                                    # pick a side for one pipeline-node conflict
     ///
-    /// The single-shot form (start + finalize in one go) keeps the
-    /// pre-PR4 ergonomics: when `<branch>` is supplied and the user
-    /// also passes `--pipeline` and `--metrics`, a clean three-way
-    /// merge is finalized immediately. Conflicting merges always
-    /// drop into the state machine and require an explicit
-    /// `--continue` once the user has resolved every conflict.
+    /// Resolve named prompt conflicts with --pipeline before merging.
+    /// Supply --metrics and --measurement to check the merged result.
+    /// Without result scores Morph checks the incoming branch.
     Merge {
+        /// Measurement protocol, fixtures, environment and units as JSON. Use - for stdin.
+        #[arg(long, value_name = "FILE")]
+        measurement: Option<PathBuf>,
         /// Branch to merge into HEAD. Omit when using `--continue`
         /// or `--abort`.
         branch: Option<String>,
@@ -433,22 +444,17 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["cont", "branch", "message", "pipeline", "metrics", "eval_suite", "retire", "retire_reason"])]
         abort: bool,
 
-        /// Optional commit message. Required for the single-shot
-        /// form; used as override for `--continue` (default reads
-        /// `.morph/MERGE_MSG`).
+        /// Override the merge commit message. Requests a merge commit for a fast-forward.
         #[arg(short, long)]
         message: Option<String>,
-        /// Pipeline hash. Required for the single-shot form.
-        /// Optional on `--continue`; when absent, the pipeline
-        /// stored in `.morph/MERGE_PIPELINE.json` (or, if missing,
-        /// HEAD's pipeline) is used.
+        /// Override the selected pipeline or supply a resolved named prompt snapshot.
         #[arg(long)]
         pipeline: Option<String>,
         /// Eval suite hash override. Optional in every form.
         #[arg(long)]
         eval_suite: Option<String>,
         /// Observed metrics for the merged result, as a JSON object.
-        /// The dominance check runs only when this is given.
+        /// Checks the supplied result against surviving scores on both parents.
         #[arg(long)]
         metrics: Option<String>,
         /// Override the commit author for this merge.
@@ -459,10 +465,7 @@ pub enum Command {
         /// genuinely changed.
         #[arg(long)]
         retire: Option<String>,
-        /// Reason for retiring metrics (paper §4.3 attribution). Recorded
-        /// on the auto-injected `review` node. Ignored without `--retire`.
-        /// When omitted, a generic placeholder is used; supplying a real
-        /// reason makes the retirement auditable later.
+        /// Record a reason with the retired metrics and merge author.
         #[arg(long)]
         retire_reason: Option<String>,
 
@@ -495,6 +498,9 @@ pub enum Command {
         /// conflicts and run `morph merge --continue`.
         #[arg(long)]
         merge: bool,
+        /// Use this pipeline for a divergent merge after resolving prompt conflicts.
+        #[arg(long, requires = "merge", value_name = "HASH")]
+        pipeline: Option<String>,
     },
     /// Bring the current branch up to date with its Morph upstream.
     ///
@@ -503,8 +509,11 @@ pub enum Command {
     /// `morph branch --set-upstream origin/main`, then run
     /// `morph sync` from any session to bring the branch up to date.
     Sync {
-        /// Optional branch name; defaults to the current branch.
+        /// Optional branch name. Defaults to the current branch.
         branch: Option<String>,
+        /// Use this pipeline for a divergent merge after resolving prompt conflicts.
+        #[arg(long, value_name = "HASH")]
+        pipeline: Option<String>,
     },
     /// Read or write a configuration value in `.morph/config.json`.
     ///
@@ -535,6 +544,9 @@ pub enum Command {
     /// `--metrics '<json>'` (inline JSON object). Exactly one of
     /// the two is required; specifying both is an error.
     Certify {
+        /// Measurement protocol, fixtures, environment and units as JSON. Use - for stdin.
+        #[arg(long, value_name = "FILE")]
+        measurement: Option<PathBuf>,
         /// Inline JSON object of metric name → number, e.g.
         /// `--metrics '{"acc":0.95,"tests_passed":42}'`.
         #[arg(long, conflicts_with = "metrics_file")]
@@ -550,6 +562,14 @@ pub enum Command {
         runner: Option<String>,
         #[arg(long)]
         author: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit observed scores, their sources and the fixed comparison for a merge.
+    Comparison {
+        #[arg(default_value = "HEAD")]
+        revision: String,
+        /// Emit the complete evidence record.
         #[arg(long)]
         json: bool,
     },
@@ -797,9 +817,8 @@ pub enum InspectCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Show a single object: a Trace prints raw events; a Run prints
-    /// the extracted task structure (model / agent / steps).
-    /// `all` iterates every Run.
+    /// Show every recorded event, including tool inputs, results and errors.
+    /// A run includes model, agent and trace ID. Use `recent` for summaries.
     Show {
         /// Run hash, trace hash, or `all`.
         hash: String,
@@ -949,6 +968,13 @@ pub enum SetupCmd {
 /// `morph session` namespace.
 #[derive(clap::Subcommand)]
 pub enum SessionCmd {
+    /// List pending turns or find which commits carry a specific receipt.
+    Status {
+        #[arg(value_name = "RUN")]
+        run: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// List recorded sessions (was `morph run list`).
     List {
         /// Emit a JSON envelope listing every session hash.
@@ -965,44 +991,83 @@ pub enum SessionCmd {
         #[arg(long)]
         with_trace: bool,
     },
-    /// Record an agent session inline (was `morph run
-    /// record-session`). Provide either `--prompt` and `--response`
-    /// or a JSON array via `--messages`. Prints the run hash on
-    /// stdout so it composes with `morph commit --from-run <hash>`.
+    /// Stream events in recorded order, one JSON object per line.
+    Events {
+        #[arg(value_name = "RUN")]
+        run: String,
+        /// First event position, starting at zero.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Stop after this many events. Omit to read to the end.
+        #[arg(long)]
+        limit: Option<std::num::NonZeroUsize>,
+        /// Emit one document with events and a nullable next_offset.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record a session. Pipe JSON to --messages - for arbitrary-length turns.
+    /// Use --json for a receipt or read the run hash from stdout by default.
     Record {
         #[arg(long, required_unless_present = "messages")]
         prompt: Option<String>,
         #[arg(long, required_unless_present = "messages")]
         response: Option<String>,
-        /// JSON array of messages: [{"role":"user","content":"..."},{"role":"assistant","content":"..."},...]
+        /// JSON array of {role, content, metadata?, timestamp?} messages or
+        /// an object with messages and parameters. Use - to read JSON from stdin.
         #[arg(long, conflicts_with_all = ["prompt", "response"])]
         messages: Option<String>,
         #[arg(long)]
         model_name: Option<String>,
         #[arg(long)]
         agent_id: Option<String>,
+        /// Join the recorded turn to a harness session.
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Stable ID in this agent session. Retrying the same delivery returns its original receipt.
+        #[arg(long)]
+        turn_id: Option<String>,
+        /// Append a delta to the same turn. Revisions start at zero.
+        #[arg(long)]
+        revision: Option<u64>,
+        /// Print a JSON receipt with the stored hashes.
+        #[arg(long)]
+        json: bool,
     },
-    /// Import a pre-built Run JSON (and optional Trace JSON /
-    /// artifact list) into the store. Phase 4.3 (v0.48+) replaces
-    /// the older `morph run record <run.json>` JSON-ingest path.
-    /// Used by automation that builds Run objects out-of-band (CI
-    /// pipelines, MCP bridges).
+    /// Import a pre-built Run JSON file, session stream or Suite export.
+    /// Streams and folders are historical and leave the commit queue alone.
     Import {
-        /// Path to a Run JSON file matching the on-disk schema.
+        /// Path to a Run JSON file, a Suite morph folder, a .jsonl stream or - for stdin.
         run_file: PathBuf,
+        /// Read a Morph session stream regardless of extension.
+        #[arg(long, conflicts_with_all = ["artifact", "trace"])]
+        jsonl: bool,
+        /// Read a native Suite trace export with all indexed records including subagents.
+        #[arg(long, conflicts_with_all = ["jsonl", "artifact", "trace"])]
+        suite_native: bool,
         /// Optional Trace JSON file referenced by the Run.
         #[arg(long)]
         trace: Option<PathBuf>,
         /// Zero or more output artifacts to ingest as blobs.
         #[arg(long)]
         artifact: Vec<PathBuf>,
+        /// Print a JSON receipt, or a list of receipts for an export folder.
+        #[arg(long)]
+        json: bool,
     },
-    /// Export recorded sessions as evaluation cases (was
-    /// `morph inspect export`).
+    /// Export recorded sessions as portable JSONL or evaluation cases.
     Export {
-        /// Export mode: prompt-only, with-context, agentic
+        /// Export mode: jsonl, prompt-only, with-context, agentic
         #[arg(long, default_value = "with-context")]
         mode: String,
+        /// Select a run for JSONL, repeat in transfer order.
+        #[arg(long, value_name = "RUN", conflicts_with = "all")]
+        run: Vec<String>,
+        /// Explicitly export all local runs in JSONL.
+        #[arg(long)]
+        all: bool,
+        /// Transfer sizes and common roles only, with no original IDs or text.
+        #[arg(long)]
+        metadata_only: bool,
         /// Output file (default: stdout)
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
@@ -1044,6 +1109,9 @@ pub enum EvalCmd {
     /// store a Run object linked to HEAD. Prints the run hash so the
     /// caller can `morph commit --from-run <hash>`.
     Run {
+        /// Include process success, exit code, metrics, run and trace IDs as JSON.
+        #[arg(long)]
+        json: bool,
         /// Runner family to use for parsing. `auto` (default) sniffs
         /// from the command and output.
         #[arg(long, default_value = "auto")]
@@ -1126,6 +1194,46 @@ pub enum EvalCmd {
 
 #[derive(clap::Subcommand)]
 pub enum PromptCmd {
+    /// Store an ordered JSON array of {name, text} as an editable prompt pipeline.
+    Write {
+        /// Manifest file or - for stdin.
+        #[arg(default_value = "-")]
+        file: PathBuf,
+        /// Include the ordered name and hash references.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Three-way merge named prompt snapshots. Accepts pipeline or commit IDs.
+    Merge {
+        base: String,
+        ours: String,
+        theirs: String,
+        /// Include exact text, order and unresolved conflicts.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List commits with prompts on the first-parent history.
+    Log {
+        #[arg(default_value = "HEAD")]
+        revision: String,
+        #[arg(short = 'n', long)]
+        max_count: Option<usize>,
+        /// Include complete text and references for each prompt.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare prompts by stable name when available, otherwise by position.
+    Diff {
+        #[arg(default_value = "HEAD~1")]
+        from: String,
+        #[arg(default_value = "HEAD")]
+        to: String,
+        /// Compare the original executions even for named snapshots.
+        #[arg(long)]
+        recorded: bool,
+        #[arg(long)]
+        json: bool,
+    },
     Create {
         path: PathBuf,
     },
@@ -1134,11 +1242,25 @@ pub enum PromptCmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Show prompts from a commit (HEAD), pipeline, session, trace or prompt blob.
+    /// For sessions, latest and latest~N, plain output defaults to the last prompt.
     Show {
         #[arg(default_value = "latest")]
         run_ref: String,
         #[arg(long)]
         run_upgrade: bool,
+        /// Emit a named manifest that prompt write accepts.
+        #[arg(long, conflicts_with_all = ["recorded", "json"])]
+        manifest: bool,
+        /// Read the original recorded prompts even for an authored snapshot.
+        #[arg(long)]
+        recorded: bool,
+        /// Print every prompt in order, including repeats.
+        #[arg(long)]
+        all: bool,
+        /// Emit every prompt with its source hash and available trace references.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1157,9 +1279,7 @@ pub enum RemoteCmd {
 
 #[derive(clap::Subcommand)]
 pub enum PolicyCmd {
-    /// Write a default RepoPolicy if one is not already present.
-    /// New repos get this automatically; existing repos use this
-    /// to opt into behavioral merge gating without breaking history.
+    /// Set up a policy with required test counts. Use --force to replace the relaxed policy.
     Init {
         /// Overwrite an existing policy. Without this flag, `init`
         /// is a no-op when a policy is already configured.
@@ -1190,6 +1310,10 @@ pub enum PipelineCmd {
         hash: String,
     },
     IdentityHash,
+    /// Store the ordered prompts in a recorded trace and print their pipeline hash.
+    FromTrace {
+        trace: String,
+    },
     Extract {
         #[arg(long)]
         from_run: String,

@@ -292,6 +292,7 @@ mod tests {
             author: "a".into(),
             contributors: None,
             eval_contract: EvalContract {
+                evidence: None,
                 suite: "0".repeat(64),
                 observed_metrics: BTreeMap::new(),
             },
@@ -342,6 +343,7 @@ mod tests {
             author: "a".into(),
             contributors: None,
             eval_contract: EvalContract {
+                evidence: None,
                 suite: "0".repeat(64),
                 observed_metrics: BTreeMap::new(),
             },

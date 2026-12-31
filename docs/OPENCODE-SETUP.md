@@ -2,7 +2,7 @@
 
 Morph runs alongside git. You keep committing with git; a plugin records each [OpenCode](https://open-code.ai) turn into `.morph/` as a Run with a Trace. For installing the binaries and `morph init`, see [Installation](INSTALLATION.md).
 
-The next `git commit` attaches the OpenCode sessions recorded since the previous commit, the same way it does for Claude Code. The plugin records the whole conversation each time the session goes idle, so a commit after several turns carries several overlapping sessions.
+The next `git commit` attaches pending OpenCode sessions, the same way it does for Claude Code. The plugin records newly appended events on each idle notification and sets `previous_run` in the run parameters. The plugin remembers the digest, event count and run ID of the last successful snapshot in `.morph/hooks/opencode/`. A restart can resume from that checkpoint. If an edit or compaction changes the prefix, the new run contains the full visible snapshot and records the rotation.
 
 ## Quick start
 
@@ -42,7 +42,7 @@ OpenCode connects to tools over [MCP](https://open-code.ai/docs/en/mcp-servers).
 
 OpenCode loads [plugins](https://open-code.ai/docs/en/plugins) from `.opencode/plugins/` at startup. `morph-record.ts` does three things:
 
-- On `session.idle` it fetches the session's messages, turns each message part into a trace event (`user`, `assistant`, `reasoning`, `file_read`, `file_edit`, `tool_call`, `tool_result`, `error`, `usage`), and stores them with `morph session record --messages`.
+- On `session.idle` it fetches the session's messages, turns each message part into a trace event (`user`, `assistant`, `reasoning`, `file_read`, `file_edit`, `tool_call`, `tool_result`, `error`, `usage`), and pipes them through `morph session record --messages -`. It compares the complete snapshot to the last successful write, so an edited message with the same length is recorded.
 - When a `bash` tool call runs a known test runner, it calls `morph eval from-output --record`, which stores a Run with the parsed metrics.
 - It blocks the agent from calling the `morph_record_session` MCP tool. The plugin is the only recording path.
 
@@ -50,7 +50,7 @@ Read sessions back with `morph session list` and `morph inspect recent`.
 
 ## 3. Agent instructions (AGENTS.md)
 
-Setup writes an `AGENTS.md`, or appends a Morph section to an existing one (once; a re-run does not duplicate it). It tells the agent to commit with git, not to call the MCP write tools, and how to add test evidence. Setup also adds `AGENTS.md` to the `instructions` array in `opencode.json`.
+Setup writes an `AGENTS.md`, or appends a Morph section to an existing one (once; a re-run does not duplicate it). It explains Git commits, the Git-backed MCP option and how to add test evidence. Setup also adds `AGENTS.md` to the `instructions` array in `opencode.json`.
 
 Setup does not replace a Morph section that an earlier release wrote. That older section says to commit through `morph_commit`; delete it from `AGENTS.md` and re-run setup.
 
@@ -65,7 +65,9 @@ git commit -m "implement feature"
 
 The post-commit hook that `morph init` installed mirrors the commit into Morph. `morph commit -m "..."` is optional: it runs `git add -A` and `git commit`, and adds test evidence (it runs `commit.test_command` if one is configured). See [MORPH-AND-GIT.md](MORPH-AND-GIT.md).
 
-Do not commit through the MCP tools. `morph_commit`, `morph_stage`, `morph_branch`, `morph_checkout`, `morph_merge` and `morph_init` do not call git, so `morph_commit` creates a Morph commit with no git commit behind it. The read tools (`morph_status`, `morph_log`, `morph_show`, `morph_diff`) are safe.
+With MCP use `morph_git_stage` and `morph_commit` with `git_staged:true`
+for the Git index. `morph_stage` and the default `morph_commit` operate
+only on the Morph store. See the [harness guide](HARNESSES.md). The read tools (`morph_status`, `morph_log`, `morph_show`, `morph_diff`) are safe.
 
 The full tool list is in [CURSOR-SETUP.md](CURSOR-SETUP.md#4-mcp-tool-reference); the server is the same.
 
@@ -93,11 +95,12 @@ The full tool list is in [CURSOR-SETUP.md](CURSOR-SETUP.md#4-mcp-tool-reference)
    cat .morph/hooks/logs/opencode-plugin.log
    ```
    - `plugin loaded` means OpenCode loaded the plugin.
-   - `session.idle: recording for <id>` and `fetched N raw messages` mean the turn was captured.
-   - `session.idle: no messages found` or `session.idle: no session ID` mean the event arrived without usable data.
+   - `fetched N raw messages` shows what the SDK returned.
+   - `recorded conversation` confirms that Morph stored a run.
    - `session.idle error: ...` gives the reason a recording failed.
 
-   The last recorded payload is in `.morph/hooks/debug/last-record.json`.
+   The last recording's role counts are in `.morph/hooks/debug/last-record.json`.
+   Use `morph session show RUN --with-trace --json` for the full stored data.
 
 4. If the log file does not exist, run `morph setup opencode` again and restart OpenCode. Setup overwrites the plugin with the current version.
 

@@ -17,11 +17,18 @@
 //!   - the pending-certification helper used by `morph status`
 //!   - the post-commit hook script template
 
+use crate::capture::{session_evidence, Pending};
 use crate::hash::Hash;
+pub mod bindings;
+pub mod commit;
+pub mod hooks;
+pub mod status;
 use crate::objects::{Commit, EvalContract, MorphObject};
 use crate::store::{MorphError, Store};
+pub use hooks::install_reference_hooks;
+pub use status::git_status;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Embedded post-commit hook script. Installed at `.git/hooks/post-commit`
@@ -46,6 +53,7 @@ pub const POST_COMMIT_HOOK_SCRIPT: &str = r#"#!/bin/sh
 # Installed by morph (`morph init` / `morph install-hooks`).
 # Mirrors every git commit into a Morph commit with morph_origin=git-hook.
 [ "$MORPH_INTERNAL" = "1" ] && exit 0
+[ -f .morph/config.json ] || exit 0
 morph hook post-commit >/dev/null 2>&1 || true
 "#;
 
@@ -60,6 +68,7 @@ pub const POST_CHECKOUT_HOOK_SCRIPT: &str = r#"#!/bin/sh
 # Installed by morph. Tracks git's HEAD movement so the next morph
 # commit lands on the right morph branch.
 [ "$MORPH_INTERNAL" = "1" ] && exit 0
+[ -f .morph/config.json ] || exit 0
 morph hook post-checkout "$@" >/dev/null 2>&1 || true
 "#;
 
@@ -75,6 +84,7 @@ pub const POST_REWRITE_HOOK_SCRIPT: &str = r#"#!/bin/sh
 # or `git rebase` and flags now-stale certifications via a
 # `rewritten` annotation on each old commit.
 [ "$MORPH_INTERNAL" = "1" ] && exit 0
+[ -f .morph/config.json ] || exit 0
 morph hook post-rewrite "$@" >/dev/null 2>&1 || true
 "#;
 
@@ -86,6 +96,7 @@ pub const POST_MERGE_HOOK_SCRIPT: &str = r#"#!/bin/sh
 # Installed by morph. Mirrors merge commits into morph history so the
 # morph branch ref keeps pace with `git merge` / non-FF `git pull`.
 [ "$MORPH_INTERNAL" = "1" ] && exit 0
+[ -f .morph/config.json ] || exit 0
 morph hook post-merge "$@" >/dev/null 2>&1 || true
 "#;
 
@@ -107,6 +118,7 @@ pub const PRE_MERGE_COMMIT_HOOK_SCRIPT: &str = r#"#!/bin/sh
 # metrics. Bypassed by `morph merge` (sets MORPH_INTERNAL=1) and by
 # `MORPH_NO_GATE=1` for documented escapes.
 [ "$MORPH_INTERNAL" = "1" ] && exit 0
+[ -f .morph/config.json ] || exit 0
 if [ "$MORPH_NO_GATE" = "1" ]; then
     echo "morph: pre-merge gate bypassed (MORPH_NO_GATE=1)" >&2
     exit 0
@@ -127,6 +139,7 @@ pub const PRE_COMMIT_HOOK_SCRIPT: &str = r#"#!/bin/sh
 # Installed by morph in Solo submode. Applies the merge gate to a
 # commit that concludes a merge. Ordinary commits pass straight through.
 [ "$MORPH_INTERNAL" = "1" ] && exit 0
+[ -f .morph/config.json ] || exit 0
 [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ] || exit 0
 if [ "$MORPH_NO_GATE" = "1" ]; then
     echo "morph: pre-merge gate bypassed (MORPH_NO_GATE=1)" >&2
@@ -134,11 +147,6 @@ if [ "$MORPH_NO_GATE" = "1" ]; then
 fi
 exec morph hook pre-merge-commit "$@"
 "#;
-
-/// Hooks Morph installs only when nothing else owns them. `pre-commit`
-/// is the hook projects most often use themselves (formatters,
-/// linters); Morph never replaces one, and says so instead.
-const YIELD_TO_EXISTING: &[&str] = &["pre-commit"];
 
 /// Stowaway hooks: passive observers only. Mirror after the fact;
 /// never block git. Installed by default for `morph init`.
@@ -180,6 +188,45 @@ pub fn reference_mode_hooks(
     }
 }
 
+// Hooks and info/exclude are shared by linked worktrees. The index,
+// MERGE_HEAD and rebase state are local to each checkout.
+fn git_directory(root: &Path, option: &str) -> Result<PathBuf, MorphError> {
+    let dot = root.join(".git");
+    if !dot.is_file() {
+        return Ok(dot);
+    }
+    git_path(root, &[option])
+}
+
+fn git_path(root: &Path, args: &[&str]) -> Result<PathBuf, MorphError> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .arg("rev-parse")
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(MorphError::Other(format!(
+            "cannot locate Git directory ({})",
+            args.join(" ")
+        )));
+    }
+    let path = std::str::from_utf8(&output.stdout)
+        .map_err(|_| MorphError::Other("Git directory must have a UTF-8 path".into()))?
+        .trim_end_matches(['\n', '\r']);
+    if path.is_empty() {
+        return Err(MorphError::Other("empty Git directory".into()));
+    }
+    Ok(root.join(path))
+}
+
+pub(crate) fn common_git_dir(root: &Path) -> Result<PathBuf, MorphError> {
+    git_directory(root, "--git-common-dir")
+}
+
+pub fn worktree_git_dir(root: &Path) -> Result<PathBuf, MorphError> {
+    git_directory(root, "--absolute-git-dir")
+}
+
 /// Append `.morph/` to `.git/info/exclude` (creating the file when
 /// missing) so a stray `git add .` can't pull morph state into the
 /// shared repo. This is the Stowaway-mode safety net: the morph user's
@@ -189,7 +236,11 @@ pub fn reference_mode_hooks(
 /// Idempotent. Returns `true` if a new line was written; `false` when
 /// `.morph/` was already present.
 pub fn ensure_morph_in_git_info_exclude(repo_root: &Path) -> Result<bool, MorphError> {
-    let info_dir = repo_root.join(".git").join("info");
+    let info_dir = common_git_dir(repo_root)?.join("info");
+    let store = repo_root.join(".morph");
+    if store.is_dir() {
+        crate::repo::protect_store(&store)?;
+    }
     if !info_dir.exists() {
         std::fs::create_dir_all(&info_dir)
             .map_err(|e| MorphError::Other(format!("create .git/info: {}", e)))?;
@@ -537,6 +588,13 @@ pub fn read_git_commit(repo_root: &Path, sha: &str) -> Result<GitCommitInfo, Mor
     })
 }
 
+/// Git invokes post-commit while replaying a rebase. The per-worktree
+/// rebase directories also work in linked checkouts with a .git file.
+pub fn rebase_in_progress(root: &Path) -> Result<bool, MorphError> {
+    let path = worktree_git_dir(root)?;
+    Ok(path.join("rebase-merge").is_dir() || path.join("rebase-apply").is_dir())
+}
+
 /// Outcome of a `sync_to_head` invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncOutcome {
@@ -580,6 +638,23 @@ pub struct SyncOpts<'a> {
     /// mirror of git HEAD; older commits mirrored in the same sync
     /// (history that predates `morph init`) get none.
     pub attach_pending_sessions: bool,
+}
+
+/// Git can assign the same SHA to independently recorded changes. Prefer
+/// the branch's own tip for checkout, idempotent sync and parent resolution.
+fn prefer_tip(
+    store: &dyn Store,
+    cache: &mut HashMap<String, Hash>,
+    tip: Option<Hash>,
+) -> Result<(), MorphError> {
+    if let Some(h) = tip {
+        if let MorphObject::Commit(c) = store.get(&h)? {
+            if let Some(sha) = c.git_origin_sha {
+                cache.insert(sha, h);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Build a `git_origin_sha → morph_hash` cache covering every morph
@@ -632,6 +707,17 @@ fn build_git_to_morph_cache(store: &dyn Store) -> Result<HashMap<String, Hash>, 
             }
         }
     }
+    // A CLI commit first creates a minimal mirror, then enriches it with
+    // source and evidence. After amend the old tip may be unreachable.
+    // Prefer its last published version over arbitrary directory order.
+    for (sha, h) in store.list_refs("mirrors")? {
+        if !cache.contains_key(&sha)
+            && matches!(store.get(&h), Ok(MorphObject::Commit(c)) if c.git_origin_sha.as_ref()==Some(&sha))
+        {
+            cache.insert(sha, h);
+            visited.insert(h);
+        }
+    }
     // Second pass: include orphaned mirrors. `visited` from the live
     // walk skips the redundant get+decode for already-mapped commits;
     // `entry().or_insert(...)` preserves live-walk mappings when a
@@ -651,7 +737,27 @@ fn build_git_to_morph_cache(store: &dyn Store) -> Result<HashMap<String, Hash>, 
             }
         }
     }
+    prefer_tip(store, &mut cache, crate::commit::resolve_head(store)?)?;
     Ok(cache)
+}
+
+fn mirror_evidence(
+    store: &dyn Store,
+    parents: &[String],
+    sessions: Option<&crate::capture::SessionEvidence>,
+) -> Result<Option<Vec<String>>, MorphError> {
+    let mut refs = sessions
+        .filter(|s| !s.is_empty())
+        .map(|s| s.evidence_refs.clone());
+    if parents.len() > 1 {
+        for parent in parents {
+            if let MorphObject::Commit(c) = store.get(&Hash::from_hex(parent)?)? {
+                refs =
+                    crate::merge::union_evidence_refs(refs.as_deref(), c.evidence_refs.as_deref());
+            }
+        }
+    }
+    Ok(refs)
 }
 
 /// Mirror a single git commit identified by `git_sha` into a Morph
@@ -692,8 +798,15 @@ fn sync_one_commit(
         }
     }
 
-    let identity = crate::identity::identity_pipeline();
-    let pipeline_hash = store.put(&identity)?;
+    let pipeline = match sessions.filter(|s| !s.prompts.is_empty()) {
+        Some(s) => MorphObject::Pipeline(crate::extract::source_pipeline(s.prompts.clone())),
+        None => crate::identity::identity_pipeline(),
+    };
+    let pipeline_hash = match crate::named::inherited(store, &morph_parents)? {
+        Some(hash) => hash,
+        None => store.put(&pipeline)?,
+    };
+    let evidence_refs = mirror_evidence(store, &morph_parents, sessions)?;
     let empty_suite = MorphObject::EvalSuite(crate::objects::EvalSuite {
         cases: vec![],
         metrics: vec![],
@@ -710,6 +823,29 @@ fn sync_one_commit(
     let tree_hash = snapshot_git_tree_to_morph(store, repo_root, git_sha)
         .ok()
         .map(|h| h.to_string());
+    // Ordinary Git merges have no candidate score. Freeze both parent
+    // observations now so a future certification can use this exact bar.
+    let evidence = if let [left, right] = morph_parents.as_slice() {
+        let head = Hash::from_hex(left)?;
+        let other = Hash::from_hex(right)?;
+        let base = crate::objmerge::merge_base(store, &head, &other)?;
+        let policy = crate::policy::read_policy(&morph_dir)?;
+        let comparison = crate::measurement::Comparison::parents(store, head, other, base)?.plan(
+            &crate::objects::EvalSuite {
+                cases: vec![],
+                metrics: vec![],
+            },
+            &policy.directions,
+            &[],
+        );
+        Some(Box::new(crate::measurement::Evidence {
+            version: 1,
+            scores: Default::default(),
+            comparison: Some(comparison),
+        }))
+    } else {
+        None
+    };
     let commit = MorphObject::Commit(Commit {
         tree: tree_hash,
         pipeline: pipeline_hash.to_string(),
@@ -721,13 +857,12 @@ fn sync_one_commit(
             .filter(|s| !s.contributors.is_empty())
             .map(|s| s.contributors.clone()),
         eval_contract: EvalContract {
+            evidence,
             suite: suite_hash.to_string(),
             observed_metrics: BTreeMap::new(),
         },
         env_constraints: None,
-        evidence_refs: sessions
-            .filter(|s| !s.is_empty())
-            .map(|s| s.evidence_refs.clone()),
+        evidence_refs,
         morph_version: morph_version.map(String::from),
         morph_instance: crate::agent::read_instance_id(&morph_dir)?,
         morph_origin: Some(origin.into()),
@@ -793,17 +928,20 @@ fn sync_range(
     origin: &str,
     morph_version: Option<&str>,
     cache: &mut HashMap<String, Hash>,
-    head_sessions: Option<&crate::capture::SessionEvidence>,
+    pending: &Pending,
 ) -> Result<(Option<Hash>, usize), MorphError> {
     let mut last_hash: Option<Hash> = None;
     let mut created = 0usize;
-    for (i, sha) in shas.iter().enumerate() {
+    for sha in shas {
         if let Some(h) = cache.get(sha) {
             last_hash = Some(*h);
             continue;
         }
-        // Session evidence belongs to the newest commit of the span.
-        let sessions = head_sessions.filter(|_| i + 1 == shas.len());
+        // A previous failed callback may have reserved sessions for
+        // an older SHA in this span. Do not move them to today's HEAD.
+        let sessions = pending
+            .reserved(sha)
+            .map(|runs| session_evidence(store, runs));
         let h = sync_one_commit(
             store,
             repo_root,
@@ -811,7 +949,7 @@ fn sync_range(
             origin,
             morph_version,
             cache,
-            sessions,
+            sessions.as_ref(),
         )?;
         last_hash = Some(h);
         created += 1;
@@ -881,16 +1019,17 @@ pub fn path_spellings(path: &Path) -> Vec<std::path::PathBuf> {
 /// and moving one would drop that branch's own newer commits from its
 /// ref. Morph's HEAD detaches onto `mirror` instead, until the next
 /// `git checkout <branch>` re-attaches it.
-fn point_head_at_mirror(
+pub fn point_head_at_mirror(
     store: &dyn Store,
     repo_root: &Path,
     mirror: &Hash,
 ) -> Result<(), MorphError> {
-    if current_git_branch(repo_root)?.is_none() {
+    let Some(branch) = current_git_branch(repo_root)? else {
         return crate::commit::set_head_detached(store, mirror);
+    };
+    if crate::commit::current_branch(store)?.as_ref() != Some(&branch) {
+        crate::commit::set_head_branch(store, &branch)?;
     }
-    let branch = crate::commit::current_branch(store)?
-        .unwrap_or_else(|| crate::commit::DEFAULT_BRANCH.to_string());
     let branch_ref = format!("heads/{}", branch);
     if store.ref_read(&branch_ref)? != Some(*mirror) {
         store.ref_write(&branch_ref, mirror)?;
@@ -906,8 +1045,41 @@ pub fn sync_to_head_with(
     repo_root: &Path,
     opts: &SyncOpts<'_>,
 ) -> Result<SyncOutcome, MorphError> {
+    let mut pending = Pending::open(store, &repo_root.join(".morph"))?;
+    sync_with_sessions(store, repo_root, opts, &mut pending, None, None)
+}
+
+/// Mirror with explicit session selection. The CLI holds the same Pending
+/// guard from validation before Git through the final enriched mirror.
+pub fn sync_with_sessions(
+    store: &dyn Store,
+    repo_root: &Path,
+    opts: &SyncOpts<'_>,
+    pending: &mut Pending,
+    selected: Option<&[Hash]>,
+    expected_sha: Option<&str>,
+) -> Result<SyncOutcome, MorphError> {
+    sync_and_publish(store, repo_root, opts, pending, selected, expected_sha, Ok)
+}
+
+// A reference commit enriches the immutable mirror before the ref moves.
+// Pending receipts are acknowledged only against that final revision.
+fn sync_and_publish(
+    store: &dyn Store,
+    repo_root: &Path,
+    opts: &SyncOpts<'_>,
+    pending: &mut Pending,
+    selected: Option<&[Hash]>,
+    expected_sha: Option<&str>,
+    finalize: impl FnOnce(Hash) -> Result<Hash, MorphError>,
+) -> Result<SyncOutcome, MorphError> {
     let git_sha = match git_head_sha(repo_root)? {
         Some(s) => s,
+        None if selected.is_some_and(|ids| !ids.is_empty()) || expected_sha.is_some() => {
+            return Err(MorphError::Other(
+                "Git HEAD is missing. No session can be attached".into(),
+            ))
+        }
         None => {
             return Ok(SyncOutcome {
                 new_commit: None,
@@ -919,8 +1091,39 @@ pub fn sync_to_head_with(
         }
     };
 
+    if expected_sha.is_some_and(|sha| sha != git_sha) {
+        return Err(MorphError::Other("Git HEAD changed during commit. The sessions remain reserved for their original Git SHA".into()));
+    }
     let mut cache = build_git_to_morph_cache(store)?;
+    pending.check_mirrors(store, &mut cache)?;
+    // An explicit commit or a fresh local post-commit callback is a
+    // new observation, even if the Git object already exists elsewhere.
+    // A repeated callback on this branch still resolves to its own tip.
+    if let Some(h) = cache.get(&git_sha) {
+        if expected_sha.is_some()
+            || (opts.attach_pending_sessions
+                && pending.reserved(&git_sha).is_none()
+                && Some(*h) != crate::commit::resolve_head(store)?)
+        {
+            cache.remove(&git_sha);
+        }
+    }
     if let Some(existing_hash) = cache.get(&git_sha).cloned() {
+        if let Some(runs) = selected.filter(|runs| !runs.is_empty()) {
+            let MorphObject::Commit(c) = store.get(&existing_hash)? else {
+                unreachable!()
+            };
+            if runs.iter().any(|h| {
+                !c.evidence_refs
+                    .iter()
+                    .flatten()
+                    .any(|r| r == &h.to_string())
+            }) {
+                return Err(MorphError::Other(
+                    "HEAD is already mirrored with different sessions".into(),
+                ));
+            }
+        }
         // Hot path. Already mirrored — but the morph branch ref might
         // still point at an old morph commit (e.g. PR 9 fast-forward
         // case: `git merge --ff` advanced git's HEAD to a commit the
@@ -930,6 +1133,7 @@ pub fn sync_to_head_with(
         // the post-commit path because that path always lands a new
         // commit (cache miss).
         point_head_at_mirror(store, repo_root, &existing_hash)?;
+        pending.published(store, existing_hash)?;
         return Ok(SyncOutcome {
             new_commit: None,
             git_sha: Some(git_sha),
@@ -954,63 +1158,55 @@ pub fn sync_to_head_with(
     // first commit in an adopted repository snapshot every old tree.
     // `morph reference-sync --backfill` uses the same bound.
     let morph_dir = repo_root.join(".morph");
+    if opts.attach_pending_sessions {
+        if let Some(bound) = pending.reserved(&git_sha) {
+            if selected.is_some_and(|ids| ids != bound) {
+                return Err(MorphError::Other(format!(
+                    "different sessions reserved for {git_sha}"
+                )));
+            }
+        } else {
+            if selected.is_none() {
+                crate::capture::flush_open_sessions(
+                    store,
+                    &morph_dir,
+                    &path_spellings(repo_root),
+                    opts.morph_version,
+                );
+            }
+            let runs = pending.select(store, selected)?;
+            pending.reserve(&git_sha, &runs)?;
+        }
+    }
     let init_at = crate::repo::read_init_at_git_sha(&morph_dir)?;
     let chain =
         collect_unmirrored_first_parent_ancestry(repo_root, &git_sha, &cache, init_at.as_deref())?;
 
-    // Claim the pending sessions before the commit object exists: a
-    // commit is immutable, so its evidence must be known up front. If
-    // the mirror then fails, the claim is handed back.
-    let claimed = if opts.attach_pending_sessions {
-        // An agent that commits mid-turn has not hit an end-of-turn
-        // hook yet; pull what its transcript holds so far.
-        crate::capture::flush_open_sessions(
-            store,
-            &morph_dir,
-            &path_spellings(repo_root),
-            opts.morph_version,
-        );
-        crate::capture::take_pending_sessions(&morph_dir)?
-    } else {
-        Vec::new()
-    };
-    let sessions = crate::capture::session_evidence(store, &claimed);
-
-    let synced = sync_range(
+    let sessions_attached = pending.reserved(&git_sha).map_or(0, <[Hash]>::len);
+    let (last_hash, created) = sync_range(
         store,
         repo_root,
         &chain,
         opts.origin,
         opts.morph_version,
         &mut cache,
-        Some(&sessions),
-    )
-    .and_then(|(last_hash, created)| {
-        let final_hash = last_hash.ok_or_else(|| {
-            MorphError::Other(
-                "sync_to_head: HEAD unmirrored but ancestry walk produced no commits".into(),
-            )
-        })?;
-        point_head_at_mirror(store, repo_root, &final_hash)?;
-        Ok((final_hash, created))
-    });
-    let (final_hash, created) = match synced {
-        Ok(v) => v,
-        Err(e) => {
-            for run in &claimed {
-                // Best effort: the original error is the one to report.
-                let _ = crate::capture::append_pending_session(&morph_dir, run);
-            }
-            return Err(e);
-        }
-    };
+        pending,
+    )?;
+    let final_hash = last_hash.ok_or_else(|| {
+        MorphError::Other(
+            "sync_to_head: HEAD unmirrored but ancestry walk produced no commits".into(),
+        )
+    })?;
+    let final_hash = finalize(final_hash)?;
+    point_head_at_mirror(store, repo_root, &final_hash)?;
+    pending.published(store, final_hash)?;
 
     Ok(SyncOutcome {
         new_commit: Some(final_hash),
         git_sha: Some(git_sha),
         already_synced: false,
         created,
-        sessions_attached: sessions.sessions,
+        sessions_attached,
     })
 }
 
@@ -1135,22 +1331,10 @@ pub fn run_git_merge_with_morph_internal(
         // Conflicts: `git merge` exits non-zero, leaves
         // `.git/MERGE_HEAD` and unmerged paths. Detect via
         // `git ls-files --unmerged` so we surface the actual paths.
-        let merge_head_path = repo_root.join(".git").join("MERGE_HEAD");
+        let merge_head_path = worktree_git_dir(repo_root)?.join("MERGE_HEAD");
         if merge_head_path.exists() {
-            let unmerged = Command::new("git")
-                .current_dir(repo_root)
-                .arg("ls-files")
-                .arg("--unmerged")
-                .output()
-                .map_err(|e| MorphError::Other(format!("failed to spawn git ls-files: {}", e)))?;
-            let mut paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-            for line in String::from_utf8_lossy(&unmerged.stdout).lines() {
-                if let Some(path) = line.split('\t').nth(1) {
-                    paths.insert(path.to_string());
-                }
-            }
             return Ok(GitMergeOutcome::Conflicts {
-                paths: paths.into_iter().collect(),
+                paths: list_unmerged_paths(repo_root)?,
             });
         }
         // Anything else (malformed branch name, dirty tree, etc.) is
@@ -1247,7 +1431,7 @@ pub fn handle_pre_merge_commit(
     // `MERGE_HEAD` exists. Read both signals and prefer
     // `MERGE_HEAD` when available so the helper works in both
     // paths.
-    let merge_head_path = repo_root.join(".git").join("MERGE_HEAD");
+    let merge_head_path = worktree_git_dir(repo_root)?.join("MERGE_HEAD");
     let other_git_sha = if let Ok(contents) = std::fs::read_to_string(&merge_head_path) {
         contents
             .lines()
@@ -1280,7 +1464,7 @@ pub fn handle_pre_merge_commit(
     // Current parent: ORIG_HEAD captures git HEAD as it was before
     // the merge resolution. Use it when present (clean merge path);
     // fall back to `git rev-parse HEAD` for the conflict path.
-    let orig_head_path = repo_root.join(".git").join("ORIG_HEAD");
+    let orig_head_path = worktree_git_dir(repo_root)?.join("ORIG_HEAD");
     let head_git_sha = if let Ok(contents) = std::fs::read_to_string(&orig_head_path) {
         contents.lines().next().map(|s| s.trim().to_string())
     } else {
@@ -1303,22 +1487,43 @@ pub fn handle_pre_merge_commit(
 
     let mut no_claim_sides: Vec<String> = Vec::new();
 
-    // Each side's current score: its most recent scored commit. A
-    // side with no morph mirror has none; that is "no claim", never a
-    // block.
-    // The incoming branch is judged on its own commits, back to the
-    // merge base, so it does not borrow the shared history's score.
-    let head_metrics = match head_morph.as_ref() {
-        Some(h) => crate::policy::latest_scored_metrics(store, h, None)?,
-        None => std::collections::BTreeMap::new(),
-    };
-    let other_metrics = match (head_morph.as_ref(), other_morph.as_ref()) {
+    let policy = crate::policy::read_policy(&repo_root.join(".morph"))?;
+    let (head_metrics, other_metrics, directions) = match (head_morph, other_morph) {
         (Some(head), Some(other)) => {
-            let base = crate::objmerge::merge_base(store, head, other)?;
-            crate::policy::latest_scored_metrics(store, other, base.as_ref())?
+            let base = crate::objmerge::merge_base(store, &head, &other)?;
+            if let (MorphObject::Commit(left), MorphObject::Commit(right)) =
+                (store.get(&head)?, store.get(&other)?)
+            {
+                if let Some(m) =
+                    crate::named::between(store, base, &left, &right)?.filter(|m| !m.clean())
+                {
+                    return Err(MorphError::Other(m.description()));
+                }
+            }
+            let comparison = crate::measurement::Comparison::parents(store, head, other, base)?
+                .plan(
+                    &crate::objects::EvalSuite {
+                        cases: vec![],
+                        metrics: vec![],
+                    },
+                    &policy.directions,
+                    &[],
+                );
+            comparison.check_comparable()?;
+            (
+                comparison.head.values(),
+                comparison.other.values(),
+                comparison.directions,
+            )
         }
-        (None, Some(other)) => crate::policy::latest_scored_metrics(store, other, None)?,
-        (_, None) => std::collections::BTreeMap::new(),
+        _ => {
+            let score = |tip: Option<Hash>| {
+                tip.map(|h| crate::policy::latest_scored_metrics(store, &h, None))
+                    .transpose()
+                    .map(Option::unwrap_or_default)
+            };
+            (score(head_morph)?, score(other_morph)?, policy.directions)
+        }
     };
 
     // Name the two sides the way the user does: by branch.
@@ -1337,7 +1542,6 @@ pub fn handle_pre_merge_commit(
     // the current one. A better or equal branch merges. Without scores
     // on both sides there is nothing to compare: that is a warning,
     // never a block.
-    let policy = crate::policy::read_policy(&repo_root.join(".morph"))?;
     let violations = if head_metrics.is_empty() || other_metrics.is_empty() {
         Vec::new()
     } else {
@@ -1346,7 +1550,7 @@ pub fn handle_pre_merge_commit(
             &other_label,
             &head_metrics,
             &head_label,
-            &policy.directions,
+            &directions,
             &[],
             crate::merge::MissingScores::OnlyIfRequired(&policy.required_metrics),
         )
@@ -1429,6 +1633,10 @@ fn git_branch_name_for_sha(repo_root: &Path, sha: &str) -> Result<Option<String>
 /// (`git merge --abort` without going through morph) are tolerated.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReferenceMergeBreadcrumb {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<crate::measurement::Comparison>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
     pub other_branch: String,
     pub other_git_sha: String,
     pub head_git_sha: String,
@@ -1566,7 +1774,10 @@ pub fn rebuild_merge_commit(
     // base pipeline with a synthesised review node.
     let base_pipeline = match &opts.user_pipeline {
         Some(s) => Hash::from_hex(s)?,
-        None => Hash::from_hex(&plan.head_commit().pipeline)?,
+        None => match &plan.prompts {
+            Some(result) => result.store(store)?,
+            None => Hash::from_hex(&plan.head_commit().pipeline)?,
+        },
     };
     let final_pipeline = if opts.retired_metrics.is_empty() {
         base_pipeline
@@ -1584,10 +1795,8 @@ pub fn rebuild_merge_commit(
     // Resolve the suite hash. User-supplied `--eval-suite` wins;
     // otherwise we serialize the plan's union (which is already
     // post-retirement-trimmed by `prepare_merge`).
-    let suite_hash = match &opts.user_eval_suite {
-        Some(s) => Hash::from_hex(s)?,
-        None => store.put(&MorphObject::EvalSuite(plan.union_suite.clone()))?,
-    };
+    // prepare_merge already applied any explicit suite and retirements.
+    let suite_hash = store.put(&MorphObject::EvalSuite(plan.union_suite.clone()))?;
 
     // Load the mirror commit so we can preserve everything
     // `sync_one_commit` got right (parents, tree, message,
@@ -1601,16 +1810,24 @@ pub fn rebuild_merge_commit(
             ));
         }
     };
+    // Git parent IDs alone can be ambiguous when prompt histories share a tree.
+    commit.parents = vec![plan.head_hash.to_string(), plan.other_hash.to_string()];
     commit.pipeline = final_pipeline.to_string();
     commit.eval_contract = EvalContract {
+        evidence: Some(plan.evidence(store, &opts.user_metrics, &opts.author)?),
         suite: suite_hash.to_string(),
         observed_metrics: opts.user_metrics.clone(),
     };
-    if commit.evidence_refs.is_none() {
-        commit.evidence_refs = plan.evidence_refs.clone();
-    }
+    commit.evidence_refs = crate::merge::union_evidence_refs(
+        commit.evidence_refs.as_deref(),
+        plan.evidence_refs.as_deref(),
+    );
 
+    let sha = commit.git_origin_sha.clone();
     let new_hash = store.put(&MorphObject::Commit(commit))?;
+    if let Some(sha) = sha {
+        remember_mirror(store, &sha, &new_hash)?;
+    }
     let branch = crate::commit::current_branch(store)?
         .unwrap_or_else(|| crate::commit::DEFAULT_BRANCH.to_string());
     store.ref_write(&format!("heads/{}", branch), &new_hash)?;
@@ -1625,6 +1842,7 @@ pub fn list_unmerged_paths(repo_root: &Path) -> Result<Vec<String>, MorphError> 
     let out = Command::new("git")
         .arg("ls-files")
         .arg("--unmerged")
+        .arg("-z")
         .current_dir(repo_root)
         .output()
         .map_err(|e| MorphError::Other(format!("git ls-files failed: {}", e)))?;
@@ -1636,8 +1854,8 @@ pub fn list_unmerged_paths(repo_root: &Path) -> Result<Vec<String>, MorphError> 
         )));
     }
     let mut paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some(path) = line.split('\t').nth(1) {
+    for line in String::from_utf8_lossy(&out.stdout).split('\0') {
+        if let Some((_, path)) = line.split_once('\t') {
             paths.insert(path.to_string());
         }
     }
@@ -1651,7 +1869,7 @@ pub fn list_unmerged_paths(repo_root: &Path) -> Result<Vec<String>, MorphError> 
 /// the caller can clear breadcrumbs even when git's side is already
 /// clean.
 pub fn run_git_merge_abort_with_morph_internal(repo_root: &Path) -> Result<bool, MorphError> {
-    let merge_head_path = repo_root.join(".git").join("MERGE_HEAD");
+    let merge_head_path = worktree_git_dir(repo_root)?.join("MERGE_HEAD");
     if !merge_head_path.exists() {
         return Ok(false);
     }
@@ -1882,15 +2100,19 @@ pub fn ensure_branch_synced(
         return Ok(BranchSyncOutcome::default());
     }
 
+    let mut pending = Pending::open(store, &repo_root.join(".morph"))?;
     let mut cache = build_git_to_morph_cache(store)?;
     let morph_ref = format!("heads/{}", branch_name);
     let current_morph_branch = store.ref_read(&morph_ref)?;
+    prefer_tip(store, &mut cache, current_morph_branch)?;
+    pending.check_mirrors(store, &mut cache)?;
 
     if let Some(&existing_morph_tip) = cache.get(&git_tip) {
         let already_pointing = current_morph_branch == Some(existing_morph_tip);
         if !already_pointing {
             store.ref_write(&morph_ref, &existing_morph_tip)?;
         }
+        pending.published(store, existing_morph_tip)?;
         return Ok(BranchSyncOutcome {
             created: 0,
             branch_moved: !already_pointing,
@@ -1901,25 +2123,15 @@ pub fn ensure_branch_synced(
     }
 
     let range = git_log_range(repo_root, None, &git_tip)?;
-    let mut last_hash: Option<Hash> = None;
-    let mut created = 0usize;
-    for sha in &range {
-        if let Some(&h) = cache.get(sha) {
-            last_hash = Some(h);
-            continue;
-        }
-        let hash = sync_one_commit(
-            store,
-            repo_root,
-            sha,
-            "git-hook",
-            morph_version,
-            &mut cache,
-            None,
-        )?;
-        last_hash = Some(hash);
-        created += 1;
-    }
+    let (last_hash, created) = sync_range(
+        store,
+        repo_root,
+        &range,
+        "git-hook",
+        morph_version,
+        &mut cache,
+        &pending,
+    )?;
 
     let morph_tip = last_hash.ok_or_else(|| {
         MorphError::Other(format!(
@@ -1933,6 +2145,7 @@ pub fn ensure_branch_synced(
         store.ref_write(&morph_ref, &morph_tip)?;
     }
 
+    pending.published(store, morph_tip)?;
     Ok(BranchSyncOutcome {
         created,
         branch_moved,
@@ -1966,7 +2179,9 @@ pub fn backfill_from_init(
         return Ok(0);
     }
 
+    let mut pending = Pending::open(store, &repo_root.join(".morph"))?;
     let mut cache = build_git_to_morph_cache(store)?;
+    pending.check_mirrors(store, &mut cache)?;
     let (last_hash, created) = sync_range(
         store,
         repo_root,
@@ -1974,7 +2189,7 @@ pub fn backfill_from_init(
         "git-hook",
         morph_version,
         &mut cache,
-        None,
+        &pending,
     )?;
     // Branch ref advances to whichever morph commit corresponds to
     // git HEAD (the last entry of the range). When everything was
@@ -1982,9 +2197,8 @@ pub fn backfill_from_init(
     // morph hash via the cache lookup, so the branch ref is kept
     // accurate even on idempotent re-runs.
     if let Some(hash) = last_hash {
-        let branch = crate::commit::current_branch(store)?
-            .unwrap_or_else(|| crate::commit::DEFAULT_BRANCH.to_string());
-        store.ref_write(&format!("heads/{}", branch), &hash)?;
+        point_head_at_mirror(store, repo_root, &hash)?;
+        pending.published(store, hash)?;
     }
     Ok(created)
 }
@@ -2003,8 +2217,8 @@ pub struct HookInstallReport {
     /// when `install_reference_hooks` is called for Stowaway in a
     /// directory that previously had Solo's `pre-merge-commit` script.
     pub removed: Vec<String>,
-    /// Hooks Morph did not install because the project already has its
-    /// own (`pre-commit`). The caller should say what that costs.
+    pub custom_path: bool,
+    /// Project-managed hooks that the caller should report.
     pub yielded: Vec<String>,
 }
 
@@ -2012,106 +2226,6 @@ impl HookInstallReport {
     pub fn changed(&self) -> bool {
         !self.installed.is_empty() || !self.removed.is_empty()
     }
-}
-
-/// Idempotently install all reference-mode git hooks into the working
-/// tree. Errors when `repo_root` isn't a git working tree, or when a
-/// hook file exists with foreign content (so we never clobber a
-/// user-authored hook). A hook whose contents already match the
-/// canonical script is left alone and reported as already-present.
-///
-/// Detection of "morph wrote this" relies on substring matches
-/// against either the legacy script (`morph reference-sync`) or the
-/// PR-4-and-later marker (`morph hook`). That tolerance lets
-/// upgrades from older binaries succeed without forcing the user to
-/// delete their hooks first.
-pub fn install_reference_hooks(
-    repo_root: &Path,
-    submode: crate::repo::RepoSubmode,
-) -> Result<HookInstallReport, MorphError> {
-    if !is_git_working_tree(repo_root) {
-        return Err(MorphError::Other(
-            "not a git working tree (.git missing)".into(),
-        ));
-    }
-    let hooks_dir = repo_root.join(".git").join("hooks");
-    std::fs::create_dir_all(&hooks_dir)?;
-
-    // PR 10: when downgrading Solo → Stowaway, also remove the
-    // pre-merge-commit hook so plain `git merge` stops being gated.
-    // We only remove hooks we authored (substring marker check) so a
-    // user-authored pre-merge-commit script is never clobbered.
-    let active: std::collections::BTreeSet<&str> = reference_mode_hooks(submode)
-        .iter()
-        .map(|(n, _)| *n)
-        .collect();
-    let all_known: &[&str] = &[
-        "post-commit",
-        "post-checkout",
-        "post-rewrite",
-        "post-merge",
-        "pre-merge-commit",
-        "pre-commit",
-    ];
-
-    let mut report = HookInstallReport::default();
-    for (name, canonical) in reference_mode_hooks(submode) {
-        let hook_path = hooks_dir.join(name);
-        if hook_path.exists() {
-            let existing = std::fs::read_to_string(&hook_path)?;
-            if existing == *canonical {
-                report.already_present.push((*name).into());
-                continue;
-            }
-            // Tolerate older morph-authored scripts (the pre-PR4
-            // post-commit stub called `morph reference-sync`
-            // directly; the PR4-and-later stubs call `morph hook
-            // <event>`). Anything without one of those markers is
-            // assumed to be a user hook we mustn't clobber.
-            let morph_authored =
-                existing.contains("morph hook") || existing.contains("morph reference-sync");
-            if !morph_authored && YIELD_TO_EXISTING.contains(name) {
-                report.yielded.push((*name).into());
-                continue;
-            }
-            if !morph_authored {
-                return Err(MorphError::Other(format!(
-                    "{} hook exists with foreign content; refusing to overwrite \
-                     (move it aside and re-run)",
-                    name
-                )));
-            }
-        }
-        std::fs::write(&hook_path, canonical)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&hook_path)?.permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&hook_path, perms)?;
-        }
-        report.installed.push((*name).into());
-    }
-
-    // Remove any morph-authored hooks that aren't in the active set
-    // (Solo → Stowaway downgrade case). A user-authored hook is left
-    // alone — same marker check as above.
-    for name in all_known {
-        if active.contains(name) {
-            continue;
-        }
-        let hook_path = hooks_dir.join(name);
-        if !hook_path.exists() {
-            continue;
-        }
-        let existing = std::fs::read_to_string(&hook_path)?;
-        if existing.contains("morph hook") || existing.contains("morph reference-sync") {
-            std::fs::remove_file(&hook_path)?;
-            report.removed.push((*name).into());
-        }
-    }
-
-    Ok(report)
 }
 
 /// Backwards-compatible thin wrapper kept so existing callers (and
@@ -2143,6 +2257,15 @@ pub fn current_git_branch(repo_root: &Path) -> Result<Option<String>, MorphError
     } else {
         Ok(Some(s))
     }
+}
+
+/// Index the published mirror separately from intermediate objects sharing
+/// the same Git SHA. The index is local. Reachable history still takes priority.
+pub fn remember_mirror(store: &dyn Store, git_sha: &str, hash: &Hash) -> Result<(), MorphError> {
+    if !matches!(git_sha.len(), 40 | 64) || !git_sha.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(MorphError::Other("invalid git commit ID".into()));
+    }
+    store.ref_write(&format!("mirrors/{git_sha}"), hash)
 }
 
 /// Find the morph commit whose `git_origin_sha` matches the supplied
@@ -2197,7 +2320,6 @@ pub fn handle_post_checkout(
     new_sha: &str,
     branch_flag: &str,
 ) -> Result<CheckoutOutcome, MorphError> {
-    let _ = prev_sha;
     if branch_flag != "1" {
         return Ok(CheckoutOutcome::FileCheckout);
     }
@@ -2205,8 +2327,15 @@ pub fn handle_post_checkout(
         Some(b) => b,
         None => return Ok(CheckoutOutcome::DetachedHead),
     };
+    // A new branch at the current Git SHA starts at the checkout's
+    // previous prompt snapshot. Existing branches keep their own tips.
+    let previous = crate::commit::resolve_head(store)?;
     crate::commit::set_head_branch(store, &git_branch)?;
-    let morph_hash = match lookup_morph_for_git_sha(store, new_sha)? {
+    let mut cache = build_git_to_morph_cache(store)?;
+    if crate::commit::resolve_head(store)?.is_none() && prev_sha == new_sha {
+        prefer_tip(store, &mut cache, previous)?;
+    }
+    let morph_hash = match cache.get(new_sha).copied() {
         Some(h) => h,
         None => {
             return Ok(CheckoutOutcome::NoMatchingMorphCommit {
@@ -2262,18 +2391,23 @@ pub fn handle_post_rewrite(
         ..Default::default()
     };
 
+    let mut pending = Pending::open(store, &repo_root.join(".morph"))?;
     let mut cache = build_git_to_morph_cache(store)?;
 
+    // Git can squash several commits into one. Group by successor in the
+    // supplied replay order, then fold their recordings in that order once.
+    let mut successors = Vec::new();
+    let mut predecessors = BTreeMap::<&str, Vec<&str>>::new();
     for line in rewrite_lines.lines() {
         let mut parts = line.split_whitespace();
-        let old_sha = match parts.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let new_sha = match parts.next() {
-            Some(s) => s,
-            None => continue,
-        };
+        if let (Some(old), Some(new)) = (parts.next(), parts.next()) {
+            if !predecessors.contains_key(new) {
+                successors.push(new);
+            }
+            predecessors.entry(new).or_default().push(old);
+        }
+    }
+    for new_sha in successors {
         let new_morph = if let Some(h) = cache.get(new_sha) {
             *h
         } else {
@@ -2288,36 +2422,76 @@ pub fn handle_post_rewrite(
             )?
         };
 
-        if let Some(old_morph) = cache.get(old_sha).copied() {
-            if old_morph != new_morph {
-                let mut data = BTreeMap::new();
-                data.insert(
-                    "successor".into(),
-                    serde_json::Value::String(new_morph.to_string()),
-                );
-                data.insert(
-                    "git_command".into(),
-                    serde_json::Value::String(command.to_string()),
-                );
-                data.insert(
-                    "old_git_sha".into(),
-                    serde_json::Value::String(old_sha.to_string()),
-                );
-                data.insert(
-                    "new_git_sha".into(),
-                    serde_json::Value::String(new_sha.to_string()),
-                );
-                let annotation = crate::annotate::create_annotation(
-                    &old_morph,
-                    None,
-                    "rewritten".into(),
-                    data,
-                    None,
-                );
-                store.put(&annotation)?;
-                outcome.annotated += 1;
+        let old = &predecessors[new_sha];
+        let mut runs = Vec::new();
+        let mut authored = None;
+        for old_sha in old {
+            if let Some(h) = cache.get(*old_sha) {
+                collect_recordings(store, h, &mut runs)?;
+                if let MorphObject::Commit(c) = store.get(h)? {
+                    if crate::named::from_commit(store, &c)?.is_some() {
+                        authored = Some(c.pipeline);
+                    }
+                }
             }
-            outcome.rewrites.push((old_morph, new_morph));
+        }
+        let mut new_morph = if !runs.is_empty() {
+            // post-commit may already have associated new amend-time work.
+            // Retain that too. Re-measure the rewritten tree separately.
+            collect_recordings(store, &new_morph, &mut runs)?;
+            let sessions = session_evidence(store, &runs);
+            sync_one_commit(
+                store,
+                repo_root,
+                new_sha,
+                "git-hook",
+                morph_version,
+                &mut cache,
+                Some(&sessions),
+            )?
+        } else {
+            new_morph
+        };
+        if let Some(pipeline) = authored {
+            if let MorphObject::Commit(mut successor) = store.get(&new_morph)? {
+                successor.pipeline = pipeline;
+                new_morph = store.put(&MorphObject::Commit(successor))?;
+                cache.insert(new_sha.into(), new_morph);
+            }
+        }
+        remember_mirror(store, new_sha, &new_morph)?;
+        for &old_sha in old {
+            if let Some(old_morph) = cache.get(old_sha).copied() {
+                if old_morph != new_morph {
+                    let mut data = BTreeMap::new();
+                    data.insert(
+                        "successor".into(),
+                        serde_json::Value::String(new_morph.to_string()),
+                    );
+                    data.insert(
+                        "git_command".into(),
+                        serde_json::Value::String(command.to_string()),
+                    );
+                    data.insert(
+                        "old_git_sha".into(),
+                        serde_json::Value::String(old_sha.to_string()),
+                    );
+                    data.insert(
+                        "new_git_sha".into(),
+                        serde_json::Value::String(new_sha.to_string()),
+                    );
+                    let annotation = crate::annotate::create_annotation(
+                        &old_morph,
+                        None,
+                        "rewritten".into(),
+                        data,
+                        None,
+                    );
+                    store.put(&annotation)?;
+                    outcome.annotated += 1;
+                }
+                outcome.rewrites.push((old_morph, new_morph));
+            }
         }
     }
 
@@ -2328,10 +2502,42 @@ pub fn handle_post_rewrite(
                 .unwrap_or_else(|| crate::commit::DEFAULT_BRANCH.to_string());
             store.ref_write(&format!("heads/{}", branch), &h)?;
             crate::commit::set_head_branch(store, &branch)?;
+            pending.published(store, h)?;
         }
     }
 
     Ok(outcome)
+}
+
+/// A Git rewrite changes the subject of an evaluation. Preserve conversation
+/// evidence and exclude evaluation-only runs and their measurements.
+fn collect_recordings(
+    store: &dyn Store,
+    hash: &Hash,
+    runs: &mut Vec<Hash>,
+) -> Result<(), MorphError> {
+    let MorphObject::Commit(commit) = store.get(hash)? else {
+        return Ok(());
+    };
+    let mut traces = std::collections::HashSet::new();
+    for reference in commit.evidence_refs.iter().flatten() {
+        if traces.contains(reference) {
+            continue;
+        }
+        let Ok(h) = Hash::from_hex(reference) else {
+            continue;
+        };
+        if let Ok(MorphObject::Run(run)) = store.get(&h) {
+            traces.insert(run.trace);
+            if !runs.contains(&h)
+                && run.agent.id != "morph-eval-run"
+                && (run.metrics.is_empty() || run.environment.parameters.contains_key("capture"))
+            {
+                runs.push(h);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Count git-hook-origin commits reachable from HEAD whose effective
@@ -2342,6 +2548,7 @@ pub fn handle_post_rewrite(
 /// without `morph_origin == "git-hook"` so older Morph-authored
 /// commits don't count.
 pub fn pending_certifications(store: &dyn Store, head: &Hash) -> Result<Vec<Hash>, MorphError> {
+    let certs = crate::measurement::Certifications::load(store)?;
     let mut pending = Vec::new();
     let mut cursor = Some(*head);
     while let Some(h) = cursor {
@@ -2354,7 +2561,7 @@ pub fn pending_certifications(store: &dyn Store, head: &Hash) -> Result<Vec<Hash
         if !is_git_hook {
             break;
         }
-        let effective = crate::policy::effective_metrics(store, &h)?;
+        let effective = certs.effective_metrics(&h, &c)?;
         if effective.is_empty() {
             pending.push(h);
         }
@@ -3130,15 +3337,14 @@ mod tests {
         let hooks_dir = dir.path().join(".git/hooks");
         std::fs::create_dir_all(&hooks_dir).unwrap();
         std::fs::write(hooks_dir.join("post-checkout"), "#!/bin/sh\necho hi\n").unwrap();
-        let err = install_reference_hooks(dir.path(), crate::repo::RepoSubmode::Stowaway)
-            .expect_err("user-authored hook should be preserved");
-        match err {
-            MorphError::Other(msg) => {
-                assert!(msg.contains("foreign content"));
-                assert!(msg.contains("post-checkout"));
-            }
-            other => panic!("unexpected error: {:?}", other),
-        }
+        let report = install_reference_hooks(dir.path(), crate::repo::RepoSubmode::Stowaway)
+            .expect("preserve the project hook and install the other observers");
+        assert_eq!(report.yielded, ["post-checkout"]);
+        assert_eq!(report.installed.len(), 3);
+        assert_eq!(
+            std::fs::read_to_string(hooks_dir.join("post-checkout")).unwrap(),
+            "#!/bin/sh\necho hi\n"
+        );
     }
 
     #[test]
@@ -3282,6 +3488,7 @@ mod tests {
             author: "test".into(),
             contributors: None,
             eval_contract: EvalContract {
+                evidence: None,
                 suite: suite_hash.to_string(),
                 observed_metrics: BTreeMap::new(),
             },
@@ -3303,6 +3510,7 @@ mod tests {
             author: "test".into(),
             contributors: None,
             eval_contract: EvalContract {
+                evidence: None,
                 suite: suite_hash.to_string(),
                 observed_metrics: BTreeMap::new(),
             },

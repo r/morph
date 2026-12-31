@@ -1,0 +1,94 @@
+# Each checkout owns its queue and undo state, even when Git shares hooks.
+- name: worktree_capture_linked_checkouts_share_hooks_but_keep_their_own_sources
+  init: false
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,os,pathlib,subprocess
+        root=pathlib.Path('primary').absolute()
+        agent=pathlib.Path('linked agent').absolute()
+        def run(repo,*a,**kw):
+            return subprocess.check_output(a,cwd=repo,**kw)
+        def m(repo,*a):
+            return run(repo,'morph',*a)
+        def g(repo,*a):
+            return run(repo,'git',*a)
+        def record(repo,turn):
+            return json.loads(m(repo,'session','record','--agent-id','harness','--session-id','same',
+                '--turn-id','same','--prompt',turn,'--response','done','--json'))['run']
+        root.mkdir()
+        g(root,'init','-qb','trunk')
+        m(root,'init','--solo','--no-agent-capture')
+        g(root,'commit','-qm','one','--allow-empty')
+        assert (root/'.morph/refs/HEAD').read_text().strip()=='ref: heads/trunk'
+        g(root,'worktree','add','-qb','agent/code',str(agent))
+        assert not (agent/'.morph').exists()
+        m(agent,'init','--no-agent-capture')
+        assert (root/'.git/hooks/pre-merge-commit').exists()
+        assert (agent/'.morph/refs/HEAD').read_text().strip()=='ref: heads/agent/code'
+        assert g(agent,'check-ignore','.morph/config.json')
+        a=record(root,'primary')
+        b=record(agent,'second')
+        g(agent,'commit','-qm','two','--allow-empty')
+        assert json.loads(m(agent,'session','status','--json'))['pending']==[]
+        assert json.loads(m(root,'session','status','--json'))['pending'][0]['run']==a
+        assert m(agent,'prompt','show','agent/code')==b'second'
+        assert b in json.loads(m(agent,'show','HEAD'))['evidence_refs']
+        g(root,'commit','-qm','three','--allow-empty')
+        assert m(root,'prompt','show','trunk')==b'primary'
+        assert not json.loads(m(root,'session','status','--json'))['pending']
+        # Conflict state and MERGE_HEAD live in the private Git directory.
+        def commit(text):
+            (agent/'f').write_text(text+'\n')
+            m(agent,'commit','-m',text)
+        commit('base')
+        m(agent,'branch','side')
+        m(agent,'checkout','side')
+        commit('theirs')
+        m(agent,'checkout','agent/code')
+        commit('ours')
+        p=subprocess.run(['morph','merge','side'],cwd=agent,capture_output=True)
+        assert p.returncode and (agent/'.morph/MERGE_REF.json').is_file(),p
+        (agent/'f').write_text('both\n')
+        g(agent,'add','f')
+        m(agent,'merge','--continue')
+        assert len(json.loads(m(agent,'show','HEAD'))['parents'])==2
+        assert m(root,'prompt','show','HEAD')==b'primary'
+        PY
+
+- name: worktree_capture_missed_checkout_hook_never_moves_another_branch
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,os,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        def git(*a):
+            return subprocess.check_output(['git',*a],env=dict(os.environ,MORPH_INTERNAL='1'))
+        m('commit','-m','original')
+        original=m('show','HEAD')
+        git('switch','-qc','task/2')
+        m('session','record','--prompt','branch work','--response','ok')
+        m('commit','-m','branch')
+        assert m('show','main')==original and m('prompt','show','task/2')==b'branch work'
+        assert m('show','HEAD')==m('show','task/2')
+        PY
+
+- name: worktree_capture_detached_enrichment_leaves_main_alone
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        def m(*a,**kw):
+            return subprocess.check_output(['morph',*a],**kw)
+        m('commit','-m','main')
+        before=m('show','main')
+        subprocess.check_call(['git','checkout','-q','--detach','HEAD'])
+        p=m('prompt','write','-',input=b'[{"name":"alpha","text":"experiment"}]').decode().strip()
+        m('commit','-m','experiment','--pipeline',p,'--metrics','{"x":1}')
+        assert m('show','main')==before
+        assert json.loads(m('show','HEAD'))['pipeline']==p
+        assert json.loads(m('prompt','show','HEAD','--json'))[0]['text']=='experiment'
+        subprocess.check_call(['git','checkout','-q','main'])
+        assert m('show','HEAD')==before
+        PY

@@ -5,8 +5,11 @@ edition = "2021"
 description = "Morph VCS core: object model, content addressing, storage"
 
 [dependencies]
+schemars = { version = "1.0", optional = true }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# Reading a recorded score or numeric tool field must reproduce its exact
+# floating-point value or the canonical object ID changes on reserialization.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 serde_yaml = "0.9"
 sha2 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }

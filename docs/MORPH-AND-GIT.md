@@ -69,13 +69,13 @@ git push origin main
 ```
 
 The post-commit hook mirrors the git commit into Morph. It also
-attaches the agent sessions recorded since the previous commit: their
+attaches the pending agent sessions: their
 Runs and Traces become the commit's `evidence_refs`, and the agent
 becomes a contributor. It works the same when the agent runs
 `git commit` itself.
 
 ```bash
-morph status       # Agent sessions: 2 recorded since the last commit
+morph status       # Agent sessions: 2 pending
 morph show HEAD    # evidence_refs: the sessions behind this commit
 ```
 
@@ -117,9 +117,15 @@ recent result would otherwise be reused.
 identity (`--author`, `MORPH_AUTHOR_NAME`/`MORPH_AUTHOR_EMAIL`, then
 `morph config user.name`/`user.email`).
 
-If your agent has the `morph-mcp` server, do not commit through its
-write tools. `morph_commit` creates a Morph commit with no git commit
-behind it. Commit with `git commit` or the `morph commit` CLI.
+For an agent, prefer `morph commit --staged --no-auto-run --session RUN
+-m "Subject" --json` after staging exactly the intended files. Repeat
+`--session` for more receipts. Use `morph session status RUN --json` to check
+the publication, or the [recovery instructions](HARNESSES.md#recover-before-retrying-a-commit)
+if Git advanced before Morph.
+
+With MCP use `morph_git_stage` and `morph_commit` with `git_staged:true`
+for the Git index. `morph_stage` and the default `morph_commit` operate
+only on the Morph store. See the [harness guide](HARNESSES.md).
 
 ### Branching and merging
 

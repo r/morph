@@ -52,6 +52,7 @@ pub fn revert_commit(
         author: author.unwrap_or_else(|| target.author.clone()),
         contributors: None,
         eval_contract: EvalContract {
+            evidence: None,
             suite: target.eval_contract.suite.clone(),
             observed_metrics: BTreeMap::new(),
         },
@@ -112,6 +113,7 @@ mod tests {
             author: "test".into(),
             contributors: None,
             eval_contract: EvalContract {
+                evidence: None,
                 suite: suite_hash.to_string(),
                 observed_metrics: BTreeMap::new(),
             },

@@ -137,29 +137,32 @@
       if (s == null) return '';
       const div = document.createElement('div');
       div.textContent = String(s);
-      return div.innerHTML;
+      return div.innerHTML.replaceAll('"', '&quot;');
     }
 
     function renderDetail(obj, hash) {
-      if (obj.Run) {
-        const r = obj.Run;
-        let html = `<div class="section"><h2>Run</h2><p class="hash">${escapeHtml(hash)}</p><p>Agent: ${escapeHtml(r.agent?.id)} ${escapeHtml(r.agent?.version)}</p><p>Pipeline: <a data-fetch="${escapeHtml(r.pipeline)}">${escapeHtml((r.pipeline||'').slice(0,12))}…</a></p><p>Trace: <a data-fetch="${escapeHtml(r.trace)}">${escapeHtml((r.trace||'').slice(0,12))}…</a></p><button class="btn" data-fetch="${escapeHtml(r.trace)}">View prompt / response</button></div>`;
+      if (obj.type === 'run') {
+        const r = obj;
+        let html = `<div class="section"><h2>Run</h2><p class="hash">${escapeHtml(hash)}</p><p>Agent: ${escapeHtml(r.agent?.id)} ${escapeHtml(r.agent?.version)}</p><p>Pipeline: <a data-fetch="${escapeHtml(r.pipeline)}">${escapeHtml((r.pipeline||'').slice(0,12))}…</a></p><p>Trace: <a data-fetch="${escapeHtml(r.trace)}">${escapeHtml((r.trace||'').slice(0,12))}…</a></p><button class="btn" data-fetch="${escapeHtml(r.trace)}">View full trace</button></div>`;
         detailEl.innerHTML = html;
         detailEl.querySelectorAll('[data-fetch]').forEach(el => { el.addEventListener('click', (e) => { e.preventDefault(); loadObject(el.dataset.fetch); }); });
         return;
       }
-      if (obj.Trace && Array.isArray(obj.Trace.events)) {
-        const events = obj.Trace.events;
+      if (obj.type === 'trace' && Array.isArray(obj.events)) {
+        const events = obj.events;
         let html = '<div class="section"><h2>Trace</h2><p class="hash">' + escapeHtml(hash) + '</p></div>';
         events.forEach(ev => {
-          const text = (ev.payload && ev.payload.text) ? escapeHtml(ev.payload.text) : '(no text)';
-          html += `<div class="section"><h2>${escapeHtml(ev.kind || '')}</h2><div class="prompt-body">${text}</div></div>`;
+          const {text, ...fields} = ev.payload || {};
+          html += `<div class="section"><h2>#${ev.seq} · ${escapeHtml(ev.kind)} · ${escapeHtml(ev.ts)}</h2>`;
+          if (typeof text === 'string') html += `<div class="prompt-body">${escapeHtml(text)}</div>`;
+          if (Object.keys(fields).length) html += `<pre class="detail-pre">${escapeHtml(JSON.stringify(fields, null, 2))}</pre>`;
+          html += '</div>';
         });
         detailEl.innerHTML = html;
         return;
       }
-      if (obj.Commit) {
-        const c = obj.Commit;
+      if (obj.type === 'commit') {
+        const c = obj;
         let html = `<div class="section"><h2>Commit</h2><p class="hash">${escapeHtml(hash)}</p><p>${escapeHtml(c.message)}</p><p style="font-size:0.8rem;color:#a1a1aa">${escapeHtml(c.author)} · ${escapeHtml(c.timestamp)}</p></div>`;
         if (c.tree) html += `<div class="section"><h2>Tree</h2><p><a data-fetch="${escapeHtml(c.tree)}">${escapeHtml(c.tree.slice(0,12))}…</a></p></div>`;
         html += `<div class="section"><h2>Pipeline</h2><p><a data-fetch="${escapeHtml(c.pipeline)}">${escapeHtml((c.pipeline||'').slice(0,12))}…</a></p></div>`;
@@ -167,8 +170,8 @@
         detailEl.querySelectorAll('[data-fetch]').forEach(el => { el.addEventListener('click', (e) => { e.preventDefault(); loadObject(el.dataset.fetch); }); });
         return;
       }
-      if (obj.Tree && obj.Tree.entries) {
-        const entries = obj.Tree.entries;
+      if (obj.type === 'tree' && obj.entries) {
+        const entries = obj.entries;
         let html = '<div class="section"><h2>Tree</h2><p class="hash">' + escapeHtml(hash) + '</p><ul style="list-style:none;padding:0;margin:0.25rem 0">';
         entries.forEach(e => { html += `<li><a data-fetch="${escapeHtml(e.hash)}">${escapeHtml(e.name)}</a> <span class="hash">${escapeHtml((e.hash||'').slice(0,12))}…</span></li>`; });
         html += '</ul></div>';
@@ -176,8 +179,8 @@
         detailEl.querySelectorAll('[data-fetch]').forEach(el => { el.addEventListener('click', (e) => { e.preventDefault(); loadObject(el.dataset.fetch); }); });
         return;
       }
-      if (obj.Blob && obj.Blob.kind === 'prompt' && obj.Blob.content) {
-        const c = obj.Blob.content;
+      if (obj.type === 'blob' && obj.kind === 'prompt' && obj.content) {
+        const c = obj.content;
         const text = (c.text != null ? c.text : c.body) || '';
         const response = c.response != null ? c.response : '';
         let html = '<div class="section"><h2>Prompt</h2><p class="hash">' + escapeHtml(hash) + '</p></div>';
@@ -187,7 +190,7 @@
         detailEl.innerHTML = html;
         return;
       }
-      if (obj.Blob || obj.Pipeline || obj.EvalSuite) {
+      if (obj.type === 'blob' || obj.type === 'pipeline' || obj.type === 'eval_suite') {
         detailEl.innerHTML = '<div class="section"><h2>Object</h2><p class="hash">' + escapeHtml(hash) + '</p><pre class="detail-pre">' + escapeHtml(JSON.stringify(obj, null, 2)) + '</pre></div>';
         return;
       }

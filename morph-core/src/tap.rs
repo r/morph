@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 /// A single step extracted from a trace: one user turn + the assistant's
 /// response and any tool interactions that follow.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TapStep {
     pub prompt: String,
     pub response: String,
@@ -26,6 +26,8 @@ pub struct TapStep {
 /// Normalized representation of a trace event for export.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TapEvent {
+    #[serde(default)]
+    pub id: String,
     pub seq: u64,
     pub kind: String,
     pub ts: String,
@@ -75,14 +77,19 @@ impl TapTokenUsage {
         TapTokenUsage {
             input_tokens: input,
             output_tokens: output,
-            cache_read_tokens: get("cache_read_tokens"),
-            cache_write_tokens: get("cache_write_tokens"),
+            cache_read_tokens: get("cache_read_tokens").or_else(|| get("cache_read_input_tokens")),
+            cache_write_tokens: get("cache_write_tokens")
+                .or_else(|| get("cache_creation_input_tokens")),
             total_tokens: total,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.input_tokens.is_none() && self.output_tokens.is_none() && self.total_tokens.is_none()
+        self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.total_tokens.is_none()
+            && self.cache_read_tokens.is_none()
+            && self.cache_write_tokens.is_none()
     }
 }
 
@@ -206,6 +213,7 @@ fn event_text(event: &TraceEvent) -> Option<&str> {
 
 fn extract_tap_event(event: &TraceEvent) -> TapEvent {
     TapEvent {
+        id: event.id.clone(),
         seq: event.seq,
         kind: event.kind.clone(),
         ts: event.ts.clone(),
@@ -229,41 +237,31 @@ fn extract_tool_call(event: &TraceEvent) -> TapToolCall {
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
             }),
-        input: event
-            .payload
-            .get("input")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| {
-                event
-                    .payload
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            }),
+        input: payload_text(event, "input").or_else(|| payload_text(event, "text")),
         output: None,
         error: None,
     }
 }
 
+fn payload_text(event: &TraceEvent, key: &str) -> Option<String> {
+    event
+        .payload
+        .get(key)
+        .filter(|v| !v.is_null())
+        .map(|v| match v {
+            serde_json::Value::String(s) => s.clone(),
+            _ => v.to_string(),
+        })
+}
+
 fn extract_tool_result(event: &TraceEvent) -> (Option<String>, Option<String>) {
-    let output = event
-        .payload
-        .get("output")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .or_else(|| {
-            event
-                .payload
-                .get("text")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        });
-    let error = event
-        .payload
-        .get("error")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let output = payload_text(event, "output")
+        .or_else(|| payload_text(event, "text"))
+        .or_else(|| payload_text(event, "content"));
+    let mut error = payload_text(event, "error");
+    if error.is_none() && event.payload.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+        error.clone_from(&output);
+    }
     (output, error)
 }
 
@@ -281,18 +279,9 @@ fn extract_file_event(event: &TraceEvent) -> TapFileEvent {
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
             }),
-        content: event
-            .payload
-            .get("content")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| {
-                event
-                    .payload
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            }),
+        content: payload_text(event, "new_content")
+            .or_else(|| payload_text(event, "content"))
+            .or_else(|| payload_text(event, "text")),
     }
 }
 
@@ -304,74 +293,45 @@ fn extract_file_event(event: &TraceEvent) -> TapFileEvent {
 /// call still waiting for a result. See [`pair_tool_result`].
 fn group_into_steps(events: &[TraceEvent]) -> Vec<TapStep> {
     let mut steps: Vec<TapStep> = Vec::new();
-    let mut current: Option<TapStep> = None;
-
     for event in events {
         let kind = &event.kind;
-
+        // A segment can start in the middle of a turn. Keep everything
+        // preceding the first prompt, including tools without a reply.
+        if steps.is_empty() || is_prompt(kind) {
+            steps.push(TapStep::default());
+        }
+        let step = steps.last_mut().expect("created above");
+        step.events.push(extract_tap_event(event));
         if is_prompt(kind) {
-            if let Some(step) = current.take() {
-                steps.push(step);
+            step.prompt = event_text(event).unwrap_or_default().to_owned();
+        } else if is_response(kind) {
+            let text = event_text(event).unwrap_or_default();
+            if !text.is_empty() && !step.response.is_empty() {
+                step.response.push_str("\n\n");
             }
-            current = Some(TapStep {
-                prompt: event_text(event).unwrap_or("").to_string(),
-                response: String::new(),
-                tool_calls: Vec::new(),
-                file_reads: Vec::new(),
-                file_edits: Vec::new(),
-                events: vec![extract_tap_event(event)],
-            });
-        } else if let Some(ref mut step) = current {
-            step.events.push(extract_tap_event(event));
-
-            if is_response(kind) {
-                let text = event_text(event).unwrap_or("");
-                if !text.is_empty() {
-                    if !step.response.is_empty() {
-                        step.response.push_str("\n\n");
-                    }
-                    step.response.push_str(text);
-                }
-            } else if is_tool_call(kind) {
-                step.tool_calls.push(extract_tool_call(event));
-            } else if is_tool_result(kind) {
-                let (output, error) = extract_tool_result(event);
-                pair_tool_result(step, event, output, error);
-            } else if is_file_read(kind) {
-                step.file_reads.push(extract_file_event(event));
-            } else if is_file_edit(kind) {
-                step.file_edits.push(extract_file_event(event));
-            }
-        } else {
-            // Events before any prompt — create a synthetic step
-            if is_response(kind) {
-                let step = TapStep {
-                    prompt: String::new(),
-                    response: event_text(event).unwrap_or("").to_string(),
-                    tool_calls: Vec::new(),
-                    file_reads: Vec::new(),
-                    file_edits: Vec::new(),
-                    events: vec![extract_tap_event(event)],
-                };
-                current = Some(step);
-            }
+            step.response.push_str(text);
+        } else if is_tool_call(kind) {
+            step.tool_calls.push(extract_tool_call(event));
+        } else if is_tool_result(kind) {
+            let (output, error) = extract_tool_result(event);
+            pair_tool_result(step, event, output, error);
+        } else if is_file_read(kind) {
+            step.file_reads.push(extract_file_event(event));
+        } else if is_file_edit(kind) {
+            step.file_edits.push(extract_file_event(event));
         }
     }
-
-    if let Some(step) = current {
-        steps.push(step);
-    }
-
     steps
 }
 
-/// The id that ties a tool call to its result, under either key
+/// The id that ties a tool call to its result, under the keys
 /// recorders use.
 fn call_id(event: &TraceEvent) -> Option<&str> {
     event
         .payload
         .get("call_id")
         .or_else(|| event.payload.get("tool_call_id"))
+        .or_else(|| event.payload.get("tool_use_id"))
         .and_then(|v| v.as_str())
 }
 
@@ -412,7 +372,18 @@ fn load_run_and_trace(
     store: &dyn Store,
     run_hash: &Hash,
 ) -> Result<(Run, Trace, Hash), MorphError> {
+    let run = read_run(store, run_hash)?;
+    let (trace, trace_hash) = read_trace(store, &run)?;
+    Ok((run, trace, trace_hash))
+}
+
+fn read_run(store: &dyn Store, run_hash: &Hash) -> Result<Run, MorphError> {
     let obj = store.get(run_hash)?;
+    if store.hash_object(&obj)? != *run_hash {
+        return Err(MorphError::Serialization(format!(
+            "run hash mismatch for {run_hash}"
+        )));
+    }
     let run = match obj {
         MorphObject::Run(r) => r,
         _ => {
@@ -422,8 +393,12 @@ fn load_run_and_trace(
             )))
         }
     };
+    Ok(run)
+}
+
+fn read_trace(store: &dyn Store, run: &Run) -> Result<(Trace, Hash), MorphError> {
     let trace_hash = Hash::from_hex(&run.trace)?;
-    let trace = match store.get(&trace_hash)? {
+    let trace = match store.get_filtered(&trace_hash, |_| true)? {
         MorphObject::Trace(t) => t,
         _ => {
             return Err(MorphError::Serialization(format!(
@@ -432,12 +407,17 @@ fn load_run_and_trace(
             )))
         }
     };
-    Ok((run, trace, trace_hash))
+    Ok((trace, trace_hash))
 }
 
 /// Extract a complete task from a single run.
 pub fn extract_task(store: &dyn Store, run_hash: &Hash) -> Result<TapTask, MorphError> {
-    let (run, trace, trace_hash) = load_run_and_trace(store, run_hash)?;
+    let run = read_run(store, run_hash)?;
+    task_from_run(store, run_hash, run)
+}
+
+fn task_from_run(store: &dyn Store, hash: &Hash, run: Run) -> Result<TapTask, MorphError> {
+    let (trace, trace_hash) = read_trace(store, &run)?;
     let steps = group_into_steps(&trace.events);
     let event_count = trace.events.len();
     let step_count = steps.len();
@@ -451,7 +431,7 @@ pub fn extract_task(store: &dyn Store, run_hash: &Hash) -> Result<TapTask, Morph
     let token_usage = TapTokenUsage::from_parameters(&run.environment.parameters);
 
     Ok(TapTask {
-        run_hash: run_hash.to_string(),
+        run_hash: hash.to_string(),
         trace_hash: trace_hash.to_string(),
         model: run.environment.model.clone(),
         agent: run.agent.id.clone(),
@@ -514,6 +494,14 @@ pub fn diagnose_run(store: &dyn Store, run_hash: &Hash) -> Result<TapDiagnostic,
 
     let mut issues = Vec::new();
 
+    if trace.events.iter().any(|e| {
+        e.payload
+            .values()
+            .filter_map(|v| v.as_str())
+            .any(|s| s.ends_with("... [truncated]") || s.ends_with("…[truncated]"))
+    }) {
+        issues.push("possible truncation marker from an older recorder".into());
+    }
     if !has_prompt {
         issues.push("no prompt/user event found".into());
     }
@@ -681,6 +669,9 @@ pub struct TapEvalCase {
     pub expected_response: String,
     pub step_index: usize,
     pub total_steps: usize,
+    /// Agentic exports retain the original ordered events as well as summaries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<TapEvent>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<TapToolCall>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -705,20 +696,42 @@ pub fn export_eval_cases(
     store: &dyn Store,
     mode: &ExportMode,
 ) -> Result<Vec<TapEvalCase>, MorphError> {
-    let run_hashes = store.list(ObjectType::Run)?;
     let mut cases = Vec::new();
-
-    for run_hash in &run_hashes {
-        match extract_task(store, run_hash) {
-            Ok(task) => {
-                let task_cases = task_to_eval_cases(&task, mode);
-                cases.extend(task_cases);
-            }
-            Err(_) => continue,
-        }
-    }
-
+    visit_tasks(store, &TapFilter::default(), |_, task| {
+        cases.extend(eval_cases(&task, mode));
+        Ok(())
+    })?;
     Ok(cases)
+}
+
+/// Serialize one case at a time, retaining just the current task and
+/// its context. Unreadable matching runs must never silently disappear.
+pub fn write_eval_cases(
+    store: &dyn Store,
+    filter: &TapFilter,
+    mode: &ExportMode,
+    out: impl std::io::Write,
+) -> Result<usize, MorphError> {
+    use serde::ser::{SerializeSeq, Serializer};
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(out);
+    let mut serializer = serde_json::Serializer::pretty(&mut out);
+    let mut seq = serializer
+        .serialize_seq(None)
+        .map_err(std::io::Error::other)?;
+    let mut count = 0;
+    visit_tasks(store, filter, |_, task| {
+        for case in eval_cases(&task, mode) {
+            seq.serialize_element(&case)
+                .map_err(std::io::Error::other)?;
+            count += 1;
+        }
+        Ok(())
+    })?;
+    seq.end().map_err(std::io::Error::other)?;
+    writeln!(out)?;
+    out.flush()?;
+    Ok(count)
 }
 
 /// Compute detailed statistics for a single trace (for debugging).
@@ -789,51 +802,62 @@ pub fn trace_stats(store: &dyn Store, trace_hash: &Hash) -> Result<TapTraceStats
 
 /// List run hashes that match the given filter criteria.
 pub fn filter_runs(store: &dyn Store, filter: &TapFilter) -> Result<Vec<Hash>, MorphError> {
-    let all_runs = store.list(ObjectType::Run)?;
     let mut matched = Vec::new();
-
-    for run_hash in &all_runs {
-        match load_run_and_trace(store, run_hash) {
-            Ok((run, trace, _)) => {
-                if let Some(ref model) = filter.model {
-                    if !run.environment.model.contains(model.as_str()) {
-                        continue;
-                    }
-                }
-                if let Some(ref agent) = filter.agent {
-                    if !run.agent.id.contains(agent.as_str()) {
-                        continue;
-                    }
-                }
-                if let Some(min) = filter.min_steps {
-                    let steps = group_into_steps(&trace.events);
-                    if steps.len() < min {
-                        continue;
-                    }
-                }
-                if let Some(want_tools) = filter.has_tool_calls {
-                    let has_tools = trace.events.iter().any(|e| is_tool_call(&e.kind));
-                    if has_tools != want_tools {
-                        continue;
-                    }
-                }
-                matched.push(*run_hash);
-            }
-            Err(_) => continue,
-        }
-    }
-
+    visit_tasks(store, filter, |hash, _| {
+        matched.push(hash);
+        Ok(())
+    })?;
     Ok(matched)
+}
+
+fn visit_tasks(
+    store: &dyn Store,
+    filter: &TapFilter,
+    mut visit: impl FnMut(Hash, TapTask) -> Result<(), MorphError>,
+) -> Result<(), MorphError> {
+    for hash in store.list(ObjectType::Run)? {
+        let run = read_run(store, &hash)?;
+        if filter
+            .model
+            .as_ref()
+            .is_some_and(|m| !run.environment.model.contains(m))
+            || filter
+                .agent
+                .as_ref()
+                .is_some_and(|a| !run.agent.id.contains(a))
+        {
+            continue;
+        }
+        let task = task_from_run(store, &hash, run)?;
+        if filter.min_steps.is_some_and(|min| task.steps.len() < min)
+            || filter.has_tool_calls.is_some_and(|want| {
+                task.steps.iter().any(|step| !step.tool_calls.is_empty()) != want
+            })
+        {
+            continue;
+        }
+        visit(hash, task)?;
+    }
+    Ok(())
 }
 
 /// Convert a single task into eval cases (public API for filtered export).
 pub fn task_to_eval_cases(task: &TapTask, mode: &ExportMode) -> Vec<TapEvalCase> {
-    let mut cases = Vec::new();
+    eval_cases(task, mode).collect()
+}
+
+fn eval_cases<'a>(
+    task: &'a TapTask,
+    mode: &'a ExportMode,
+) -> impl Iterator<Item = TapEvalCase> + 'a {
     let mut accumulated_context = Vec::new();
 
-    for (i, step) in task.steps.iter().enumerate() {
-        if step.prompt.is_empty() && step.response.is_empty() {
-            continue;
+    task.steps.iter().enumerate().filter_map(move |(i, step)| {
+        if matches!(mode, ExportMode::PromptOnly)
+            && step.prompt.is_empty()
+            && step.response.is_empty()
+        {
+            return None;
         }
 
         let context = match mode {
@@ -860,7 +884,7 @@ pub fn task_to_eval_cases(task: &TapTask, mode: &ExportMode) -> Vec<TapEvalCase>
             _ => Vec::new(),
         };
 
-        cases.push(TapEvalCase {
+        let case = TapEvalCase {
             run_hash: task.run_hash.clone(),
             model: task.model.clone(),
             agent: task.agent.clone(),
@@ -869,28 +893,32 @@ pub fn task_to_eval_cases(task: &TapTask, mode: &ExportMode) -> Vec<TapEvalCase>
             expected_response: step.response.clone(),
             step_index: i,
             total_steps: task.steps.len(),
+            events: if matches!(mode, ExportMode::Agentic) {
+                step.events.clone()
+            } else {
+                Vec::new()
+            },
             tool_calls,
             file_reads,
             file_edits,
-        });
+        };
 
-        // Accumulate context for subsequent steps, including file contents
-        if !step.response.is_empty() {
+        if matches!(mode, ExportMode::PromptOnly) || i + 1 == task.steps.len() {
+            return Some(case);
+        }
+        // Accumulate full context, including a prompt with no assistant reply.
+        if !step.prompt.is_empty() || !step.response.is_empty() {
             accumulated_context.push(format!(
                 "[Step {}] User: {}\nAssistant: {}",
                 i + 1,
-                truncate(&step.prompt, 200),
-                truncate(&step.response, 500),
+                step.prompt,
+                step.response,
             ));
         }
         for fr in &step.file_reads {
             match (&fr.path, &fr.content) {
                 (Some(path), Some(content)) => {
-                    accumulated_context.push(format!(
-                        "[File read: {}]\n{}",
-                        path,
-                        truncate(content, 1000),
-                    ));
+                    accumulated_context.push(format!("[File read: {}]\n{}", path, content,));
                 }
                 (Some(path), None) => {
                     accumulated_context.push(format!("[File read: {}]", path));
@@ -901,11 +929,7 @@ pub fn task_to_eval_cases(task: &TapTask, mode: &ExportMode) -> Vec<TapEvalCase>
         for fe in &step.file_edits {
             match (&fe.path, &fe.content) {
                 (Some(path), Some(content)) => {
-                    accumulated_context.push(format!(
-                        "[File edit: {}]\n{}",
-                        path,
-                        truncate(content, 1000),
-                    ));
+                    accumulated_context.push(format!("[File edit: {}]\n{}", path, content,));
                 }
                 (Some(path), None) => {
                     accumulated_context.push(format!("[File edit: {}]", path));
@@ -916,21 +940,11 @@ pub fn task_to_eval_cases(task: &TapTask, mode: &ExportMode) -> Vec<TapEvalCase>
         for tc in &step.tool_calls {
             let name = tc.name.as_deref().unwrap_or("tool");
             if let Some(ref output) = tc.output {
-                accumulated_context.push(format!("[Tool: {}] {}", name, truncate(output, 500),));
+                accumulated_context.push(format!("[Tool: {}] {}", name, output,));
             }
         }
-    }
-
-    cases
-}
-
-fn truncate(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        s
-    } else {
-        let end = s.floor_char_boundary(max);
-        &s[..end]
-    }
+        Some(case)
+    })
 }
 
 #[cfg(test)]

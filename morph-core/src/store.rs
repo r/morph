@@ -148,8 +148,39 @@ impl MorphObject {
 pub trait Store {
     fn put(&self, object: &MorphObject) -> Result<Hash, MorphError>;
     fn get(&self, hash: &Hash) -> Result<MorphObject, MorphError>;
+    /// Validate a content ID before using an object as source or evidence.
+    /// Rehash the decoded value so older, indented JSON remains readable.
+    fn get_verified(&self, hash: &Hash) -> Result<MorphObject, MorphError> {
+        let obj = self.get(hash)?;
+        if self.hash_object(&obj)? != *hash {
+            return Err(MorphError::Serialization(format!(
+                "{} hash mismatch for {hash}",
+                obj.kind_str()
+            )));
+        }
+        Ok(obj)
+    }
+
+    /// Read an object for inspection. If it is a trace, return only the
+    /// matching events. This projection must never be re-stored as the original.
+    fn get_filtered(
+        &self,
+        hash: &Hash,
+        keep: fn(&crate::objects::TraceEvent) -> bool,
+    ) -> Result<MorphObject, MorphError> {
+        let mut obj = self.get_verified(hash)?;
+        if let MorphObject::Trace(t) = &mut obj {
+            t.events.retain(keep);
+        }
+        Ok(obj)
+    }
     fn has(&self, hash: &Hash) -> Result<bool, MorphError>;
     fn list(&self, type_filter: ObjectType) -> Result<Vec<Hash>, MorphError>;
+    /// Certification annotations attached to this branch's commits. These
+    /// can change without advancing the ref, including after a failed test.
+    fn certifications(&self, tip: &Hash) -> Result<Vec<Hash>, MorphError> {
+        crate::sync::certifications(self, tip)
+    }
     fn ref_read(&self, name: &str) -> Result<Option<Hash>, MorphError>;
     fn ref_write(&self, name: &str, hash: &Hash) -> Result<(), MorphError>;
     /// Raw ref content (e.g. "ref: heads/main\n" or a hash string). Used for HEAD.
@@ -313,11 +344,21 @@ impl Store for Box<dyn Store + '_> {
     fn get(&self, hash: &Hash) -> Result<MorphObject, MorphError> {
         self.as_ref().get(hash)
     }
+    fn get_filtered(
+        &self,
+        hash: &Hash,
+        keep: fn(&crate::objects::TraceEvent) -> bool,
+    ) -> Result<MorphObject, MorphError> {
+        self.as_ref().get_filtered(hash, keep)
+    }
     fn has(&self, hash: &Hash) -> Result<bool, MorphError> {
         self.as_ref().has(hash)
     }
     fn list(&self, tf: ObjectType) -> Result<Vec<Hash>, MorphError> {
         self.as_ref().list(tf)
+    }
+    fn certifications(&self, tip: &Hash) -> Result<Vec<Hash>, MorphError> {
+        self.as_ref().certifications(tip)
     }
     fn ref_read(&self, name: &str) -> Result<Option<Hash>, MorphError> {
         self.as_ref().ref_read(name)
@@ -359,7 +400,24 @@ impl Store for Box<dyn Store + '_> {
 
 // ── Filesystem-backed store ──────────────────────────────────────────
 
-type HashFn = fn(&MorphObject) -> Result<Hash, MorphError>;
+/// Both canonical objects and streamed traces must use the same object ID.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ObjectHash {
+    Sha256,
+    GitSha256,
+}
+
+impl ObjectHash {
+    pub(crate) fn digest(self, bytes: u64) -> sha2::Sha256 {
+        use sha2::Digest;
+        let mut hash = sha2::Sha256::new();
+        if self == Self::GitSha256 {
+            hash.update(format!("blob {bytes}\0"));
+        }
+        hash
+    }
+}
 
 /// Layout of the objects directory on disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,7 +434,7 @@ pub enum ObjectLayout {
 /// while v0.2+ stores use `content_hash_git` (Git blob-format SHA-256).
 pub struct FsStore {
     root: PathBuf,
-    hash_fn: HashFn,
+    pub(crate) scheme: ObjectHash,
     layout: ObjectLayout,
 }
 
@@ -385,7 +443,7 @@ impl FsStore {
     pub fn new(root: impl AsRef<Path>) -> Self {
         FsStore {
             root: root.as_ref().to_path_buf(),
-            hash_fn: crate::content_hash,
+            scheme: ObjectHash::Sha256,
             layout: ObjectLayout::Flat,
         }
     }
@@ -394,7 +452,7 @@ impl FsStore {
     pub fn new_git(root: impl AsRef<Path>) -> Self {
         FsStore {
             root: root.as_ref().to_path_buf(),
-            hash_fn: crate::content_hash_git,
+            scheme: ObjectHash::GitSha256,
             layout: ObjectLayout::Flat,
         }
     }
@@ -403,7 +461,7 @@ impl FsStore {
     pub fn new_git_fanout(root: impl AsRef<Path>) -> Self {
         FsStore {
             root: root.as_ref().to_path_buf(),
-            hash_fn: crate::content_hash_git,
+            scheme: ObjectHash::GitSha256,
             layout: ObjectLayout::Fanout,
         }
     }
@@ -593,15 +651,66 @@ impl FsStore {
     }
 }
 
+impl FsStore {
+    pub(crate) fn ensure_active(&self, hash: Hash) -> Result<(), MorphError> {
+        // A stable prompt can recur in a later session. Never publish its
+        // bytes or index copies again after an explicit retirement.
+        if let Some(tombstone) = self.read_tombstone(&hash)? {
+            return Err(MorphError::Forgotten {
+                hash: hash.to_string(),
+                kind: tombstone.original_kind,
+                tombstone: std::fs::read_to_string(self.forgotten_marker_path(&hash))?
+                    .trim()
+                    .to_owned(),
+                reason: tombstone.reason,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Only for canonical traces staged and verified by the stream importer.
+    /// Preserve the normal private object and full trace index without loading
+    /// the trace into memory. Each copy is published atomically.
+    pub(crate) fn publish_trace(&self, hash: Hash, source: &Path) -> Result<(), MorphError> {
+        self.ensure_active(hash)?;
+        if self.has(&hash)? {
+            self.get_filtered(&hash, |_| false)?;
+        }
+        for path in [
+            self.object_path(&hash),
+            self.root.join("traces").join(format!("{hash}.json")),
+        ] {
+            if !path.exists() {
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                publish_from(&path, std::fs::File::open(source)?)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Store for FsStore {
     fn put(&self, object: &MorphObject) -> Result<Hash, MorphError> {
-        let hash = (self.hash_fn)(object)?;
+        let hash = self.hash_object(object)?;
+        self.ensure_active(hash)?;
         let path = self.object_path(&hash);
-        fs_put(&self.root, object, hash, &path)
+        fs_put(self, object, hash, &path)
     }
 
     fn get(&self, hash: &Hash) -> Result<MorphObject, MorphError> {
         fs_get(&self.object_path(hash), hash)
+    }
+
+    fn get_filtered(
+        &self,
+        hash: &Hash,
+        keep: fn(&crate::objects::TraceEvent) -> bool,
+    ) -> Result<MorphObject, MorphError> {
+        crate::interchange::trace::filtered(self, *hash, keep)
     }
 
     fn has(&self, hash: &Hash) -> Result<bool, MorphError> {
@@ -697,7 +806,10 @@ impl Store for FsStore {
     }
 
     fn hash_object(&self, object: &MorphObject) -> Result<Hash, MorphError> {
-        (self.hash_fn)(object)
+        match self.scheme {
+            ObjectHash::Sha256 => crate::content_hash(object),
+            ObjectHash::GitSha256 => crate::content_hash_git(object),
+        }
     }
 
     fn list_forgotten(&self) -> Result<Vec<Hash>, MorphError> {
@@ -1045,7 +1157,7 @@ fn ensure_type_index(
             std::fs::create_dir_all(&idx_dir)?;
             if idx.full_content {
                 let json = crate::canonical_json(&obj)?;
-                std::fs::write(&dest, &json)?;
+                publish_object(&dest, &json)?;
             } else {
                 std::fs::write(&dest, "")?;
             }
@@ -1091,7 +1203,7 @@ fn ref_path(refs_dir: &Path, name: &str) -> Result<PathBuf, MorphError> {
 
 fn fs_ref_read(refs_dir: &Path, name: &str) -> Result<Option<Hash>, MorphError> {
     let path = ref_path(refs_dir, name)?;
-    if !path.exists() {
+    if !path.is_file() {
         return Ok(None);
     }
     let s = std::fs::read_to_string(&path)?.trim().to_string();
@@ -1102,17 +1214,25 @@ fn fs_ref_read(refs_dir: &Path, name: &str) -> Result<Option<Hash>, MorphError> 
 }
 
 fn fs_ref_write(refs_dir: &Path, name: &str, hash: &Hash) -> Result<(), MorphError> {
+    replace_ref(refs_dir, name, &hash.to_string())
+}
+
+// Readers and recovery scans must see either the old reference or the new
+// one. Keep pending writes out of refs/ so branch enumeration ignores them.
+fn replace_ref(refs_dir: &Path, name: &str, value: &str) -> Result<(), MorphError> {
+    use std::io::Write;
     let path = ref_path(refs_dir, name)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, hash.to_string())?;
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let mut file = tempfile::NamedTempFile::new_in(refs_dir.parent().unwrap_or(refs_dir))?;
+    file.write_all(value.as_bytes())?;
+    file.as_file().sync_data()?;
+    file.persist(path).map_err(|e| MorphError::Io(e.error))?;
     Ok(())
 }
 
 fn fs_ref_read_raw(refs_dir: &Path, name: &str) -> Result<Option<String>, MorphError> {
     let path = ref_path(refs_dir, name)?;
-    if !path.exists() {
+    if !path.is_file() {
         return Ok(None);
     }
     let s = std::fs::read_to_string(&path)?.trim().to_string();
@@ -1120,17 +1240,11 @@ fn fs_ref_read_raw(refs_dir: &Path, name: &str) -> Result<Option<String>, MorphE
 }
 
 fn fs_ref_write_raw(refs_dir: &Path, name: &str, value: &str) -> Result<(), MorphError> {
-    let path = ref_path(refs_dir, name)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let content = if value.ends_with('\n') {
-        value.to_string()
+    if value.ends_with('\n') {
+        replace_ref(refs_dir, name, value)
     } else {
-        format!("{}\n", value)
-    };
-    std::fs::write(&path, content)?;
-    Ok(())
+        replace_ref(refs_dir, name, &format!("{value}\n"))
+    }
 }
 
 fn fs_ref_delete(refs_dir: &Path, name: &str) -> Result<(), MorphError> {
@@ -1142,18 +1256,50 @@ fn fs_ref_delete(refs_dir: &Path, name: &str) -> Result<(), MorphError> {
     Ok(())
 }
 
+// Another hook can read a prompt while a long response is still being
+// recorded. Publish immutable objects and content indexes in one step.
+// NamedTempFile uses private permissions even under a permissive umask.
+fn publish_object(path: &Path, json: &str) -> Result<(), MorphError> {
+    publish_from(path, json.as_bytes())
+}
+
+fn publish_from(path: &Path, mut input: impl std::io::Read) -> Result<(), MorphError> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    std::io::copy(&mut input, &mut file)?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.error.into()),
+    }
+}
+
 fn fs_put(
-    root: &Path,
+    store: &FsStore,
     object: &MorphObject,
     hash: Hash,
     object_path: &Path,
 ) -> Result<Hash, MorphError> {
+    let root = store.root();
     let json = if object_path.exists() {
+        // Deduplication must not issue a new receipt for damaged source or
+        // execution evidence. Use the streaming path for existing traces.
+        match object {
+            MorphObject::Trace(_) => {
+                store.get_filtered(&hash, |_| false)?;
+            }
+            MorphObject::Run(_) | MorphObject::Pipeline(_) => {
+                store.get_verified(&hash)?;
+            }
+            MorphObject::Blob(b) if b.kind == "prompt" => {
+                store.get_verified(&hash)?;
+            }
+            _ => {}
+        }
         None
     } else {
         std::fs::create_dir_all(object_path.parent().unwrap())?;
         let json = crate::canonical_json(object)?;
-        std::fs::write(object_path, &json)?;
+        publish_object(object_path, &json)?;
         Some(json)
     };
 
@@ -1163,11 +1309,12 @@ fn fs_put(
             if let Some(parent) = index_path.parent() {
                 std::fs::create_dir_all(parent)?;
                 if idx.full_content {
-                    let content = match json {
-                        Some(ref j) => j.clone(),
-                        None => std::fs::read_to_string(object_path)?,
-                    };
-                    std::fs::write(&index_path, content)?;
+                    match &json {
+                        Some(j) => publish_object(&index_path, j)?,
+                        None => {
+                            publish_object(&index_path, &std::fs::read_to_string(object_path)?)?
+                        }
+                    }
                 } else {
                     // Zero-byte marker — `fs_list_hashes_from_dir`
                     // only consults filenames, so an empty file is
@@ -1229,55 +1376,7 @@ pub fn resolve_hash_prefix(store: &dyn Store, s: &str) -> Result<Hash, MorphErro
     }
 }
 
-/// Resolve a revision identifier (Git's "rev") to an object hash.
-///
-/// Accepts, in order:
-/// - A full 64-char hex hash (parsed directly).
-/// - The literal `HEAD` (resolved via `resolve_head`).
-/// - A branch name, looked up under `refs/heads/<name>` (slash-separated
-///   names like `feature/x` work).
-/// - A tag name, looked up under `refs/tags/<name>`.
-/// - A `refs/...` path like `heads/main` or `tags/v1`, looked up directly.
-/// - A Git-style hex prefix (≥4 chars), resolved via `resolve_hash_prefix`.
-///
-/// This is the canonical "what does the user mean?" entry point for any
-/// CLI/MCP read-path command that takes an object identifier. It lets
-/// humans and agents pass `HEAD`, branch names, tags, or short prefixes
-/// instead of memorising 64-character hashes.
-pub fn resolve_revision(store: &dyn Store, s: &str) -> Result<Hash, MorphError> {
-    let s = s.trim();
-    if s.is_empty() {
-        return Err(MorphError::InvalidHash("empty revision".into()));
-    }
-    if s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Hash::from_hex(s);
-    }
-    if s == "HEAD" {
-        return crate::commit::resolve_head(store)?
-            .ok_or_else(|| MorphError::NotFound("HEAD has no commits".into()));
-    }
-    if let Some(rest) = s.strip_prefix("refs/") {
-        if let Some(h) = store.ref_read(rest)? {
-            return Ok(h);
-        }
-    }
-    if let Some(h) = store.ref_read(&format!("heads/{}", s))? {
-        return Ok(h);
-    }
-    if let Some(h) = store.ref_read(&format!("tags/{}", s))? {
-        return Ok(h);
-    }
-    // Common in `morph diff` / `morph log` callers that already pass a
-    // partial ref path (e.g. `remotes/origin/main`).
-    if let Some(h) = store.ref_read(s)? {
-        return Ok(h);
-    }
-    // Fall through to Git-style hex-prefix lookup. This preserves the
-    // existing "invalid hash prefix" / "no object matches prefix" error
-    // surfaces for inputs that are clearly hex-shaped, and produces a
-    // single canonical error message for everything else.
-    resolve_hash_prefix(store, s)
-}
+pub use crate::revision::resolve_revision;
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,145 @@
+# A person's Suite export includes records outside the main thread. Keep
+# each native record once, with useful projections in the normal audit UI.
+- name: suite_native_preserves_subagents_permissions_late_results_and_prompt_blocks
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess,pathlib
+        def m(*args,**kw):
+            return subprocess.check_output(['morph',*args],**kw)
+        def row(r,id,at,**v):
+            return dict(v=1,r=r,at=at,id=id,**v)
+        def ref(value,at):
+            return dict(value=value,at=at,len=100,path="message",withheld=0)
+        def header(name):
+            return [row('header','header',0,version=1,session=name,agent='claude',format='suite-trace'),
+                    row('session','session',0,project='a',parent=None)]
+        long='answer λ🔎'*82500+'\nend'
+        prompt=[dict(type='text',text=' hello\n'),dict(type='text',text=long)]
+        recs=header('one')+[
+          row('run','r1',10,model='alpha',agent_version='2',not_recorded=[]),
+          row('turn','t1',20,state='done',prompt=ref(prompt,20),run='r1',models=['alpha']),
+          row('call','c1',30,turn='t1',subagent=None,text=[ref('delegating',30)]),
+          row('tool','tc',35,turn='t1',name='Task',input=ref({'details':long},35),result=ref([{'text':'done'}],85)),
+          row('task','ta',40,tool_use_id='tc',prompt=ref('subtask',40)),
+          row('ask','permission',50,tool_use_id='tc',ended='allowed',by='operator',turn='t1'),
+          row('call','c2',60,turn='t1',subagent='tc',text=[ref(long,60)]),
+          row('tool','child',70,subagent='tc',turn='t1',name='shell',input=ref({'command':'test'},70),result=ref([{'text':long}],79)),
+          row('call','c3',90,turn='t1',subagent=None,text=[ref('ok',90)]),
+          row('event','e100',100,kind='end')]
+        more=header('two')+[row('turn','t2',4,state='done',prompt=dict(at=4,len=10,path='x',bytes=2,sha256='a'*64))]
+        stream=b''.join(json.dumps(v,ensure_ascii=False).encode()+b'\n' for v in recs+more)
+        p=pathlib.Path('bundle.jsonl')
+        p.write_bytes(stream)
+        def load(*flags,**args):
+            return json.loads(m('session','import','--suite-native',*flags,'--json',**args))['runs']
+        a,b=load(str(p))
+        assert load('-',input=stream)==[a,b]
+        assert not a['queued'] and a['capture']['status']=='complete' and a['session_id']=='one'
+        assert b['capture']['status']=='withheld' and not b['prompts']
+        assert [t['text'] for t in json.loads(m('prompt','show',a['run'],'--all','--json'))]==[p['text'] for p in prompt]
+        events=[json.loads(line) for line in m('session','events',a['run']).splitlines()]
+        assert [e['payload']['suite'] for e in events if 'suite' in e['payload']]==recs
+        assert any(e['kind']=='assistant' and e['payload'].get('text')==long and e['payload']['subagent_id']=='tc' for e in events)
+        assert any(e['kind']=='tool_result' and e['payload'].get('result')==[{'text':long}] for e in events)
+        result_ids=[e['payload']['call_id'] for e in events if e['kind']=='tool_result']
+        assert result_ids==['child','tc'],result_ids
+        assert json.loads(m('session','status','--json'))['pending']==[]
+        PY
+
+- name: suite_native_bad_stream_is_not_published_and_partial_content_stays_visible
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        args=['morph','session','import','--suite-native','-','--json']
+        rows=[dict(v=1,r='header',id='header',at=0,format='suite-trace',version=1,session='z'),
+              dict(v=1,r='session',id='session',at=0),
+              dict(v=1,r='run',id='r',at=0,not_recorded=['input']),
+              dict(v=1,r='turn',id='t',at=10,state=None,prompt=dict(at=1,len=1,path='x',problem='changed',value=None,withheld=0)),
+              dict(v=1,r='tool',id='unanswered',at=20,input=dict(at=12,len=100,path='x',value={'cmd':'(withheld)'},withheld=1),result=None)]
+        data=b''.join(json.dumps(r).encode()+b'\n' for r in rows)
+        for bad in [data+b'not JSON\n',data[:-1],data+json.dumps({**rows[0],'version':2}).encode()+b'\n']:
+            result=subprocess.run(args,input=bad,capture_output=True)
+            assert result.returncode and not result.stdout
+            assert json.loads(subprocess.check_output(['morph','session','list','--json']))['count']==0
+        record=json.loads(subprocess.check_output(args,input=data))['runs'][0]
+        gaps=record['capture']
+        assert not record['prompts'] and gaps['status']=='partial' and gaps['withheld']
+        assert 'unanswered' in gaps['missing_results'] and 'suite.input' in gaps['gaps'] and 'unresolved_ref' in gaps['gaps']
+        PY
+
+- name: suite_native_reports_damage_even_when_the_stream_parses
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, subprocess
+        def row(r, id, at, **values):
+            return dict(v=1, r=r, id=id, at=at, **values)
+        def load(*items):
+            rows=[row("header","header",0,format="suite-trace",version=1,session="fixture"),
+                  row("session","session",0), *items]
+            raw=b"".join(json.dumps(r).encode()+b"\n" for r in rows)
+            cmd=["morph","session","import","--suite-native","-","--json"]
+            record=json.loads(subprocess.check_output(cmd,input=raw))["runs"][0]
+            events=subprocess.check_output(["morph","session","events",record["run"]])
+            assert [e["payload"]["suite"] for e in map(json.loads,events.splitlines()) if "suite" in e["payload"]]==rows
+            return record["capture"]
+        assert load(row("event","ok",2,kind="compact"))["status"]=="complete"
+        for name in ["too_long","unreadable","unknown","dropped","cut"]:
+            report=load(row("event","e30",30,kind=name))
+            assert report["status"]=="partial" and "suite."+name in report["gaps"],(name,report)
+            assert report["malformed_offsets"]==([30] if name=="unreadable" else [])
+        lost=load(row("call","c",10,text=[],lost=True))
+        assert "suite.lost" in lost["gaps"]
+        launch=load(row("run","r1",10,launch={"append_cut":True}))
+        assert "suite.append_cut" in launch["gaps"]
+        PY
+
+- name: suite_native_preserves_all_launch_pieces_turn_updates_and_final_output_in_order
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, subprocess
+        def row(r,id,at,**values):
+            return dict(v=1,r=r,id=id,at=at,**values)
+        def ref(at,value):
+            return dict(at=at,len=1234,path='message.content',value=value,withheld=0)
+        def read(rows):
+            data=b''.join(json.dumps(r).encode()+b'\n' for r in rows)
+            arg=['morph','session','import','--suite-native','-','--json']
+            run=json.loads(subprocess.check_output(arg,input=data))['runs'][0]
+            events=list(map(json.loads,subprocess.check_output(['morph','session','events',run['run']]).splitlines()))
+            assert [e['payload']['suite'] for e in events if 'suite' in e['payload']]==rows
+            return run,events
+        prefix='a'*65535
+        rest='λ'*14000+'\n'
+        launch=dict(append_system_prompt=ref(10,prefix),append_cut=True,append_parts=1,append_rest=[ref(20,rest)])
+        nexts=[ref(52,'more'),ref(72,[dict(type='text',text='more'),dict(type='text',text=' ')])]
+        rows=[
+            row('header','header',0,format='suite-trace',version=1,session='fixture'),
+            row('session','session',0),
+            row('run','r1',10,launch=launch),
+            row('turn','t1',30,state='failed',prompt=ref(30,'first'),followups=nexts,
+                result=ref(90,'final'),errors=ref(90,['error 1','error 2'])),
+            row('call','c1',40,text=[ref(40,'checking'),ref(70,'retrying')],turn='t1'),
+            row('tool','a',50,turn='t1',input=ref(50,{}),result=ref(60,'result')),
+            row('event','e80',80,kind='compact')]
+        run,events=read(rows)
+        assert run['capture']['status']=='complete',run['capture']
+        prompts=json.loads(subprocess.check_output(['morph','prompt','show',run['run'],'--json']))
+        assert [p['text'] for p in prompts]==['first','more','more',' ']
+        projected=[(e['kind'],e['payload'].get('text')) for e in events if not e['kind'].startswith('suite.')]
+        assert projected==[('system',prefix+rest),('user','first'),('assistant','checking'),
+            ('tool_call',None),('user','more'),('tool_result',None),('assistant','retrying'),
+            ('user','more'),('user',' '),('result','final'),('error','error 1'),('error','error 2')]
+        assert [e['payload']['source_offset'] for e in events]==[0,0,10,30,40,50,52,60,70,72,72,80,90,90,90]
+        launch['append_parts']=2
+        short,events=read(rows[:3])
+        assert 'suite.append_cut' in short['capture']['gaps'] and not short['prompts']
+        assert not any(e['kind']=='system' and 'text' in e['payload'] for e in events)
+        launch.update(append_parts=1,append_rest=[dict(at=20,len=1234,path='text')])
+        withheld,events=read(rows[:3])
+        assert withheld['capture']['status']=='withheld'
+        assert not any(e['kind']=='system' and 'text' in e['payload'] for e in events)
+        PY

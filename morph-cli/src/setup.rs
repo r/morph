@@ -211,17 +211,19 @@ fn morph_mcp_server_value(project_path: &str, mcp_command: &str) -> serde_json::
 ///    before this change — documented in the CLI summary so the user
 ///    can see they may need to set `command` manually.
 pub(crate) fn resolve_mcp_command() -> String {
+    resolve_mcp_command_from(std::env::var_os("MORPH_MCP_PATH").map(PathBuf::from))
+}
+
+// Keep the override explicit so tests never race to mutate the host process.
+fn resolve_mcp_command_from(override_path: Option<PathBuf>) -> String {
     let exe_name = if cfg!(target_os = "windows") {
         "morph-mcp.exe"
     } else {
         "morph-mcp"
     };
 
-    if let Some(p) = std::env::var_os("MORPH_MCP_PATH") {
-        let pb = PathBuf::from(&p);
-        if pb.is_file() {
-            return pb.to_string_lossy().into_owned();
-        }
+    if let Some(path) = override_path.filter(|p| p.is_file()) {
+        return path.to_string_lossy().into_owned();
     }
 
     if let Ok(current) = std::env::current_exe() {
@@ -396,6 +398,7 @@ const MORPH_HOOK_PREFIXES: &[&str] = &[
     "morph init --quiet",
     "morph add . && morph commit -m \"aoe-",
     "morph session record --prompt \"aoe-",
+    "morph session record --messages '[{\"role\":\"lifecycle\",\"content\":\"aoe-",
     "morph run record-session --prompt \"aoe-",
 ];
 
@@ -488,14 +491,14 @@ fn merge_aoe_config_toml(aoe_dir: &Path, bind_mount: bool) -> anyhow::Result<boo
         (
             "on_launch",
             &[
-                "morph session record --prompt \"aoe-launch instance=${AOE_INSTANCE_ID:-unknown} branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)\" --response \"\" --model-name aoe --agent-id aoe 2>/dev/null || true",
+                "morph session record --messages '[{\"role\":\"lifecycle\",\"content\":\"aoe-launch\"}]' --session-id \"${AOE_INSTANCE_ID:-unknown}\" --model-name aoe --agent-id aoe 2>/dev/null || true",
             ],
         ),
         (
             "on_destroy",
             &[
                 "morph add . && morph commit -m \"aoe-destroy: ${AOE_INSTANCE_ID:-unknown}\" --allow-empty-metrics 2>/dev/null || true",
-                "morph session record --prompt \"aoe-destroy instance=${AOE_INSTANCE_ID:-unknown}\" --response \"\" --model-name aoe --agent-id aoe 2>/dev/null || true",
+                "morph session record --messages '[{\"role\":\"lifecycle\",\"content\":\"aoe-destroy\"}]' --session-id \"${AOE_INSTANCE_ID:-unknown}\" --model-name aoe --agent-id aoe 2>/dev/null || true",
             ],
         ),
     ];
@@ -728,44 +731,19 @@ mod tests {
 
     #[test]
     fn resolve_mcp_command_honours_env_override() {
-        // SAFETY: this test only mutates one process-wide env var and
-        // restores it before returning. It runs in cargo's default
-        // multi-thread runner, so other tests reading `MORPH_MCP_PATH`
-        // could in principle race — but no other test in this crate
-        // touches that var, and the resolver is the only consumer.
         let tmp = tempfile::tempdir().unwrap();
         let fake_mcp = tmp.path().join("custom-morph-mcp");
         fs::write(&fake_mcp, b"#!/bin/sh\nexit 0\n").unwrap();
 
-        let prior = std::env::var_os("MORPH_MCP_PATH");
-        // SAFETY: see comment above.
-        unsafe {
-            std::env::set_var("MORPH_MCP_PATH", &fake_mcp);
-        }
-        let resolved = resolve_mcp_command();
-        match prior {
-            Some(v) => unsafe { std::env::set_var("MORPH_MCP_PATH", v) },
-            None => unsafe { std::env::remove_var("MORPH_MCP_PATH") },
-        }
-
+        let resolved = resolve_mcp_command_from(Some(fake_mcp.clone()));
         assert_eq!(resolved, fake_mcp.to_string_lossy());
     }
 
     #[test]
     fn resolve_mcp_command_ignores_env_when_path_does_not_exist() {
-        let prior = std::env::var_os("MORPH_MCP_PATH");
-        // SAFETY: see `resolve_mcp_command_honours_env_override`.
-        unsafe {
-            std::env::set_var(
-                "MORPH_MCP_PATH",
-                "/this/path/definitely/does/not/exist/morph-mcp",
-            );
-        }
-        let resolved = resolve_mcp_command();
-        match prior {
-            Some(v) => unsafe { std::env::set_var("MORPH_MCP_PATH", v) },
-            None => unsafe { std::env::remove_var("MORPH_MCP_PATH") },
-        }
+        let resolved = resolve_mcp_command_from(Some(
+            "/this/path/definitely/does/not/exist/morph-mcp".into(),
+        ));
 
         // Should fall through to the sibling/PATH/bare-name branches —
         // any of which still ends in `morph-mcp` (the binary name on

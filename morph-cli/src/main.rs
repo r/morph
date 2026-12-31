@@ -3,19 +3,21 @@
 mod capture;
 mod cli;
 mod inspect;
+mod measurement;
+mod prompt;
 mod remote_helper;
+mod session;
 #[cfg(feature = "cursor-setup")]
 mod setup;
 #[cfg(feature = "cursor-setup")]
 mod setup_claude;
+mod status;
 
 use clap::Parser;
 use cli::*;
 use morph_core::{
-    find_repo, hex_prefix, migrate_0_0_to_0_2, migrate_0_2_to_0_3, migrate_to_latest, open_store,
-    read_repo_version, require_store_version, resolve_revision, short_hash_str, Hash, MorphObject,
-    ObjectType, Store, STORE_VERSION_0_2, STORE_VERSION_0_3, STORE_VERSION_0_4, STORE_VERSION_INIT,
-    SUPPORTED_REPO_VERSIONS,
+    find_repo, hex_prefix, migrate_to_latest, open_store, read_repo_version, require_store_version,
+    resolve_revision, short_hash_str, Hash, MorphObject, Store, SUPPORTED_REPO_VERSIONS,
 };
 use std::path::PathBuf;
 
@@ -32,6 +34,16 @@ pub(crate) fn get_store(verbose: bool) -> anyhow::Result<(PathBuf, Box<dyn Store
     require_store_version(&morph_dir, SUPPORTED_REPO_VERSIONS)?;
     let store = open_store(&morph_dir)?;
     Ok((repo_root, store))
+}
+
+/// Flush explicitly so a closed pipe or full disk cannot look like success.
+fn print_json(value: &impl serde::Serialize) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    serde_json::to_writer_pretty(&mut out, value)?;
+    writeln!(out)?;
+    out.flush()?;
+    Ok(())
 }
 
 fn parse_hash(s: &str) -> anyhow::Result<Hash> {
@@ -73,22 +85,6 @@ fn default_clone_dest(url: &str) -> String {
     }
 }
 
-/// Lower-case ASCII slug suitable for the local-part of a synthetic
-/// email when only a bare name is available. Anything outside
-/// `[a-z0-9._-]` is dropped; an empty result falls back to "user".
-fn slug_for_email(s: &str) -> String {
-    let cleaned: String = s
-        .chars()
-        .map(|c| c.to_ascii_lowercase())
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '-')
-        .collect();
-    if cleaned.is_empty() {
-        "user".to_string()
-    } else {
-        cleaned
-    }
-}
-
 /// After `morph eval run` (or `eval from-output --record`) persists
 /// a metric-bearing Run, drop a `LAST_RUN.json` breadcrumb under
 /// `.morph/` so the next `morph commit` (without explicit
@@ -98,6 +94,8 @@ fn slug_for_email(s: &str) -> String {
 fn write_last_run_breadcrumb(store: &dyn Store, repo_root: &std::path::Path, run_hash: &Hash) {
     let morph_dir = repo_root.join(".morph");
     if let Err(e) = morph_core::record_last_run(store, &morph_dir, run_hash) {
+        // Never fall back to an older observation after a failed refresh.
+        let _ = morph_core::clear_last_run(&morph_dir);
         eprintln!("warning: could not write LAST_RUN breadcrumb: {}", e);
     }
 }
@@ -154,22 +152,17 @@ fn maybe_run_configured_test(
         return Ok(false);
     }
     eprintln!("running configured test command: {}", command);
+    morph_core::clear_last_run(morph_dir)?;
     let outcome = morph_core::run_test_command(store, repo_root, &argv, "auto", None)?;
-    if let Some(code) = outcome.exit_code {
-        if code != 0 {
-            // Drop the breadcrumb anyway so the failing run is
-            // inspectable via `morph show <hash>`. Then bail —
-            // committing on a failing test would attach negative
-            // evidence the merge gate would later reject anyway.
-            write_last_run_breadcrumb(store, repo_root, &outcome.run_hash);
-            return Err(anyhow::anyhow!(
-                "commit.test_command exited with code {} (run {}). \
-                 Fix the failure and re-run, or pass `--no-test` to \
-                 commit without behavioral evidence.",
-                code,
-                outcome.run_hash.short()
-            ));
-        }
+    if outcome.exit_code != Some(0) {
+        let status = outcome.exit_code.map_or_else(
+            || "was interrupted".to_owned(),
+            |code| format!("exited with code {code}"),
+        );
+        anyhow::bail!(
+            "commit.test_command {status} (run {}). Fix the failure and re-run, or pass `--no-test` to skip the configured test.",
+            outcome.run_hash
+        );
     }
     write_last_run_breadcrumb(store, repo_root, &outcome.run_hash);
     Ok(true)
@@ -320,7 +313,7 @@ fn do_eval_show(verbose: bool, suite: Option<String>, json: bool) -> anyhow::Res
         }
     };
     if json {
-        println!("{}", serde_json::to_string_pretty(&suite_obj)?);
+        print_json(&suite_obj)?;
     } else {
         println!("Suite {}", target_hash);
         println!("  cases:    {}", suite_obj.cases.len());
@@ -345,7 +338,14 @@ fn do_eval_show(verbose: bool, suite: Option<String>, json: bool) -> anyhow::Res
 /// and `inspect`.
 fn do_session_dispatch(verbose: bool, sub: SessionCmd) -> anyhow::Result<()> {
     match sub {
+        SessionCmd::Status { run, json } => session::status(verbose, run, json),
         SessionCmd::List { json } => do_session_list(verbose, json),
+        SessionCmd::Events {
+            run,
+            offset,
+            limit,
+            json,
+        } => session::events(verbose, &run, offset, limit.map(|n| n.get()), json),
         SessionCmd::Show {
             hash,
             json,
@@ -357,104 +357,80 @@ fn do_session_dispatch(verbose: bool, sub: SessionCmd) -> anyhow::Result<()> {
             messages,
             model_name,
             agent_id,
-        } => do_session_record(verbose, prompt, response, messages, model_name, agent_id),
+            session_id,
+            turn_id,
+            revision,
+            json,
+        } => session::record(
+            verbose,
+            prompt,
+            response,
+            messages,
+            session::Options {
+                model_name,
+                agent_id,
+                source: morph_core::capture::SourceIds {
+                    session_id,
+                    turn_id,
+                    revision,
+                },
+                json,
+            },
+        ),
         SessionCmd::Import {
             run_file,
             trace,
             artifact,
-        } => do_session_import(verbose, run_file, trace, artifact),
+            json,
+            jsonl,
+            suite_native,
+        } => session::import(
+            verbose,
+            run_file,
+            trace,
+            artifact,
+            json,
+            jsonl,
+            suite_native,
+        ),
         SessionCmd::Export {
             mode,
             output,
             model,
             agent,
             min_steps,
-        } => inspect::run_export(
-            verbose,
-            &mode,
-            output.as_deref(),
-            model,
-            agent,
-            Some(min_steps),
-        ),
+            run,
+            all,
+            metadata_only,
+        } => {
+            if mode == "jsonl" {
+                if model.is_some() || agent.is_some() || min_steps != 0 {
+                    anyhow::bail!("use --run or --all to select sessions in JSONL mode");
+                }
+                session::export(verbose, run, all, metadata_only, output.as_deref())
+            } else {
+                if !run.is_empty() || all || metadata_only {
+                    anyhow::bail!("--run, --all and --metadata-only require --mode jsonl");
+                }
+                inspect::run_export(
+                    verbose,
+                    &mode,
+                    output.as_deref(),
+                    model,
+                    agent,
+                    Some(min_steps),
+                )
+            }
+        }
     }
 }
 
-/// Phase 4.3 (v0.48+): JSON-ingest path for a pre-built Run object.
-/// Folded under `morph session import` from the now-removed
-/// `morph run record <run.json>`. Used by automation that builds Run
-/// objects out of band — CI pipelines, MCP bridges, and the
-/// `morph_run_record` MCP tool.
-fn do_session_import(
-    verbose: bool,
-    run_file: PathBuf,
-    trace: Option<PathBuf>,
-    artifact: Vec<PathBuf>,
-) -> anyhow::Result<()> {
-    let (repo_root, store) = get_store(verbose)?;
-    let full_run = if run_file.is_absolute() {
-        run_file
-    } else {
-        repo_root.join(&run_file)
-    };
-    let trace_opt = trace.map(|t| {
-        if t.is_absolute() {
-            t
-        } else {
-            repo_root.join(&t)
-        }
-    });
-    let artifact_paths: Vec<_> = artifact
-        .iter()
-        .map(|a| {
-            if a.is_absolute() {
-                a.clone()
-            } else {
-                repo_root.join(a)
-            }
-        })
-        .collect();
-    let refs: Vec<_> = artifact_paths.iter().map(|p| p.as_path()).collect();
-    let hash = morph_core::record_run(&store, &full_run, trace_opt.as_deref(), &refs)?;
-    // Hook scripts (Cursor) record through this path: queue the
-    // session so the next commit carries it.
-    morph_core::capture::append_pending_session(&repo_root.join(".morph"), &hash)?;
-    println!("{}", hash);
-    Ok(())
-}
-
 fn do_session_list(verbose: bool, json: bool) -> anyhow::Result<()> {
-    let (_repo_root, store) = get_store(verbose)?;
-    let runs = store.list(ObjectType::Run)?;
+    let (root, store) = get_store(verbose)?;
+    let runs = morph_core::record::list_sessions(store.as_ref(), &root.join(".morph"))?;
     if json {
-        let entries: Vec<_> = runs
-            .iter()
-            .map(|h| {
-                let h_str = h.to_string();
-                let mut entry = serde_json::json!({
-                    "hash": h_str,
-                    "short": short_hash_str(&h_str),
-                });
-                if let Ok(MorphObject::Run(r)) = store.get(h) {
-                    entry["agent_id"] = serde_json::Value::String(r.agent.id.clone());
-                    entry["agent_version"] = serde_json::Value::String(r.agent.version.clone());
-                    entry["model"] = serde_json::Value::String(r.environment.model.clone());
-                    entry["pipeline"] = serde_json::Value::String(r.pipeline.clone());
-                    if let Some(c) = &r.commit {
-                        entry["commit"] = serde_json::Value::String(c.clone());
-                    }
-                    entry["has_metrics"] = serde_json::Value::Bool(!r.metrics.is_empty());
-                    if !r.metrics.is_empty() {
-                        if let Ok(m) = serde_json::to_value(&r.metrics) {
-                            entry["metrics"] = m;
-                        }
-                    }
-                }
-                entry
-            })
-            .collect();
-        let body = serde_json::json!({ "runs": entries, "count": runs.len() });
-        println!("{}", serde_json::to_string_pretty(&body)?);
+        let body = morph_core::record::session_list_json(store.as_ref(), &runs)?;
+        print_json(&body)?;
     } else {
         for h in runs {
             println!("{}", h);
@@ -469,66 +445,80 @@ fn do_session_show(
     json: bool,
     with_trace: bool,
 ) -> anyhow::Result<()> {
-    let (_repo_root, store) = get_store(verbose)?;
+    use std::io::Write;
+    let (repo_root, store) = get_store(verbose)?;
     let hash = resolve_obj_hash(store.as_ref(), &hash)?;
-    let obj = store.get(&hash)?;
-    match &obj {
-        MorphObject::Run(run) => {
-            if json {
-                println!("{}", serde_json::to_string_pretty(run)?);
-            } else {
-                println!(
-                    "run    {}\ntrace  {}\npipeline {}\nagent  {} {}",
-                    hash, run.trace, run.pipeline, run.agent.id, run.agent.version
-                );
-                if let Some(ref c) = run.commit {
-                    println!("commit {}", c);
-                }
-                if !run.metrics.is_empty() {
-                    println!("metrics {:?}", run.metrics);
-                }
-            }
-            if with_trace {
-                let trace_obj = store.get(&parse_hash(&run.trace)?)?;
-                if let MorphObject::Trace(t) = &trace_obj {
-                    println!();
-                    inspect::print_trace_events(t);
-                } else {
-                    anyhow::bail!("object {} is not a trace", run.trace);
+    let obj = store.get_verified(&hash)?;
+    let MorphObject::Run(run) = obj else {
+        anyhow::bail!("object {} is not a run", hash);
+    };
+    let trace = if json && with_trace {
+        let MorphObject::Trace(trace) = store.get_filtered(&parse_hash(&run.trace)?, |_| true)?
+        else {
+            anyhow::bail!("object {} is not a trace", run.trace);
+        };
+        Some(trace)
+    } else {
+        None
+    };
+    if json {
+        #[derive(serde::Serialize)]
+        struct Session {
+            #[serde(flatten)]
+            run: morph_core::objects::Run,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            trace_data: Option<morph_core::objects::Trace>,
+        }
+        print_json(&Session {
+            run,
+            trace_data: trace,
+        })?;
+    } else {
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        writeln!(
+            out,
+            "run    {}\ntrace  {}\npipeline {}\nagent  {} {}",
+            hash,
+            run.trace,
+            run.pipeline,
+            run.agent.id.escape_debug(),
+            run.agent.version.escape_debug()
+        )?;
+        if let Some(ref c) = run.commit {
+            writeln!(out, "base commit {}", c)?;
+        }
+        let params = &run.environment.parameters;
+        if let Some(capture) = params.get("capture") {
+            writeln!(
+                out,
+                "capture {}",
+                capture["status"].as_str().unwrap_or("unknown")
+            )?;
+            for (label, key) in [
+                ("missing tool results", "missing_results"),
+                ("gaps", "gaps"),
+                ("withheld", "withheld"),
+                ("malformed bytes", "malformed_offsets"),
+            ] {
+                if let Some(items) = capture[key].as_array().filter(|a| !a.is_empty()) {
+                    writeln!(out, "  {label} {}", serde_json::to_string(items)?)?;
                 }
             }
         }
-        _ => anyhow::bail!("object {} is not a run", hash),
+        for key in ["session_id", "turn_id", "revision", "previous_run"] {
+            if let Some(value) = params.get(key) {
+                writeln!(out, "{key} {value}")?;
+            }
+        }
+        if !run.metrics.is_empty() {
+            writeln!(out, "metrics {:?}", run.metrics)?;
+        }
+        if with_trace {
+            let fs = morph_core::FsStore::from_store_version(&repo_root.join(".morph"))?;
+            inspect::print_trace_events(&fs, parse_hash(&run.trace)?, &mut out)?;
+        }
+        out.flush()?;
     }
-    Ok(())
-}
-
-fn do_session_record(
-    verbose: bool,
-    prompt: Option<String>,
-    response: Option<String>,
-    messages: Option<String>,
-    model_name: Option<String>,
-    agent_id: Option<String>,
-) -> anyhow::Result<()> {
-    let (repo_root, store) = get_store(verbose)?;
-    let hash = if let Some(ref json) = messages {
-        let msgs: Vec<morph_core::ConversationMessage> = serde_json::from_str(json)
-            .map_err(|e| anyhow::anyhow!("invalid --messages JSON: {}", e))?;
-        morph_core::record_conversation(&store, &msgs, model_name.as_deref(), agent_id.as_deref())?
-    } else {
-        morph_core::record_session(
-            &store,
-            prompt.as_deref().unwrap_or(""),
-            response.as_deref().unwrap_or(""),
-            model_name.as_deref(),
-            agent_id.as_deref(),
-        )?
-    };
-    // Recording plugins (OpenCode) use this path: queue the session so
-    // the next commit carries it.
-    morph_core::capture::append_pending_session(&repo_root.join(".morph"), &hash)?;
-    println!("{}", hash);
     Ok(())
 }
 
@@ -597,13 +587,21 @@ fn refusal_text(alarm: &[String], hint: &str, loud: bool) -> String {
     out
 }
 
-/// Say what it costs when Morph left a project's own git hook in place.
+/// Never promise automatic mirroring when another program owns the hook.
 fn print_yielded_hooks(report: &morph_core::HookInstallReport) {
-    for name in &report.yielded {
+    if report.custom_path {
+        println!("  Git uses core.hooksPath or a linked hook directory. Kept it unchanged.");
         println!(
-            "  kept your existing {name} hook; after a blocked merge, `git commit` can still \
-             complete it. Add `morph hook pre-merge-commit` to that hook to close the gap."
+            "  Use `morph commit` for checkpoints or connect the Morph hooks in your hook manager."
         );
+        return;
+    }
+    for name in &report.yielded {
+        if name == "pre-commit" {
+            println!("  kept your existing pre-commit hook. To check merges concluded with git commit, add `morph hook pre-merge-commit` to its merge handler.");
+        } else {
+            println!("  kept your existing {name} hook. Use `morph commit` or connect `morph hook {name}` in your hook manager.");
+        }
     }
 }
 
@@ -664,7 +662,14 @@ fn run_hook(event: &str, args: &[String]) -> anyhow::Result<()> {
             // under-reporting.
             // The user (or their agent) just committed here, so the
             // sessions captured since the last commit produced it.
-            let outcome = morph_core::sync_to_head_with(
+            // Rebase replays historical work. Its post-rewrite hook maps
+            // the old sessions to the new commits when the replay finishes.
+            if morph_core::reference::rebase_in_progress(&repo_root)? {
+                return Ok(());
+            }
+            let selection = session::selection(store.as_ref(), &[], false)?;
+            let mut pending = morph_core::capture::Pending::open(store.as_ref(), &morph_dir)?;
+            let outcome = morph_core::reference::sync_with_sessions(
                 store.as_ref(),
                 &repo_root,
                 &morph_core::SyncOpts {
@@ -672,6 +677,9 @@ fn run_hook(event: &str, args: &[String]) -> anyhow::Result<()> {
                     morph_version: version,
                     attach_pending_sessions: true,
                 },
+                &mut pending,
+                selection.as_deref(),
+                None,
             )?;
             print_sync_outcome(&outcome);
         }
@@ -731,6 +739,10 @@ fn run_hook(event: &str, args: &[String]) -> anyhow::Result<()> {
             print_sync_outcome(&outcome);
         }
         "pre-merge-commit" => {
+            // Linked checkouts share hooks, but choose their own submode.
+            if morph_core::read_repo_submode(&morph_dir)? != morph_core::RepoSubmode::Solo {
+                return Ok(());
+            }
             // PR 10: Solo-submode gate. Fires while git is mid-merge
             // (`.git/MERGE_HEAD` exists). Resolves both parents'
             // morph mirrors, runs dominance against the
@@ -768,21 +780,8 @@ fn run_hook(event: &str, args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// PR 5: `morph commit` in reference mode wraps `git commit` so the
-/// two stay 1:1 by construction. The wrapper:
-///   1. resolves observed metrics from `--metrics` / `--from-run` /
-///      `LAST_RUN.json` (same precedence as standalone),
-///   2. enforces `policy.required_metrics` *before* running git so a
-///      policy reject doesn't leak a stranded git commit,
-///   3. shells out to `git commit -m <msg>` with `MORPH_INTERNAL=1` so
-///      the post-commit hook short-circuits,
-///   4. mirrors the new git HEAD into a morph commit with
-///      `morph_origin = "cli"` (distinct from passive hook commits),
-///   5. attaches a `kind: "certification"` annotation when metrics are
-///      present so the merge gate can read them via
-///      `effective_metrics`,
-///   6. attaches a `kind: "introduces_cases"` annotation when
-///      `--new-cases` is provided.
+/// Run configured tests for the CLI, then use the same publication and
+/// validation path as an explicit Git-index commit over MCP.
 #[allow(clippy::too_many_arguments)]
 fn run_reference_commit(
     store: &dyn Store,
@@ -791,6 +790,7 @@ fn run_reference_commit(
     version: &str,
     message: &str,
     metrics: Option<&str>,
+    measurement: Option<&morph_core::measurement::Spec>,
     from_run: Option<&str>,
     new_cases: Option<&str>,
     eval_suite: Option<&str>,
@@ -798,20 +798,17 @@ fn run_reference_commit(
     author: Option<&str>,
     allow_empty_metrics: bool,
     allow_empty_commit: bool,
+    sessions: Option<&[Hash]>,
+    staged: bool,
     no_auto_run: bool,
     no_test: bool,
     rerun: bool,
     json: bool,
 ) -> anyhow::Result<()> {
     let prog_hash: Option<Hash> = pipeline.map(|s| resolve_obj_hash(store, s)).transpose()?;
-    let policy = morph_core::read_policy(morph_dir)?;
-
-    // Phase 2 (v0.44+): when `commit.test_command` is configured and
-    // the user didn't already supply evidence, run it now so the
-    // breadcrumb is fresh by the time `auto_run_hash` is resolved
-    // below. Skipped under `--no-test`, when `--from-run` already
-    // attaches a Run, or when a fresh breadcrumb already exists
-    // (unless `--rerun` is passed).
+    if let Some(id) = prog_hash {
+        morph_core::prompt::validate_pipeline(store, id)?;
+    }
     if !no_auto_run {
         maybe_run_configured_test(
             store,
@@ -826,478 +823,79 @@ fn run_reference_commit(
     let auto_run_hash: Option<Hash> = if no_auto_run || from_run.is_some() {
         None
     } else {
-        match morph_core::resolve_fresh_last_run(store, morph_dir) {
-            Ok((Some(last), _)) => Hash::from_hex(&last.run).ok(),
-            _ => None,
+        match morph_core::run_breadcrumb::resolve_for_commit(store, morph_dir, staged) {
+            Ok((Some(last), _)) => Some(Hash::from_hex(&last.run)?),
+            Ok((None, Some(reason))) => {
+                eprintln!("warning: skipping automatic test evidence ({}). Use --from-run to identify a specific measurement.", reason.as_human());
+                None
+            }
+            Ok((None, None)) => None,
+            Err(err) => {
+                eprintln!("warning: cannot verify automatic test evidence: {err}");
+                None
+            }
         }
     };
 
-    let mut observed_metrics: std::collections::BTreeMap<String, f64> = metrics
+    let metrics = metrics
         .map(serde_json::from_str)
         .transpose()
-        .map_err(|e| anyhow::anyhow!("invalid --metrics JSON: {}", e))?
-        .unwrap_or_default();
-
-    if observed_metrics.is_empty() {
-        // Both paths consume Run.metrics → Commit.observed_metrics
-        // when the user didn't pass `--metrics` explicitly. The
-        // banner that announces the attach is emitted once, below,
-        // by the unified `evidence_run_hash` resolution block so
-        // we don't print twice for the auto_run path.
-        if let Some(s) = from_run {
-            let run_hash = resolve_obj_hash(store, s)?;
-            if let Ok(MorphObject::Run(run)) = store.get(&run_hash) {
-                observed_metrics = run.metrics.clone();
-            }
-        } else if let Some(ref run_hash) = auto_run_hash {
-            if let Ok(MorphObject::Run(run)) = store.get(run_hash) {
-                if !run.metrics.is_empty() {
-                    observed_metrics = run.metrics.clone();
-                }
-            }
-        }
-    }
-
-    if !allow_empty_metrics {
-        let missing = morph_core::missing_required_metrics(&policy, &observed_metrics);
-        if !missing.is_empty() {
-            return Err(anyhow::anyhow!(
-                "policy requires metrics that are missing: [{}]. \
-                 Pass --metrics with these keys, run `morph eval record`, \
-                 or override with --allow-empty-metrics.",
-                missing.join(", ")
-            ));
-        }
-    }
-
-    // Stage every tracked & untracked working-tree change before the
-    // git commit. `morph commit` is a behavioral checkpoint at HEAD —
-    // users expect "whatever's in the working tree" to land, the same
-    // way standalone-mode `morph commit` walked the working tree
-    // directly. Auto-staging keeps the agent flow ("edit files, then
-    // morph commit") working without an extra `morph add` step.
-    if let Err(e) = std::process::Command::new("git")
-        .current_dir(repo_root)
-        .args(["add", "-A", "--"])
-        .status()
-    {
-        eprintln!("warning: git add -A failed before commit: {}", e);
-    }
-
-    // Default to `--allow-empty` so morph commits remain valid as
-    // pure behavioral checkpoints (recording a fresh run / metric
-    // bundle without code change). Strict-git users opt out with
-    // explicit git commits. Honors `--allow-empty-commit` as a
-    // no-op (always-true here); leaves the flag in place so callers
-    // who pass it surface intent in scripts.
+        .map_err(|e| anyhow::anyhow!("invalid --metrics JSON: {}", e))?;
+    let run = from_run
+        .map(|s| resolve_obj_hash(store, s))
+        .transpose()?
+        .or(auto_run_hash);
+    // Prompt-only checkpoints have always allowed empty Git tree diffs.
     let _ = allow_empty_commit;
-    // Resolve author through morph's identity chain (explicit flag >
-    // MORPH_AUTHOR_* env > .morph/config user.name/email) and pass it
-    // to `git commit --author=...`. Without this, `morph config
-    // user.name X` would silently lose to whatever git's own config /
-    // env says, breaking the round-trip between `morph config` and
-    // `morph show`.
-    let resolved_author = morph_core::resolve_author_for_repo(morph_dir, author)
-        .ok()
-        .filter(|s| !s.is_empty())
-        // git's `--author` insists on `Name <email>` — refuses bare
-        // names. Morph identity allows email-less authors, so when
-        // we only have a name we synthesise a placeholder `<>` to
-        // satisfy git's parser. The author string Morph stores comes
-        // from `git log %aN <%aE>` after the commit, so the
-        // placeholder is preserved verbatim, which is fine for tests
-        // and acceptable for users (they can reset with --author or
-        // morph config).
-        .map(|a| {
-            if a.contains('<') && a.contains('>') {
-                a
-            } else {
-                format!("{} <{}@morph.local>", a, slug_for_email(&a))
-            }
-        });
-    let new_git_sha = morph_core::run_git_commit_with_morph_internal(
-        repo_root,
+    let mut receipt = morph_core::reference::commit::Options {
+        origin: "cli",
+        version,
         message,
-        true,
-        resolved_author.as_deref(),
-    )
-    .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-    let outcome = morph_core::sync_to_head_with(
-        store,
-        repo_root,
-        &morph_core::SyncOpts {
-            origin: "cli",
-            morph_version: Some(version),
-            attach_pending_sessions: true,
-        },
-    )?;
-    if outcome.sessions_attached > 0 {
+        author,
+        pipeline: prog_hash,
+        suite: eval_suite.map(|s| resolve_obj_hash(store, s)).transpose()?,
+        metrics,
+        measurement,
+        run,
+        sessions,
+        new_cases,
+        stage_all: !staged,
+        allow_empty_metrics,
+    }
+    .publish(store, repo_root)?;
+    if let Err(e) = morph_core::clear_index(morph_dir) {
+        receipt
+            .warnings
+            .push(format!("could not clear staging index after commit: {e}"));
+    }
+    if !receipt.sessions.is_empty() {
         eprintln!(
-            "attaching {} recorded since the last commit",
-            count_noun(outcome.sessions_attached, "agent session")
+            "attaching {}",
+            count_noun(receipt.sessions.len(), "agent session")
         );
     }
-    let mirrored_hash = outcome.new_commit.ok_or_else(|| {
-        anyhow::anyhow!(
-            "git commit {} did not produce a new morph commit (already mirrored?)",
-            hex_prefix(&new_git_sha, 12)
-        )
-    })?;
-
-    // Reference-mode mirror commits are created with empty inline
-    // metrics + an empty pipeline + an empty eval-suite by
-    // `sync_one_commit`. `morph commit` is the user-driven path,
-    // and its callers expect inline metrics, the user-supplied
-    // pipeline, and a real suite hash so commits look the same as
-    // they did in standalone mode. Resolve the user's choices,
-    // re-derive the commit object with those fields, and advance
-    // the branch ref onto the rewritten hash. The mirror commit
-    // produced moments ago is harmlessly orphaned (still
-    // reachable by hash, but no ref).
-    let policy_for_suite = morph_core::read_policy(morph_dir).ok();
-    let suite_hash_str = match eval_suite {
-        Some(s) => Some(resolve_obj_hash(store, s)?.to_string()),
-        None => match policy_for_suite
-            .as_ref()
-            .and_then(|p| p.default_eval_suite.as_deref())
-        {
-            Some(s) => Some(resolve_obj_hash(store, s)?.to_string()),
-            None => None,
-        },
-    };
-    // Auto-attach evidence_refs from --from-run / breadcrumb so the
-    // commit links back to the originating run — matches standalone
-    // mode's implicit "the run that produced these metrics is the
-    // evidence" linkage. Explicit --from-run with a nonexistent hash
-    // is a hard error: silently swallowing it would let mistyped
-    // hashes land uncertified commits.
-    let (evidence_run_hash, mut evidence_refs): (Option<Hash>, Option<Vec<String>>) =
-        if let Some(s) = from_run {
-            let h = resolve_obj_hash(store, s)?;
-            let run = match store.get(&h) {
-                Ok(MorphObject::Run(r)) => r,
-                Ok(_) => {
-                    return Err(anyhow::anyhow!(
-                        "--from-run target {} is not a Run object",
-                        s
-                    ));
-                }
-                Err(_) => {
-                    return Err(anyhow::anyhow!("--from-run target {} not found", s));
-                }
-            };
-            // Always print the evidence-attach banner (with metrics
-            // preview when available) so audit tooling sees the
-            // same trail whether evidence came from --from-run or
-            // the LAST_RUN breadcrumb.
-            let preview: Vec<String> = run
-                .metrics
-                .iter()
-                .map(|(k, v)| format!("{}={}", k, v))
-                .collect();
-            eprintln!(
-                "attaching evidence from run {}: {}",
-                h.short(),
-                preview.join(", "),
-            );
-            // evidence_refs link both the Run and its Trace so
-            // downstream consumers (`morph show`, certify gating,
-            // SSH push closure) reach the full provenance graph
-            // from a single starting hash.
-            let mut refs = vec![h.to_string()];
-            if !run.trace.is_empty() {
-                refs.push(run.trace.clone());
-            }
-            (Some(h), Some(refs))
-        } else if let Some(rh) = auto_run_hash {
-            let mut refs = vec![rh.to_string()];
-            if let Ok(MorphObject::Run(r)) = store.get(&rh) {
-                if !r.trace.is_empty() {
-                    refs.push(r.trace.clone());
-                }
-                let preview: Vec<String> = r
-                    .metrics
-                    .iter()
-                    .map(|(k, v)| format!("{}={}", k, v))
-                    .collect();
-                eprintln!(
-                    "attaching evidence from run {}: {}",
-                    rh.short(),
-                    preview.join(", "),
-                );
-            }
-            (Some(rh), Some(refs))
-        } else {
-            (None, None)
-        };
-    // Silence dead-store warning in branches where we don't override
-    // evidence_refs further; explicit reassignment keeps intent clear.
-    let _ = &mut evidence_refs;
-
-    // Pull env_constraints + contributors off the evidence Run so
-    // the rewritten commit looks the same as a standalone-mode
-    // commit produced via the run-recording flow. Run.environment
-    // is a structured record (model, version, parameters,
-    // toolchain); we project it onto the commit's
-    // `env_constraints: BTreeMap<String, Value>` field by name so
-    // downstream tools (like merge gating's environment pinning)
-    // can reason about it directly.
-    let mut env_constraints: Option<std::collections::BTreeMap<String, serde_json::Value>> = None;
-    let mut commit_contributors: Option<Vec<morph_core::CommitContributor>> = None;
-    if let Some(rh) = evidence_run_hash {
-        if let Ok(MorphObject::Run(run)) = store.get(&rh) {
-            let mut map: std::collections::BTreeMap<String, serde_json::Value> =
-                std::collections::BTreeMap::new();
-            if !run.environment.model.is_empty() {
-                map.insert(
-                    "model".to_string(),
-                    serde_json::Value::String(run.environment.model.clone()),
-                );
-            }
-            if !run.environment.version.is_empty() {
-                map.insert(
-                    "version".to_string(),
-                    serde_json::Value::String(run.environment.version.clone()),
-                );
-            }
-            if !run.environment.parameters.is_empty() {
-                if let Ok(v) = serde_json::to_value(&run.environment.parameters) {
-                    map.insert("parameters".to_string(), v);
-                }
-            }
-            if !run.environment.toolchain.is_empty() {
-                if let Ok(v) = serde_json::to_value(&run.environment.toolchain) {
-                    map.insert("toolchain".to_string(), v);
-                }
-            }
-            if !map.is_empty() {
-                env_constraints = Some(map);
-            }
-            // Project Run.contributors (Vec<ContributorInfo>) +
-            // Run.agent (the primary contributor) onto
-            // Commit.contributors (Vec<CommitContributor>) by id +
-            // role. The primary agent is recorded with role
-            // "primary" so reviewers can distinguish the agent
-            // that drove the run from sidecar review/retrieval
-            // agents that contributed evidence. The shape is
-            // intentionally narrower than ContributorInfo —
-            // version/instance/policy detail lives on the linked
-            // Run rather than duplicated on every commit.
-            let mut mapped: Vec<morph_core::CommitContributor> = Vec::new();
-            if !run.agent.id.is_empty() {
-                mapped.push(morph_core::CommitContributor {
-                    id: run.agent.id.clone(),
-                    role: Some("primary".to_string()),
-                });
-            }
-            if let Some(run_contribs) = &run.contributors {
-                for c in run_contribs {
-                    mapped.push(morph_core::CommitContributor {
-                        id: c.id.clone(),
-                        role: c.role.clone(),
-                    });
-                }
-            }
-            if !mapped.is_empty() {
-                commit_contributors = Some(mapped);
-            }
-        }
+    if let Some((h, metrics)) = &receipt.run {
+        let preview = metrics
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>();
+        eprintln!(
+            "attaching evidence from run {}: {}",
+            h.short(),
+            preview.join(", ")
+        );
     }
-
-    // v0.42.1: when a Run is attached, compute mixed-authorship
-    // attribution against the staged tree before the rewrite. We
-    // need the mirror commit's tree for `compute_human_edits` (it
-    // gives us per-path blob hashes the trace can be compared
-    // against) and the parent commit's tree for the
-    // `no-trace-record` carve-out (a path that already existed at
-    // the parent shouldn't be flagged as human-authored just
-    // because the agent didn't touch it). Both lookups are
-    // best-effort: a missing tree falls back to the empty case so
-    // the rewrite still produces a valid commit.
-    let human_edits: Option<Vec<morph_core::objects::HumanEdit>> = if let Some(rh) =
-        evidence_run_hash
-    {
-        let mirrored_for_edits = match store.get(&mirrored_hash)? {
-            MorphObject::Commit(c) => c,
-            _ => {
-                return Err(anyhow::anyhow!(
-                    "mirrored commit {} is not a Commit object",
-                    mirrored_hash
-                ));
+    for warning in &receipt.warnings {
+        eprintln!("warning: {warning}");
+    }
+    if let Some(cert) = &receipt.certification {
+        if !cert.passed {
+            eprintln!("warning: certification failed for {}:", receipt.hash);
+            for failure in &cert.failures {
+                eprintln!("  {failure}");
             }
-        };
-        let staged: std::collections::BTreeMap<String, String> = mirrored_for_edits
-            .tree
-            .as_deref()
-            .and_then(|t| morph_core::Hash::from_hex(t).ok())
-            .and_then(|h| morph_core::flatten_tree(store, &h).ok())
-            .unwrap_or_default();
-        let parent_tree: Option<std::collections::BTreeMap<String, String>> = mirrored_for_edits
-            .parents
-            .first()
-            .and_then(|p| morph_core::Hash::from_hex(p).ok())
-            .and_then(|h| match store.get(&h).ok()? {
-                MorphObject::Commit(c) => c.tree,
-                _ => None,
-            })
-            .and_then(|t| morph_core::Hash::from_hex(&t).ok())
-            .and_then(|h| morph_core::flatten_tree(store, &h).ok());
-        let edits = morph_core::compute_human_edits(store, &rh, &staged, parent_tree.as_ref())
-            .unwrap_or_default();
-        if edits.is_empty() {
-            None
-        } else {
-            Some(edits)
         }
     } else {
-        None
-    };
-
-    // v0.42.1: when a Run is attached, fold the human author into
-    // `Commit.contributors` with role = `human-author`. Without
-    // this the human who actually ran `morph commit` is recorded
-    // only in `commit.author` and never appears in the structured
-    // contributors list — so a downstream tool reading the
-    // contributors list sees only the agent and concludes the
-    // human had no hand in the change.
-    if evidence_run_hash.is_some() {
-        let author_for_attribution = resolved_author
-            .clone()
-            .or_else(|| author.map(|a| a.to_string()))
-            .unwrap_or_else(|| "morph".to_string());
-        commit_contributors = morph_core::fold_human_author_into_contributors(
-            commit_contributors,
-            &author_for_attribution,
-        );
-    }
-
-    let mut new_morph_hash = mirrored_hash;
-    let needs_rewrite = !observed_metrics.is_empty()
-        || prog_hash.is_some()
-        || suite_hash_str.is_some()
-        || evidence_refs.is_some()
-        || env_constraints.is_some()
-        || commit_contributors.is_some()
-        || human_edits.is_some();
-    if needs_rewrite {
-        let mirrored = match store.get(&mirrored_hash)? {
-            MorphObject::Commit(c) => c,
-            _ => {
-                return Err(anyhow::anyhow!(
-                    "mirrored commit {} is not a Commit object",
-                    mirrored_hash
-                ));
-            }
-        };
-        let final_pipeline: String = prog_hash
-            .as_ref()
-            .map(|h: &Hash| h.to_string())
-            .unwrap_or(mirrored.pipeline.clone());
-        let final_suite = suite_hash_str.unwrap_or(mirrored.eval_contract.suite.clone());
-        let mut new_commit = mirrored.clone();
-        new_commit.pipeline = final_pipeline;
-        new_commit.eval_contract = morph_core::objects::EvalContract {
-            suite: final_suite,
-            observed_metrics: observed_metrics.clone(),
-        };
-        // The mirror already carries the agent sessions captured since
-        // the last commit. The eval run's evidence is added to them,
-        // not put in their place.
-        if let Some(refs) = &evidence_refs {
-            let merged = new_commit.evidence_refs.get_or_insert_with(Vec::new);
-            for r in refs {
-                if !merged.contains(r) {
-                    merged.push(r.clone());
-                }
-            }
-        }
-        if let Some(ec) = &env_constraints {
-            new_commit.env_constraints = Some(ec.clone());
-        }
-        if let Some(contributors) = &commit_contributors {
-            let merged = new_commit.contributors.get_or_insert_with(Vec::new);
-            // The same agent can arrive twice: queued by its recording
-            // hook (role `agent`) and named by `--from-run`. The
-            // explicit run states the more specific role, so it wins.
-            for c in contributors {
-                match merged.iter_mut().find(|m| m.id == c.id) {
-                    Some(existing) => existing.role = c.role.clone(),
-                    None => merged.push(c.clone()),
-                }
-            }
-        }
-        if let Some(h) = &human_edits {
-            new_commit.human_edits = Some(h.clone());
-        }
-        let rewritten = store.put(&MorphObject::Commit(new_commit))?;
-        new_morph_hash = rewritten;
-        let branch = morph_core::current_branch(store)
-            .unwrap_or(None)
-            .unwrap_or_else(|| "main".to_string());
-        store.ref_write(&format!("heads/{}", branch), &rewritten)?;
-    }
-
-    if !observed_metrics.is_empty() {
-        let cert = morph_core::certify_commit(
-            store,
-            morph_dir,
-            &new_morph_hash,
-            &observed_metrics,
-            None,
-            eval_suite,
-        )?;
-        if !cert.passed {
-            eprintln!("warning: certification failed for {}:", new_morph_hash);
-            for f in &cert.failures {
-                eprintln!("  {}", f);
-            }
-        }
-    }
-
-    // v0.42: `--new-cases` selection.
-    //   * `--new-cases "a,b"` → record exactly those ids (manual
-    //     override).
-    //   * `--new-cases ""` → explicit opt-out, skip auto-detect.
-    //   * Flag absent → diff the about-to-commit suite against the
-    //     first-parent's suite and auto-record the difference. The
-    //     diff lets the merge gate attribute new acceptance cases
-    //     to this commit without the user typing them out.
-    let auto_cases: Vec<String> = match new_cases {
-        Some(arg) => morph_core::parse_introduces_cases_arg(arg),
-        None => {
-            let parent_hash = match store.get(&new_morph_hash)? {
-                morph_core::MorphObject::Commit(c) => c
-                    .parents
-                    .first()
-                    .and_then(|p| morph_core::Hash::from_hex(p).ok()),
-                _ => None,
-            };
-            let suite = match store.get(&new_morph_hash)? {
-                morph_core::MorphObject::Commit(c) => c.eval_contract.suite.clone(),
-                _ => String::new(),
-            };
-            morph_core::auto_detect_introduces_cases(store, parent_hash.as_ref(), &suite)
-                .unwrap_or_default()
-        }
-    };
-    let branch = morph_core::current_branch(store)?;
-    if let Some(ann) =
-        morph_core::build_introduces_cases_annotation(&new_morph_hash, &auto_cases, branch)
-    {
-        store.put(&ann)?;
-    }
-
-    // Clear the morph staging index after a successful reference-mode
-    // commit. Symmetric with the standalone path which also clears
-    // it; without this `morph status` would still report files as
-    // staged after `morph commit` because `morph add` writes both
-    // `.morph/index.json` and `git add`'s index.
-    if let Err(e) = morph_core::clear_index(morph_dir) {
-        eprintln!("warning: could not clear staging index after commit: {}", e);
-    }
-
-    if observed_metrics.is_empty() {
         eprintln!(
             "warning: commit has no observed_metrics. Morph cannot enforce \
              behavioral merge gating without evidence. Pass --metrics, \
@@ -1307,16 +905,10 @@ fn run_reference_commit(
     }
 
     if json {
-        let out = serde_json::json!({
-            "hash": new_morph_hash.to_string(),
-            "git_origin_sha": new_git_sha,
-            "morph_origin": "cli",
-            "message": message,
-        });
-        println!("{}", serde_json::to_string(&out)?);
+        println!("{}", serde_json::to_string(&receipt)?);
     } else {
-        println!("[{} (cli)] {}", new_morph_hash.short(), message);
-        println!("  git: {}", hex_prefix(&new_git_sha, 12));
+        println!("[{} (cli)] {}", receipt.hash.short(), message);
+        println!("  git: {}", hex_prefix(&receipt.git_origin_sha, 12));
     }
     Ok(())
 }
@@ -1377,6 +969,30 @@ fn enforce_merge_gate(
     anyhow::bail!(msg)
 }
 
+fn mirror_git_merge(
+    store: &dyn Store,
+    repo_root: &std::path::Path,
+    version: &str,
+    new_head: &str,
+) -> anyhow::Result<Hash> {
+    let mut pending = morph_core::capture::Pending::open(store, &repo_root.join(".morph"))?;
+    let result = morph_core::reference::sync_with_sessions(
+        store,
+        repo_root,
+        &morph_core::SyncOpts {
+            origin: "cli",
+            morph_version: Some(version),
+            attach_pending_sessions: false,
+        },
+        &mut pending,
+        None,
+        Some(new_head),
+    )?;
+    result
+        .new_commit
+        .ok_or_else(|| anyhow::anyhow!("git merge {new_head} did not produce a new morph commit"))
+}
+
 /// PR 9: reference-mode `morph merge` wrapper. Symmetric with PR 5's
 /// `run_reference_commit` — `morph merge X` becomes the canonical
 /// way to merge in reference mode, driving `git merge` first (with
@@ -1399,15 +1015,16 @@ fn run_reference_merge(
     pipeline: Option<String>,
     eval_suite: Option<String>,
     metrics: Option<String>,
+    measurement: Option<morph_core::measurement::Spec>,
     message: Option<String>,
     author: Option<String>,
     retire: Option<String>,
     retire_reason: Option<String>,
 ) -> anyhow::Result<()> {
-    let version = read_repo_version(morph_dir)?;
+    let version = env!("CARGO_PKG_VERSION");
     let bare_branch = branch.strip_prefix("heads/").unwrap_or(branch);
 
-    ensure_reference_synced_for_merge(store, morph_dir, repo_root, branch)?;
+    ensure_reference_synced_for_merge(store, repo_root, branch)?;
 
     let observed: Option<std::collections::BTreeMap<String, f64>> = metrics
         .as_deref()
@@ -1438,6 +1055,7 @@ fn run_reference_merge(
         retired.as_deref(),
     )?
     .with_directions(&policy.directions);
+    plan.measurement = measurement;
     plan.retire_reason = retire_reason.clone();
     warn_when_no_morph_claim(store, &plan);
 
@@ -1453,7 +1071,22 @@ fn run_reference_merge(
         .unwrap_or_else(|| "morph-cli".to_string());
 
     // Before git is touched: a blocked merge must leave no trace.
+    plan.evidence(
+        store,
+        observed.as_ref().unwrap_or(&Default::default()),
+        &resolved_author,
+    )?;
     enforce_merge_gate(&plan, &policy, observed.as_ref())?;
+    let user_pipeline_hash = match (user_pipeline_hash, &plan.prompts) {
+        (Some(id), _) => {
+            if !matches!(store.get(&Hash::from_hex(&id)?)?, MorphObject::Pipeline(_)) {
+                anyhow::bail!("--pipeline must identify a pipeline");
+            }
+            Some(id)
+        }
+        (None, Some(result)) => Some(result.store(store)?.to_string()),
+        _ => None,
+    };
 
     let merge_message = message
         .clone()
@@ -1462,7 +1095,13 @@ fn run_reference_merge(
     // (otherwise the message would have nowhere to go). Without -m,
     // let git fast-forward when it can — that mirrors `git merge`'s
     // own UX exactly.
-    let no_ff = message.is_some();
+    let can_advance = morph_core::sync::is_ancestor(store, &plan.head_hash, &plan.other_hash)?;
+    let no_ff = !can_advance
+        || message.is_some()
+        || pipeline.is_some()
+        || observed.is_some()
+        || retired.is_some()
+        || eval_suite.is_some();
 
     let outcome = morph_core::run_git_merge_with_morph_internal(
         repo_root,
@@ -1471,53 +1110,43 @@ fn run_reference_merge(
         no_ff,
     )?;
 
-    match outcome {
+    let mirrored = match outcome {
         morph_core::GitMergeOutcome::AlreadyUpToDate => {
-            println!("Already up to date.");
-            // Be defensive: make sure morph branch ref matches git's
-            // current HEAD even if it already did. No new commit.
-            morph_core::sync_to_head_with_origin(store, repo_root, "cli", Some(&version))?;
+            if morph_core::sync::is_ancestor(store, &plan.other_hash, &plan.head_hash)? {
+                println!("Already up to date.");
+                return Ok(());
+            }
+            // The two prompt histories can diverge even if Git sees the
+            // same commit. Reuse the current tree and record both parents.
+            if !no_ff && plan.head_commit().git_origin_sha == plan.other_commit().git_origin_sha {
+                morph_core::reference::point_head_at_mirror(store, repo_root, &plan.other_hash)?;
+                println!("Fast-forwarded to {}.", plan.other_hash.short());
+                return Ok(());
+            }
+            let mut c = plan.head_commit().clone();
+            c.message = merge_message;
+            c.author = resolved_author.clone();
+            c.timestamp = morph_core::time::now_rfc3339_utc();
+            c.contributors =
+                morph_core::commit::merge_contributors(plan.head_commit(), plan.other_commit());
+            c.morph_origin = Some("cli".into());
+            c.morph_version = Some(version.to_owned());
+            c.human_edits = None;
+            c.parents = vec![plan.head_hash.to_string(), plan.other_hash.to_string()];
+            c.eval_contract.observed_metrics.clear();
+            c.eval_contract.evidence = None;
+            store.put(&MorphObject::Commit(c))?
         }
         morph_core::GitMergeOutcome::FastForward { new_head } => {
-            morph_core::sync_to_head_with_origin(store, repo_root, "cli", Some(&version))?;
+            if plan.other_commit().git_origin_sha.as_deref() != Some(&new_head) {
+                anyhow::bail!("Merge target moved during fast-forward. Run morph reference-sync");
+            }
+            morph_core::reference::point_head_at_mirror(store, repo_root, &plan.other_hash)?;
             println!("Fast-forwarded to {}.", hex_prefix(&new_head, 12));
+            return Ok(());
         }
         morph_core::GitMergeOutcome::Merged { new_head } => {
-            let sync_outcome =
-                morph_core::sync_to_head_with_origin(store, repo_root, "cli", Some(&version))?;
-            let mirrored = sync_outcome.new_commit.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "git merge {} did not produce a new morph commit",
-                    hex_prefix(&new_head, 12)
-                )
-            })?;
-            // v0.42: rebuild the mirror commit so it carries the
-            // user's (or auto-union'd) eval suite, pipeline, and
-            // retired-metrics decision instead of `sync_one_commit`'s
-            // empty placeholders. Without this, the merge gate has
-            // nothing to enforce and metric-retirement / review-node
-            // attribution silently disappear.
-            let opts = morph_core::MergeRebuildOpts {
-                user_pipeline: user_pipeline_hash.clone(),
-                user_eval_suite: suite_hash_opt.as_ref().map(|h| h.to_string()),
-                user_metrics: observed.clone().unwrap_or_default(),
-                retired_metrics: retired.clone().unwrap_or_default(),
-                retire_reason: plan.retire_reason.clone(),
-                author: resolved_author.clone(),
-                morph_instance: morph_core::read_instance_id(morph_dir).ok().flatten(),
-            };
-            let new_morph = morph_core::rebuild_merge_commit(store, &mirrored, &plan, &opts)?;
-            if let Some(obs) = observed {
-                let cert =
-                    morph_core::certify_commit(store, morph_dir, &new_morph, &obs, None, None)?;
-                if !cert.passed {
-                    eprintln!("warning: certification failed for {}:", new_morph);
-                    for f in &cert.failures {
-                        eprintln!("  {}", f);
-                    }
-                }
-            }
-            println!("{}", new_morph);
+            mirror_git_merge(store, repo_root, version, &new_head)?
         }
         morph_core::GitMergeOutcome::Conflicts { paths } => {
             // PR 11: write the breadcrumb so `morph merge --continue`
@@ -1535,6 +1164,8 @@ fn run_reference_merge(
                     )
                 })?;
             let breadcrumb = morph_core::ReferenceMergeBreadcrumb {
+                comparison: Some(plan.comparison.clone()),
+                reviewer: Some(resolved_author.clone()),
                 other_branch: bare_branch.to_string(),
                 other_git_sha,
                 head_git_sha,
@@ -1551,7 +1182,7 @@ fn run_reference_merge(
                 if paths.len() == 1 { "" } else { "s" }
             );
             for p in &paths {
-                eprintln!("  conflict: {}", p);
+                eprintln!("  conflict: {}", p.escape_debug());
             }
             eprintln!(
                 "Resolve the conflicts (edit + `git add` each path), then run \
@@ -1559,7 +1190,28 @@ fn run_reference_merge(
             );
             anyhow::bail!("merge produced conflicts");
         }
+    };
+
+    let opts = morph_core::MergeRebuildOpts {
+        user_pipeline: user_pipeline_hash.clone(),
+        user_eval_suite: suite_hash_opt.as_ref().map(|h| h.to_string()),
+        user_metrics: observed.clone().unwrap_or_default(),
+        retired_metrics: retired.clone().unwrap_or_default(),
+        retire_reason: plan.retire_reason.clone(),
+        author: resolved_author.clone(),
+        morph_instance: morph_core::read_instance_id(morph_dir).ok().flatten(),
+    };
+    let new_morph = morph_core::rebuild_merge_commit(store, &mirrored, &plan, &opts)?;
+    if observed.is_some_and(|m| !m.is_empty()) {
+        let cert = morph_core::policy::certify_inline(store, morph_dir, &new_morph)?;
+        if !cert.passed {
+            eprintln!("warning: certification failed for {}:", new_morph);
+            for f in &cert.failures {
+                eprintln!("  {}", f);
+            }
+        }
     }
+    println!("{}", new_morph);
 
     Ok(())
 }
@@ -1577,6 +1229,7 @@ fn run_reference_merge_continue(
     repo_root: &std::path::Path,
     message_override: Option<String>,
     metrics: Option<String>,
+    measurement: Option<morph_core::measurement::Spec>,
     author: Option<String>,
 ) -> anyhow::Result<()> {
     let breadcrumb = morph_core::read_merge_breadcrumb(morph_dir)?.ok_or_else(|| {
@@ -1596,14 +1249,14 @@ fn run_reference_merge_continue(
             if unmerged.len() == 1 { "" } else { "s" }
         );
         for p in &unmerged {
-            eprintln!("  unmerged: {}", p);
+            eprintln!("  unmerged: {}", p.escape_debug());
         }
         anyhow::bail!(
             "resolve conflicts and `git add` each path, then re-run `morph merge --continue`"
         );
     }
 
-    let version = read_repo_version(morph_dir)?;
+    let version = env!("CARGO_PKG_VERSION");
     let message = message_override.unwrap_or_else(|| breadcrumb.message.clone());
 
     // v0.42: rebuild the merge plan up-front. Calling `prepare_merge`
@@ -1631,6 +1284,24 @@ fn run_reference_merge_continue(
     )?
     .with_directions(&policy.directions);
     plan.retire_reason = breadcrumb.retire_reason.clone();
+    plan.measurement = measurement;
+    if let Some(comp) = breadcrumb.comparison {
+        plan.restore_comparison(comp)?;
+    }
+    let resolved_author =
+        morph_core::resolve_author_for_repo(morph_dir, author.or(breadcrumb.reviewer).as_deref())
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "morph-cli".to_owned());
+    if morph_core::git_head_sha(repo_root)?.as_deref() != Some(&breadcrumb.head_git_sha)
+        || std::fs::read_to_string(
+            morph_core::reference::worktree_git_dir(repo_root)?.join("MERGE_HEAD"),
+        )?
+        .trim()
+            != breadcrumb.other_git_sha
+    {
+        anyhow::bail!("Git merge parents changed. Abort and start a new merge");
+    }
 
     // Parse and gate before the git merge commit exists, so a bad
     // `--metrics` or a blocked merge leaves the merge in progress
@@ -1641,6 +1312,7 @@ fn run_reference_merge_continue(
         }
         None => std::collections::BTreeMap::new(),
     };
+    plan.evidence(store, &observed_for_rebuild, &resolved_author)?;
     enforce_merge_gate(
         &plan,
         &policy,
@@ -1655,22 +1327,8 @@ fn run_reference_merge_continue(
         morph_core::run_git_commit_with_morph_internal(repo_root, &message, false, None)
             .map_err(|e| anyhow::anyhow!("{}", e))?;
 
-    // Mirror the new merge commit into morph with origin = "cli".
-    let outcome = morph_core::sync_to_head_with_origin(store, repo_root, "cli", Some(&version))?;
-    let mirrored = outcome.new_commit.ok_or_else(|| {
-        anyhow::anyhow!(
-            "git merge {} did not produce a new morph commit",
-            hex_prefix(&new_git_sha, 12)
-        )
-    })?;
+    let mirrored = mirror_git_merge(store, repo_root, version, &new_git_sha)?;
 
-    // Apply the same v0.42 rebuild the single-shot path uses so
-    // `--continue` finalizes a fully-fledged merge commit (suite,
-    // pipeline-with-review-node, observed_metrics, evidence_refs).
-    let resolved_author = morph_core::resolve_author_for_repo(morph_dir, author.as_deref())
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "morph-cli".to_string());
     let opts = morph_core::MergeRebuildOpts {
         user_pipeline: breadcrumb.pipeline.clone(),
         user_eval_suite: breadcrumb.eval_suite.clone(),
@@ -1682,23 +1340,12 @@ fn run_reference_merge_continue(
     };
     let new_morph = morph_core::rebuild_merge_commit(store, &mirrored, &plan, &opts)?;
 
-    // Optional certification — same code path as the single-shot
-    // merge in `run_reference_merge`.
-    if let Some(metrics_str) = metrics {
-        let observed: std::collections::BTreeMap<String, f64> = serde_json::from_str(&metrics_str)
-            .map_err(|e| anyhow::anyhow!("invalid --metrics JSON: {}", e))?;
-        if !observed.is_empty() {
-            let cert =
-                morph_core::certify_commit(store, morph_dir, &new_morph, &observed, None, None)?;
-            if !cert.passed {
-                eprintln!("warning: certification failed for {}:", new_morph);
-                for f in &cert.failures {
-                    eprintln!("  {}", f);
-                }
-            }
+    if !observed_for_rebuild.is_empty() {
+        let cert = morph_core::policy::certify_inline(store, morph_dir, &new_morph)?;
+        for failure in cert.failures {
+            eprintln!("warning: certification failed for {new_morph} ({failure})");
         }
     }
-
     morph_core::clear_merge_breadcrumb(morph_dir)?;
     println!("{}", new_morph);
     Ok(())
@@ -1741,7 +1388,6 @@ fn run_reference_merge_abort(
 /// already mirrored.
 fn ensure_reference_synced_for_merge(
     store: &dyn morph_core::Store,
-    morph_dir: &std::path::Path,
     repo_root: &std::path::Path,
     branch: &str,
 ) -> anyhow::Result<()> {
@@ -1751,11 +1397,11 @@ fn ensure_reference_synced_for_merge(
     if !morph_core::is_git_working_tree(repo_root) {
         return Ok(());
     }
-    let version = read_repo_version(morph_dir)?;
+    let version = env!("CARGO_PKG_VERSION");
 
     // Mirror current branch (HEAD) so the merge gate sees the user's
     // latest git commits even if they bypassed the post-commit hook.
-    let head = morph_core::sync_to_head(store, repo_root, Some(&version))?;
+    let head = morph_core::sync_to_head(store, repo_root, Some(version))?;
     if let Some(_new) = head.new_commit {
         let sha = head
             .git_sha
@@ -1771,7 +1417,7 @@ fn ensure_reference_synced_for_merge(
     // Mirror the merge target. Strip a leading `heads/` so callers
     // can pass either form (matches `prepare_merge`'s rules).
     let bare = branch.strip_prefix("heads/").unwrap_or(branch);
-    let other = morph_core::ensure_branch_synced(store, repo_root, bare, Some(&version))?;
+    let other = morph_core::ensure_branch_synced(store, repo_root, bare, Some(version))?;
     if other.missing_in_git() {
         // No git branch by that name either. Fall through and let
         // `prepare_merge` / `start_merge` produce the canonical
@@ -1844,6 +1490,7 @@ fn run_merge(
     author: Option<String>,
     retire: Option<String>,
     retire_reason: Option<String>,
+    measurement: Option<morph_core::measurement::Spec>,
     sub: Option<MergeCmd>,
 ) -> anyhow::Result<()> {
     let (repo_root, store) = get_store(verbose)?;
@@ -1860,7 +1507,10 @@ fn run_merge(
     // `git merge --abort` / `git commit -m <msg>`). The plain
     // `morph_core::abort_merge` path is only reached in unit-test
     // tempdirs that lack a `.git/` sibling.
-    let is_reference = morph_core::is_git_working_tree(&repo_root);
+    // A Morph remote uses the structural merge state, including when the
+    // checkout also has a Git repository.
+    let is_reference = morph_core::is_git_working_tree(&repo_root)
+        && !((cont || abort) && morph_dir.join("MERGE_HEAD").is_file());
 
     if abort {
         if is_reference {
@@ -1879,13 +1529,20 @@ fn run_merge(
                 &repo_root,
                 message,
                 metrics,
+                measurement,
                 author,
             );
         }
-        let cont_outcome = morph_core::continue_merge(
+        let cont_outcome = morph_core::merge_flow::continue_merge_measured(
             store.as_ref(),
             &repo_root,
             morph_core::ContinueMergeOpts { message, author },
+            metrics
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or_default(),
+            measurement.as_ref(),
         )?;
         println!("{}", cont_outcome.merge_commit);
         return Ok(());
@@ -1913,6 +1570,7 @@ fn run_merge(
             pipeline,
             eval_suite,
             metrics,
+            measurement,
             message,
             author,
             retire,
@@ -1920,7 +1578,7 @@ fn run_merge(
         );
     }
 
-    ensure_reference_synced_for_merge(store.as_ref(), &morph_dir, &repo_root, &branch)?;
+    ensure_reference_synced_for_merge(store.as_ref(), &repo_root, &branch)?;
 
     // Single-shot path: caller supplied pipeline + metrics + message
     // up front, so we skip the stateful start/continue dance. Bind
@@ -1929,7 +1587,7 @@ fn run_merge(
     if let (Some(pipeline_ref), Some(metrics_json), Some(commit_message)) =
         (pipeline.as_deref(), metrics.as_deref(), message.as_ref())
     {
-        let version = read_repo_version(&morph_dir)?;
+        let version = env!("CARGO_PKG_VERSION");
         let prog_hash = resolve_obj_hash(store.as_ref(), pipeline_ref)?;
         let suite_hash_opt = eval_suite
             .as_deref()
@@ -1944,9 +1602,11 @@ fn run_merge(
             &branch,
             suite_hash_opt.as_ref(),
             retired.as_deref(),
-        )?;
+        )?
+        .with_directions(&morph_core::read_policy(&morph_dir)?.directions);
         warn_when_no_morph_claim(store.as_ref(), &plan);
         plan.retire_reason = retire_reason;
+        plan.measurement = measurement;
         let resolved_author = morph_core::resolve_author_for_repo(&morph_dir, author.as_deref())?;
         let hash = morph_core::execute_merge(
             store.as_ref(),
@@ -1956,7 +1616,7 @@ fn run_merge(
             commit_message.clone(),
             Some(resolved_author),
             Some(&repo_root),
-            Some(&version),
+            Some(version),
         )?;
         println!("{}", hash);
         return Ok(());
@@ -1970,6 +1630,10 @@ fn run_merge(
         .map(|s| s.split(',').map(|m| m.trim().to_string()).collect())
         .unwrap_or_default();
     let mut start_opts = morph_core::StartMergeOpts::new(&branch);
+    start_opts.pipeline = pipeline
+        .as_deref()
+        .map(|s| resolve_obj_hash(store.as_ref(), s))
+        .transpose()?;
     start_opts.retired_metrics = &retired_metrics;
     start_opts.retire_reason = retire_reason.as_deref();
     let outcome = morph_core::start_merge(store.as_ref(), &repo_root, start_opts)?;
@@ -2025,13 +1689,19 @@ fn run_merge(
         return Ok(());
     }
 
-    let cont_outcome = morph_core::continue_merge(
+    let cont_outcome = morph_core::merge_flow::continue_merge_measured(
         store.as_ref(),
         &repo_root,
         morph_core::ContinueMergeOpts {
             message: message.or_else(|| Some(format!("Merge branch '{}'", branch))),
             author,
         },
+        metrics
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default(),
+        measurement.as_ref(),
     )?;
     println!("{}", cont_outcome.merge_commit);
     Ok(())
@@ -2159,7 +1829,14 @@ fn main() -> anyhow::Result<()> {
                 }
             }
 
-            morph_core::init_repo(&path)?;
+            if solo {
+                morph_core::reference::hooks::coverage(&path, morph_core::RepoSubmode::Solo)?
+                    .validate_install()?;
+            }
+            let store = morph_core::init_repo(&path)?;
+            if let Some(branch) = morph_core::reference::current_git_branch(&path)? {
+                morph_core::set_head_branch(&store, &branch)?;
+            }
             let init_at = morph_core::git_head_sha(&path)?;
             let morph_dir = path.join(".morph");
             if let Some(sha) = init_at.as_deref() {
@@ -2184,8 +1861,8 @@ fn main() -> anyhow::Result<()> {
                 ..Default::default()
             };
             morph_core::write_policy(&morph_dir, &policy)?;
-            let hook_report = morph_core::install_reference_hooks(&path, submode)?;
             let exclude_added = morph_core::ensure_morph_in_git_info_exclude(&path)?;
+            let hook_report = morph_core::install_reference_hooks(&path, submode)?;
             let abs_morph = path
                 .canonicalize()
                 .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&path))
@@ -2200,12 +1877,14 @@ fn main() -> anyhow::Result<()> {
                 println!("  bound to empty git repository (no commits yet)");
             }
             let total = hook_report.installed.len() + hook_report.already_present.len();
-            println!(
-                "  installed {} git hook(s) at .git/hooks/ ({} present, {} already up to date)",
-                total,
-                hook_report.installed.len(),
-                hook_report.already_present.len()
-            );
+            if total > 0 {
+                println!(
+                    "  installed {} git hook(s) at .git/hooks/ ({} present, {} already up to date)",
+                    total,
+                    hook_report.installed.len(),
+                    hook_report.already_present.len()
+                );
+            }
             print_yielded_hooks(&hook_report);
             if exclude_added {
                 println!(
@@ -2249,62 +1928,13 @@ fn main() -> anyhow::Result<()> {
             let _ = no_default_policy;
         }
 
-        Command::ReferenceSync { backfill } => {
-            let cwd = std::env::current_dir()?;
-            let repo_root = morph_core::find_repo(&cwd)
-                .ok_or_else(|| anyhow::anyhow!("not in a morph repository"))?;
-            let morph_dir = repo_root.join(".morph");
-            if !morph_core::is_git_working_tree(&repo_root) {
-                eprintln!(
-                    "morph reference-sync: {} is not a git working tree (no .git/ found). \
-                     Reference-mode sync needs a git repository alongside the morph one.",
-                    repo_root.display()
-                );
-                std::process::exit(1);
-            }
-            let store = morph_core::open_store(&morph_dir)?;
-            let version = Some(env!("CARGO_PKG_VERSION"));
-            if backfill {
-                let init_sha = morph_core::read_init_at_git_sha(&morph_dir)?;
-                let count = morph_core::backfill_from_init(
-                    store.as_ref(),
-                    &repo_root,
-                    init_sha.as_deref(),
-                    version,
-                )?;
-                if count == 0 {
-                    println!("Already up to date.");
-                } else {
-                    let plural = if count == 1 { "commit" } else { "commits" };
-                    println!("Synced {} git {}.", count, plural);
-                }
-            } else {
-                // Plain `morph reference-sync`: walks back to the
-                // last-mirrored ancestor of git HEAD and mirrors every
-                // commit in the unmirrored span. `outcome.created`
-                // reports the actual count, which may exceed 1 when
-                // the user has been running `MORPH_INTERNAL=1 git
-                // commit` or pulled multi-commit FFs without hooks.
-                let outcome = morph_core::sync_to_head(store.as_ref(), &repo_root, version)?;
-                if outcome.already_synced {
-                    println!("Already up to date.");
-                } else {
-                    let short = outcome
-                        .git_sha
-                        .as_deref()
-                        .map(|s| &s[..s.len().min(8)])
-                        .unwrap_or("?");
-                    let plural = if outcome.created == 1 {
-                        "commit"
-                    } else {
-                        "commits"
-                    };
-                    println!(
-                        "Synced {} git {} (HEAD {}).",
-                        outcome.created, plural, short
-                    );
-                }
-            }
+        Command::ReferenceSync {
+            backfill,
+            sessions,
+            bindings,
+            json,
+        } => {
+            session::sync(verbose, backfill, &sessions, bindings.as_deref(), json)?;
         }
 
         Command::InstallHooks { solo, stowaway } => {
@@ -2325,15 +1955,16 @@ fn main() -> anyhow::Result<()> {
             // Without either flag, keep whatever submode is already
             // recorded — reinstall is a pure idempotent rewrite.
             let submode = if solo {
-                morph_core::write_repo_submode(&morph_dir, morph_core::RepoSubmode::Solo)?;
                 morph_core::RepoSubmode::Solo
             } else if stowaway {
-                morph_core::write_repo_submode(&morph_dir, morph_core::RepoSubmode::Stowaway)?;
                 morph_core::RepoSubmode::Stowaway
             } else {
                 morph_core::read_repo_submode(&morph_dir)?
             };
             let report = morph_core::install_reference_hooks(&repo_root, submode)?;
+            if solo || stowaway {
+                morph_core::write_repo_submode(&morph_dir, submode)?;
+            }
             let exclude_added = morph_core::ensure_morph_in_git_info_exclude(&repo_root)?;
             print_yielded_hooks(&report);
             if report.changed() {
@@ -2358,7 +1989,7 @@ fn main() -> anyhow::Result<()> {
                         report.already_present.join(", ")
                     );
                 }
-            } else {
+            } else if report.yielded.is_empty() {
                 println!(
                     "All {} reference-mode hooks already installed (no changes).",
                     report.already_present.len()
@@ -2662,11 +2293,12 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 let submode = morph_core::read_repo_submode(&morph_dir)?;
-                let _ = morph_core::install_reference_hooks(&repo_root, submode)?;
+                let report = morph_core::install_reference_hooks(&repo_root, submode)?;
+                print_yielded_hooks(&report);
                 let _ = morph_core::ensure_morph_in_git_info_exclude(&repo_root)?;
                 println!(
                     "Migrated repo mode: standalone → reference. \
-                     `.morph/` is now in `.git/info/exclude`; reference-mode hooks installed. \
+                     `.morph/` is now in `.git/info/exclude`. \
                      If `.morph/` was previously tracked by git, run \
                      `git rm -r --cached .morph && git commit` to stop tracking it."
                 );
@@ -2941,7 +2573,7 @@ fn main() -> anyhow::Result<()> {
                     "changes": changes,
                     "count": entries.len(),
                 });
-                println!("{}", serde_json::to_string_pretty(&body)?);
+                print_json(&body)?;
             } else {
                 for e in &entries {
                     println!("{}  {}", e.status, e.path);
@@ -2974,7 +2606,7 @@ fn main() -> anyhow::Result<()> {
                         })
                         .collect();
                     let body = serde_json::json!({ "tags": entries, "count": tags.len() });
-                    println!("{}", serde_json::to_string_pretty(&body)?);
+                    print_json(&body)?;
                 } else {
                     for (name, hash) in &tags {
                         println!("{}  {}", name, hash);
@@ -3031,6 +2663,13 @@ fn main() -> anyhow::Result<()> {
         }
 
         Command::Prompt { sub } => match sub {
+            PromptCmd::Write { file, json } => prompt::write(verbose, &file, json)?,
+            PromptCmd::Merge {
+                base,
+                ours,
+                theirs,
+                json,
+            } => prompt::merge(verbose, [&base, &ours, &theirs], json)?,
             PromptCmd::Create { path } => {
                 let (repo_root, store) = get_store(verbose)?;
                 let full = if path.is_absolute() {
@@ -3054,11 +2693,34 @@ fn main() -> anyhow::Result<()> {
                 morph_core::materialize_blob(&store, &h, &dest)?;
                 println!("Materialized to {}", dest.display());
             }
+            PromptCmd::Log {
+                revision,
+                max_count,
+                json,
+            } => prompt::log(verbose, &revision, max_count, json)?,
+            PromptCmd::Diff {
+                from,
+                to,
+                recorded,
+                json,
+            } => prompt::diff(verbose, &from, &to, recorded, json)?,
             PromptCmd::Show {
                 run_ref,
                 run_upgrade,
+                json,
+                all,
+                manifest,
+                recorded,
             } => {
-                cmd_prompt_show(verbose, &run_ref, run_upgrade)?;
+                prompt::show(
+                    verbose,
+                    &run_ref,
+                    run_upgrade,
+                    json,
+                    all,
+                    manifest,
+                    recorded,
+                )?;
             }
         },
 
@@ -3073,6 +2735,17 @@ fn main() -> anyhow::Result<()> {
                 let obj = morph_core::pipeline_from_file(&full)?;
                 println!("{}", store.put(&obj)?);
             }
+            PipelineCmd::FromTrace { trace } => {
+                let (_, store) = get_store(verbose)?;
+                let hash = resolve_obj_hash(store.as_ref(), &trace)?;
+                let MorphObject::Trace(trace) = store.get(&hash)? else {
+                    anyhow::bail!("expected a trace at {hash}");
+                };
+                println!(
+                    "{}",
+                    morph_core::extract::store_session_pipeline(store.as_ref(), &trace.events)?
+                );
+            }
             PipelineCmd::IdentityHash => {
                 let (_repo_root, store) = get_store(verbose)?;
                 println!("{}", store.put(&morph_core::identity_pipeline())?);
@@ -3080,7 +2753,7 @@ fn main() -> anyhow::Result<()> {
             PipelineCmd::Show { hash } => {
                 let (_repo_root, store) = get_store(verbose)?;
                 let obj = store.get(&resolve_obj_hash(store.as_ref(), &hash)?)?;
-                println!("{}", serde_json::to_string_pretty(&obj)?);
+                print_json(&obj)?;
             }
             PipelineCmd::Extract { from_run } => {
                 let (_repo_root, store) = get_store(verbose)?;
@@ -3092,202 +2765,7 @@ fn main() -> anyhow::Result<()> {
             }
         },
 
-        Command::Status { json } => {
-            let (repo_root, store) = get_store(verbose)?;
-            let morph_dir = repo_root.join(".morph");
-            let changes = morph_core::working_status(&store, &repo_root)?;
-            let summary = morph_core::activity_summary(&store, &repo_root)?;
-            let merge_progress = morph_core::merge_progress_summary(&*store, &repo_root)?;
-            if json {
-                let body = morph_core::build_status_json(&repo_root, store.as_ref())?;
-                println!("{}", serde_json::to_string_pretty(&body)?);
-                return Ok(());
-            }
-
-            if let Some(progress) = &merge_progress {
-                if let Some(branch) = &progress.on_branch {
-                    println!("On branch {}", branch);
-                }
-                println!("You have unmerged paths.");
-                println!("  (fix conflicts and run \"morph merge --continue\")");
-                println!("  (use \"morph merge --abort\" to abort the merge)");
-                println!();
-                if !progress.unmerged_paths.is_empty() {
-                    println!("Unmerged paths:");
-                    println!("  (use \"morph add <file>...\" to mark resolution)");
-                    for p in &progress.unmerged_paths {
-                        println!("\tboth modified:   {}", p);
-                    }
-                    println!();
-                }
-                if !progress.pipeline_node_conflicts.is_empty() {
-                    println!("Pipeline nodes needing resolution:");
-                    println!("  (use \"morph merge resolve-node <id> --pick ours|theirs\")");
-                    for id in &progress.pipeline_node_conflicts {
-                        println!("\tnode:   {}", id);
-                    }
-                    println!();
-                }
-            }
-
-            let nothing_to_commit = changes.is_empty()
-                && summary.runs == 0
-                && summary.traces == 0
-                && summary.prompts == 0
-                && merge_progress.is_none();
-            if nothing_to_commit {
-                println!("nothing to commit, working tree clean");
-            }
-
-            if !changes.is_empty() {
-                println!("Changes not staged for commit:");
-                println!();
-                for entry in &changes {
-                    let tag = match entry.status {
-                        morph_core::DiffStatus::Added => "new file",
-                        morph_core::DiffStatus::Modified => "modified",
-                        morph_core::DiffStatus::Deleted => "deleted",
-                    };
-                    println!("\t{:>12}:   {}", tag, entry.path);
-                }
-                println!();
-            }
-
-            if summary.runs > 0 || summary.traces > 0 || summary.prompts > 0 {
-                let mut parts = Vec::new();
-                if summary.runs > 0 {
-                    parts.push(format!(
-                        "{} run{}",
-                        summary.runs,
-                        if summary.runs == 1 { "" } else { "s" }
-                    ));
-                }
-                if summary.traces > 0 {
-                    parts.push(format!(
-                        "{} trace{}",
-                        summary.traces,
-                        if summary.traces == 1 { "" } else { "s" }
-                    ));
-                }
-                if summary.prompts > 0 {
-                    parts.push(format!(
-                        "{} prompt{}",
-                        summary.prompts,
-                        if summary.prompts == 1 { "" } else { "s" }
-                    ));
-                }
-                println!("Morph activity: {}", parts.join(", "));
-            }
-
-            // Capture is silent, so this line is how a user sees that
-            // it works: sessions wait here until the next commit.
-            let pending_sessions = morph_core::capture::read_pending_sessions(&morph_dir)?;
-            if !pending_sessions.is_empty() {
-                println!(
-                    "Agent sessions: {} recorded since the last commit (the next commit carries them)",
-                    pending_sessions.len()
-                );
-            }
-
-            // Phase 1b: nudge when HEAD has no observed_metrics so the
-            // gap is visible to anyone who runs `morph status`. Also
-            // surfaces the empty default eval suite so users aren't
-            // left wondering where their behavioral evidence lives.
-            //
-            // PR 1 (unified certification): a HEAD commit with empty
-            // inline metrics but a passing certification annotation
-            // is fine — the warning suppresses once `morph certify`
-            // attaches evidence, matching the `morph eval gaps` and
-            // merge-gate behavior.
-            if let Some(head) = morph_core::resolve_head(&store)? {
-                if matches!(store.get(&head)?, MorphObject::Commit(_)) {
-                    let effective = morph_core::effective_metrics(&store, &head)?;
-                    if effective.is_empty() {
-                        println!("warning: HEAD has no observed_metrics");
-                    }
-                }
-            }
-
-            // The user's compass for the git ↔ morph relationship.
-            // Surfaces:
-            //   - drift count (git ahead of morph),
-            //   - uncertified git-hook commits,
-            //   - stale certifications from amend/rebase rewrites.
-            // Reference mode is the only mode (v0.40+); the
-            // `is_git_working_tree` guard exists so unit-test
-            // tempdirs without a `.git/` skip the block.
-            if morph_core::is_git_working_tree(&repo_root) {
-                let drift = morph_core::drift_summary(store.as_ref(), &repo_root)?;
-                println!("Reference mode (git ↔ morph)");
-                if let Some(sha) = drift.git_head.as_deref() {
-                    println!("  git HEAD:        {}", hex_prefix(sha, 12));
-                }
-                if drift.is_up_to_date() {
-                    println!("  drift:           up to date");
-                } else {
-                    println!(
-                        "  drift:           {} unmirrored git commit{} — run `morph reference-sync`",
-                        drift.unmirrored_count,
-                        if drift.unmirrored_count == 1 { "" } else { "s" },
-                    );
-                    if let Some(last) = drift.last_mirrored_git_sha.as_deref() {
-                        println!("  last mirrored:   {}", hex_prefix(last, 12));
-                    } else {
-                        println!(
-                            "  last mirrored:   (none — run `morph reference-sync --backfill`)"
-                        );
-                    }
-                }
-                let stale = morph_core::list_stale_certifications(store.as_ref())?;
-                if !stale.is_empty() {
-                    println!(
-                        "  stale certification{}: {} (a rewritten commit had certification evidence — re-certify the successor)",
-                        if stale.len() == 1 { "" } else { "s" },
-                        stale.len(),
-                    );
-                }
-                if let Some(head) = morph_core::resolve_head(&store)? {
-                    let pending = morph_core::pending_certifications(store.as_ref(), &head)?;
-                    if !pending.is_empty() {
-                        println!(
-                            "{} uncertified git-hook commit{} on this branch — run `morph certify` to attach evidence.",
-                            pending.len(),
-                            if pending.len() == 1 { "" } else { "s" },
-                        );
-                    }
-                }
-                // PR 11: surface a mid-merge state so the user knows
-                // they need to resolve conflicts and run --continue
-                // (or --abort to back out). The breadcrumb is written
-                // by `morph merge` when `git merge` returns conflicts.
-                if let Some(bc) = morph_core::read_merge_breadcrumb(&morph_dir)? {
-                    println!(
-                        "  merge in progress: '{}' → current branch (use `morph merge --continue` or `morph merge --abort`)",
-                        bc.other_branch
-                    );
-                }
-            }
-
-            let policy = morph_core::read_policy(&morph_dir)?;
-            let suite_cases = match policy.default_eval_suite.as_deref() {
-                Some(suite_hex) => match Hash::from_hex(suite_hex)
-                    .ok()
-                    .and_then(|h| store.get(&h).ok())
-                {
-                    Some(MorphObject::EvalSuite(s)) => Some(s.cases.len()),
-                    _ => None,
-                },
-                None => None,
-            };
-            match suite_cases {
-                Some(0) | None => println!("Eval suite: 0 cases registered"),
-                Some(n) => println!(
-                    "Eval suite: {} case{} registered",
-                    n,
-                    if n == 1 { "" } else { "s" }
-                ),
-            }
-        }
+        Command::Status { json } => status::run(verbose, json)?,
 
         Command::Files { json } => {
             let (repo_root, store) = get_store(verbose)?;
@@ -3304,7 +2782,7 @@ fn main() -> anyhow::Result<()> {
                     })
                     .collect();
                 let body = serde_json::json!({ "files": items, "count": entries.len() });
-                println!("{}", serde_json::to_string_pretty(&body)?);
+                print_json(&body)?;
                 return Ok(());
             }
             if entries.is_empty() {
@@ -3324,19 +2802,17 @@ fn main() -> anyhow::Result<()> {
                 .iter()
                 .any(|p| p.as_os_str() == "." || repo_root.join(p).is_dir());
             let hashes = morph_core::add_paths(&store, &repo_root, &paths)?;
-            // Reference mode is the only mode (v0.40+); morph
-            // commits ride on top of git commits. Mirror the user's
-            // `morph add <paths>` to `git add <paths>` so a follow-up
-            // `morph commit` (which wraps `git commit`) actually has
-            // something to commit. Skip silently for the unit-test
-            // tempdir case where there's no `.git/`.
+            // .morph/prompts and .morph/evals can be staged as Morph
+            // objects. They and the rest of the store stay out of Git.
             if morph_core::is_git_working_tree(&repo_root) {
-                let mut cmd = std::process::Command::new("git");
-                cmd.current_dir(&repo_root).arg("add").arg("--");
-                for p in &paths {
-                    cmd.arg(p);
+                let private = repo_root.join(".morph");
+                let files = paths
+                    .into_iter()
+                    .filter(|p| !repo_root.join(p).starts_with(&private))
+                    .collect::<Vec<_>>();
+                if !files.is_empty() {
+                    morph_core::reference::commit::stage(&repo_root, &files)?;
                 }
-                let _ = cmd.status();
             }
             if any_dir && !verbose {
                 if !hashes.is_empty() {
@@ -3354,12 +2830,16 @@ fn main() -> anyhow::Result<()> {
         }
 
         Command::Commit {
+            measurement,
             message,
             pipeline,
             eval_suite,
             metrics,
             author,
             from_run,
+            sessions,
+            no_sessions,
+            staged,
             allow_empty_metrics,
             new_cases,
             no_auto_run,
@@ -3370,7 +2850,9 @@ fn main() -> anyhow::Result<()> {
         } => {
             let (repo_root, store) = get_store(verbose)?;
             let morph_dir = repo_root.join(".morph");
-            let version = read_repo_version(&morph_dir)?;
+            let version = env!("CARGO_PKG_VERSION");
+            let measurement = measurement::read(measurement)?;
+            let selection = session::selection(store.as_ref(), &sessions, no_sessions)?;
             // `morph commit` is a thin wrapper around `git commit`
             // with `MORPH_INTERNAL=1` to suppress the post-commit
             // hook, followed by an explicit morph mirror tagged
@@ -3383,9 +2865,10 @@ fn main() -> anyhow::Result<()> {
                     store.as_ref(),
                     &repo_root,
                     &morph_dir,
-                    &version,
+                    version,
                     &message,
                     metrics.as_deref(),
+                    measurement.as_ref(),
                     from_run.as_deref(),
                     new_cases.as_deref(),
                     eval_suite.as_deref(),
@@ -3393,6 +2876,8 @@ fn main() -> anyhow::Result<()> {
                     author.as_deref(),
                     allow_empty_metrics,
                     allow_empty_commit,
+                    selection.as_deref(),
+                    staged,
                     no_auto_run,
                     no_test,
                     rerun,
@@ -3623,7 +3108,7 @@ fn main() -> anyhow::Result<()> {
 
             let resolved_author =
                 morph_core::resolve_author_for_repo(&morph_dir, author.as_deref())?;
-            let hash = morph_core::create_tree_commit_with_provenance(
+            let hash = morph_core::commit::create_tree_commit_with_sessions(
                 &store,
                 &repo_root,
                 prog_hash.as_ref(),
@@ -3631,8 +3116,21 @@ fn main() -> anyhow::Result<()> {
                 observed_metrics,
                 message.clone(),
                 Some(resolved_author),
-                Some(&version),
+                Some(version),
                 provenance.as_ref(),
+                selection.as_deref(),
+                morph_core::measurement::Input {
+                    spec: measurement.as_ref(),
+                    run: if metrics.is_none() {
+                        provenance
+                            .as_ref()
+                            .and_then(|p| p.evidence_refs.first())
+                            .map(|s| Hash::from_hex(s))
+                            .transpose()?
+                    } else {
+                        None
+                    },
+                },
             )?;
 
             // Phase 6b: record which acceptance cases this commit
@@ -3705,8 +3203,8 @@ fn main() -> anyhow::Result<()> {
 
         Command::Show { hash } => {
             let (_repo_root, store) = get_store(verbose)?;
-            let obj = store.get(&resolve_obj_hash(store.as_ref(), &hash)?)?;
-            println!("{}", serde_json::to_string_pretty(&obj)?);
+            let obj = store.get_filtered(&resolve_obj_hash(store.as_ref(), &hash)?, |_| true)?;
+            print_json(&obj)?;
         }
 
         Command::Log {
@@ -3722,30 +3220,7 @@ fn main() -> anyhow::Result<()> {
                 hashes.truncate(n);
             }
             if json {
-                let mut entries = Vec::with_capacity(hashes.len());
-                for h in &hashes {
-                    if let MorphObject::Commit(c) = store.get(h)? {
-                        // PR 1: log JSON reports *effective* metrics
-                        // so a late `morph certify` immediately shows
-                        // up in `morph log --json` without rewriting
-                        // history.
-                        let metrics = morph_core::effective_metrics_for_commit(&store, h, &c)?;
-                        entries.push(serde_json::json!({
-                            "hash": h.to_string(),
-                            "short": h.short(),
-                            "message": c.message,
-                            "author": c.author,
-                            "timestamp": c.timestamp,
-                            "parents": c.parents,
-                            "morph_version": c.morph_version,
-                            "has_tree": c.tree.is_some(),
-                            "metrics": metrics,
-                        }));
-                    }
-                }
-                let body = serde_json::json!({ "commits": entries, "count": hashes.len() });
-                println!("{}", serde_json::to_string_pretty(&body)?);
-                return Ok(());
+                return print_json(&morph_core::commit::log_summary(store.as_ref(), &hashes)?);
             }
             for h in &hashes {
                 if let MorphObject::Commit(c) = store.get(h)? {
@@ -3779,41 +3254,24 @@ fn main() -> anyhow::Result<()> {
             let head_hash = morph_core::resolve_head(&store)?
                 .ok_or_else(|| anyhow::anyhow!("no commit yet on this branch"))?;
             let branch = morph_core::current_branch(&store)?;
-            let commit = match store.get(&head_hash)? {
-                MorphObject::Commit(c) => c,
-                _ => anyhow::bail!("HEAD does not point to a commit"),
-            };
-            let h_str = head_hash.to_string();
             if json {
-                // PR 1: report *effective* metrics so late certifications
-                // are reflected immediately. Inline values still show up
-                // because they're the bedrock layer of effective_metrics.
-                let metrics =
-                    morph_core::effective_metrics_for_commit(&store, &head_hash, &commit)?;
-                let body = serde_json::json!({
-                    "hash": h_str,
-                    "short": short_hash_str(&h_str),
-                    "branch": branch,
-                    "detached": branch.is_none(),
-                    "message": commit.message,
-                    "author": commit.author,
-                    "timestamp": commit.timestamp,
-                    "parents": commit.parents,
-                    "metrics": metrics,
-                    "morph_origin": commit.morph_origin,
-                    "git_origin_sha": commit.git_origin_sha,
-                });
-                println!("{}", serde_json::to_string_pretty(&body)?);
-            } else {
-                let where_ = match &branch {
-                    Some(b) => format!("on branch {}", b),
-                    None => "in detached HEAD state".to_string(),
-                };
-                let subject = commit.message.lines().next().unwrap_or("");
-                println!("HEAD {} ({})", short_hash_str(&h_str), where_);
-                println!("    {}", subject);
-                println!("    {}  {}", commit.author, commit.timestamp);
+                return print_json(&morph_core::commit::head_summary(
+                    store.as_ref(),
+                    &head_hash,
+                    branch.as_deref(),
+                )?);
             }
+            let MorphObject::Commit(commit) = store.get(&head_hash)? else {
+                anyhow::bail!("HEAD does not point to a commit");
+            };
+            let where_ = match &branch {
+                Some(b) => format!("on branch {}", b),
+                None => "in detached HEAD state".to_string(),
+            };
+            let subject = commit.message.lines().next().unwrap_or("");
+            println!("HEAD {} ({})", head_hash.short(), where_);
+            println!("    {}", subject);
+            println!("    {}  {}", commit.author, commit.timestamp);
         }
 
         Command::Identify { revision, json } => {
@@ -3834,7 +3292,7 @@ fn main() -> anyhow::Result<()> {
                     body["author"] = serde_json::Value::String(c.author.clone());
                     body["timestamp"] = serde_json::Value::String(c.timestamp.clone());
                 }
-                println!("{}", serde_json::to_string_pretty(&body)?);
+                print_json(&body)?;
             } else {
                 println!("{}\t{}", h_str, kind);
             }
@@ -3915,7 +3373,7 @@ fn main() -> anyhow::Result<()> {
                         "branches": entries,
                         "count": branches.len(),
                     });
-                    println!("{}", serde_json::to_string_pretty(&body)?);
+                    print_json(&body)?;
                 } else {
                     for (name, _hash) in branches {
                         let mark = if current.as_deref() == Some(&name) {
@@ -3983,7 +3441,7 @@ fn main() -> anyhow::Result<()> {
                     repo_root.join(&file)
                 };
                 let metrics = morph_core::record_eval_metrics(&full)?;
-                println!("{}", serde_json::to_string_pretty(&metrics)?);
+                print_json(&metrics)?;
             }
             EvalCmd::FromOutput {
                 runner,
@@ -4021,7 +3479,7 @@ fn main() -> anyhow::Result<()> {
                     write_last_run_breadcrumb(&store, &repo_root, &hash);
                     println!("{}", hash);
                 } else {
-                    println!("{}", serde_json::to_string_pretty(&metrics)?);
+                    print_json(&metrics)?;
                 }
             }
             EvalCmd::Add {
@@ -4055,7 +3513,7 @@ fn main() -> anyhow::Result<()> {
                         "gaps": gaps,
                         "count": gaps.len(),
                     });
-                    println!("{}", serde_json::to_string_pretty(&body)?);
+                    print_json(&body)?;
                 } else if gaps.is_empty() {
                     println!("No behavioral evidence gaps detected.");
                 } else {
@@ -4071,6 +3529,7 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             EvalCmd::Run {
+                json,
                 runner,
                 cwd,
                 command,
@@ -4081,6 +3540,7 @@ fn main() -> anyhow::Result<()> {
                     ));
                 }
                 let (repo_root, store) = get_store(verbose)?;
+                morph_core::clear_last_run(&repo_root.join(".morph"))?;
                 let outcome = morph_core::run_test_command(
                     store.as_ref(),
                     &repo_root,
@@ -4097,25 +3557,43 @@ fn main() -> anyhow::Result<()> {
                         runner,
                     );
                 }
-                write_last_run_breadcrumb(&store, &repo_root, &outcome.run_hash);
-                println!("{}", outcome.run_hash);
-                if let Some(code) = outcome.exit_code {
-                    if code != 0 {
-                        std::process::exit(code);
-                    }
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&outcome.receipt(store.as_ref())?)?
+                    );
+                } else {
+                    println!("{}", outcome.run_hash);
+                }
+                if outcome.exit_code == Some(0) {
+                    write_last_run_breadcrumb(&store, &repo_root, &outcome.run_hash);
+                } else {
+                    // Keep the failed run inspectable, never automatically reusable.
+                    std::process::exit(outcome.exit_code.unwrap_or(1));
                 }
             }
         },
 
-        Command::MergePlan { branch, retire } => {
-            let (_repo_root, store) = get_store(verbose)?;
+        Command::MergePlan {
+            branch,
+            retire,
+            json,
+        } => {
+            let (repo_root, store) = get_store(verbose)?;
             let retired: Option<Vec<String>> =
                 retire.map(|s| s.split(',').map(|m| m.trim().to_string()).collect());
-            let plan = morph_core::prepare_merge(&store, &branch, None, retired.as_deref())?;
-            print!("{}", plan.format_plan());
+            let policy = morph_core::read_policy(&repo_root.join(".morph"))?;
+            let plan = morph_core::prepare_merge(&store, &branch, None, retired.as_deref())?
+                .with_directions(&policy.directions);
+            if json {
+                println!("{}", plan.report(store.as_ref())?);
+            } else {
+                print!("{}", plan.format_plan());
+            }
         }
 
         Command::Merge {
+            measurement,
             branch,
             cont,
             abort,
@@ -4140,6 +3618,7 @@ fn main() -> anyhow::Result<()> {
                 author,
                 retire,
                 retire_reason,
+                measurement::read(measurement)?,
                 sub,
             )?;
         }
@@ -4191,7 +3670,7 @@ fn main() -> anyhow::Result<()> {
                         })
                         .collect();
                     let body = serde_json::json!({ "remotes": entries, "count": remotes.len() });
-                    println!("{}", serde_json::to_string_pretty(&body)?);
+                    print_json(&body)?;
                 } else {
                     for (name, spec) in &remotes {
                         println!("{}\t{}", name, spec.path);
@@ -4234,6 +3713,7 @@ fn main() -> anyhow::Result<()> {
             remote,
             branch,
             merge,
+            pipeline,
         } => {
             let (repo_root, local_store) = get_store(verbose)?;
             let remotes = morph_core::read_remotes(&repo_root.join(".morph"))?;
@@ -4266,7 +3746,13 @@ fn main() -> anyhow::Result<()> {
                     let outcome = morph_core::start_merge(
                         local_store.as_ref(),
                         &repo_root,
-                        morph_core::StartMergeOpts::new(&other_ref),
+                        morph_core::StartMergeOpts {
+                            pipeline: pipeline
+                                .as_deref()
+                                .map(|s| resolve_obj_hash(local_store.as_ref(), s))
+                                .transpose()?,
+                            ..morph_core::StartMergeOpts::new(&other_ref)
+                        },
                     )?;
                     if outcome.needs_resolution {
                         println!(
@@ -4293,7 +3779,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        Command::Sync { branch } => {
+        Command::Sync { branch, pipeline } => {
             // PR5 Stage G: bring the configured upstream into the
             // current branch in one step. Equivalent to
             // `morph pull --merge <remote> <branch>` except the
@@ -4344,7 +3830,13 @@ fn main() -> anyhow::Result<()> {
                     let outcome = morph_core::start_merge(
                         local_store.as_ref(),
                         &repo_root,
-                        morph_core::StartMergeOpts::new(&other_ref),
+                        morph_core::StartMergeOpts {
+                            pipeline: pipeline
+                                .as_deref()
+                                .map(|s| resolve_obj_hash(local_store.as_ref(), s))
+                                .transpose()?,
+                            ..morph_core::StartMergeOpts::new(&other_ref)
+                        },
                     )?;
                     if outcome.needs_resolution {
                         println!(
@@ -4389,7 +3881,7 @@ fn main() -> anyhow::Result<()> {
                     })
                     .collect();
                 let body = serde_json::json!({ "refs": entries, "count": refs.len() });
-                println!("{}", serde_json::to_string_pretty(&body)?);
+                print_json(&body)?;
             } else {
                 for (name, hash) in refs {
                     println!("{}\t{}", hash, name);
@@ -4452,7 +3944,9 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
+        Command::Comparison { revision, json } => measurement::show(verbose, &revision, json)?,
         Command::Certify {
+            measurement,
             metrics,
             metrics_file,
             commit,
@@ -4491,16 +3985,17 @@ fn main() -> anyhow::Result<()> {
                     ));
                 }
             };
-            let result = morph_core::certify_commit(
+            let result = morph_core::policy::certify_measurement(
                 &store,
                 &morph_dir,
                 &commit_hash,
                 &metrics,
                 runner.as_deref().or(author.as_deref()),
                 eval_suite.as_deref(),
+                measurement::read(measurement)?.as_ref(),
             )?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
+                print_json(&result)?;
                 if !result.passed {
                     std::process::exit(1);
                 }
@@ -4528,7 +4023,7 @@ fn main() -> anyhow::Result<()> {
             };
             let result = morph_core::gate_check(&store, &morph_dir, &commit_hash)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
+                print_json(&result)?;
                 if !result.passed {
                     std::process::exit(1);
                 }
@@ -4571,7 +4066,7 @@ fn main() -> anyhow::Result<()> {
             PolicyCmd::Show => {
                 let (repo_root, _store) = get_store(verbose)?;
                 let policy = morph_core::read_policy(&repo_root.join(".morph"))?;
-                println!("{}", serde_json::to_string_pretty(&policy)?);
+                print_json(&policy)?;
             }
             PolicyCmd::Set { file } => {
                 let (repo_root, _store) = get_store(verbose)?;
@@ -4621,6 +4116,7 @@ fn main() -> anyhow::Result<()> {
             let data_map: std::collections::BTreeMap<String, serde_json::Value> =
                 serde_json::from_str(&data)
                     .map_err(|e| anyhow::anyhow!("invalid --data JSON: {}", e))?;
+            morph_core::annotate::validate_manual(&kind, &data_map)?;
             let ann = morph_core::create_annotation(&target, sub, kind, data_map, author);
             println!("{}", store.put(&ann)?);
         }
@@ -4655,7 +4151,7 @@ fn main() -> anyhow::Result<()> {
                     "annotations": entries,
                     "count": anns.len(),
                 });
-                println!("{}", serde_json::to_string_pretty(&body)?);
+                print_json(&body)?;
             } else {
                 for (h, a) in &anns {
                     println!(
@@ -4683,113 +4179,6 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-fn cmd_prompt_show(verbose: bool, run_ref: &str, run_upgrade: bool) -> anyhow::Result<()> {
-    let mut upgraded = false;
-    loop {
-        let (repo_root, store) = get_store(verbose)?;
-        let morph_dir = repo_root.join(".morph");
-        let runs_dir = morph_dir.join("runs");
-        if !runs_dir.is_dir() {
-            anyhow::bail!("no runs yet (missing or empty .morph/runs/)");
-        }
-        let mut run_files: Vec<_> = std::fs::read_dir(&runs_dir)?
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
-            .collect();
-        run_files.sort_by(|a, b| {
-            let at = a.metadata().and_then(|m| m.modified()).ok();
-            let bt = b.metadata().and_then(|m| m.modified()).ok();
-            bt.cmp(&at)
-        });
-
-        let run_path = if run_ref == "latest" || run_ref.is_empty() {
-            run_files
-                .first()
-                .ok_or_else(|| anyhow::anyhow!("no runs in .morph/runs/"))?
-                .path()
-        } else if let Some(n_str) = run_ref
-            .strip_prefix("latest~")
-            .or_else(|| run_ref.strip_prefix("latest-"))
-        {
-            let n: usize = n_str
-                .parse()
-                .map_err(|_| anyhow::anyhow!("invalid ref '{}': expected latest~N", run_ref))?;
-            run_files
-                .get(n)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("no run at index {} (only {} run(s))", n, run_files.len())
-                })?
-                .path()
-        } else if run_ref.len() == 64 && run_ref.chars().all(|c| c.is_ascii_hexdigit()) {
-            let path = runs_dir.join(format!("{}.json", run_ref));
-            if !path.exists() {
-                anyhow::bail!("run not found: {}", run_ref);
-            }
-            path
-        } else {
-            anyhow::bail!(
-                "invalid ref '{}': use 'latest', 'latest~N', or a 64-char run hash",
-                run_ref
-            );
-        };
-
-        let run_json = std::fs::read_to_string(&run_path)?;
-        let run: morph_core::objects::Run = serde_json::from_str(&run_json)?;
-        let trace_hash = parse_hash(&run.trace)?;
-
-        match store.get(&trace_hash) {
-            Ok(MorphObject::Trace(t)) => {
-                let text = t
-                    .events
-                    .iter()
-                    .rfind(|e| e.kind == "prompt" || e.kind == "user")
-                    .and_then(|e| e.payload.get("text").and_then(|v| v.as_str()))
-                    .unwrap_or("");
-                print!("{}", text);
-                return Ok(());
-            }
-            Ok(_) => anyhow::bail!("object {} is not a trace", run.trace),
-            Err(_) => {
-                let trace_path = morph_dir.join("traces").join(format!("{}.json", run.trace));
-                if trace_path.exists() {
-                    let obj: MorphObject =
-                        serde_json::from_str(&std::fs::read_to_string(&trace_path)?)?;
-                    if let MorphObject::Trace(t) = obj {
-                        let text = t
-                            .events
-                            .iter()
-                            .rfind(|e| e.kind == "prompt" || e.kind == "user")
-                            .and_then(|e| e.payload.get("text").and_then(|v| v.as_str()))
-                            .unwrap_or("");
-                        print!("{}", text);
-                        return Ok(());
-                    }
-                }
-                if run_upgrade && !upgraded {
-                    let version = read_repo_version(&morph_dir)?;
-                    if version == STORE_VERSION_0_4 || version == STORE_VERSION_0_3 {
-                        eprintln!("Store already at {}.", version);
-                    } else if version == STORE_VERSION_0_2 {
-                        migrate_0_2_to_0_3(&morph_dir)?;
-                        eprintln!("Ran migrate 0.2 → 0.3. Retrying...");
-                    } else if version == STORE_VERSION_INIT {
-                        migrate_0_0_to_0_2(&morph_dir)?;
-                        migrate_0_2_to_0_3(&morph_dir)?;
-                        eprintln!("Ran migrate 0.0 → 0.3. Retrying...");
-                    }
-                    upgraded = true;
-                    continue;
-                }
-                let run_hash = run_path.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
-                anyhow::bail!(
-                    "trace not found: {} (run {}). Run 'morph upgrade' and retry, or pass --run-upgrade.",
-                    run.trace, run_hash
-                );
-            }
-        }
-    }
 }
 
 /// Resolve a user-supplied hash to a Run hash. Accepts either a Run

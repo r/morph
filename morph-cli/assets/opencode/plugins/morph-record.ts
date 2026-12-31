@@ -22,12 +22,13 @@
  * recording artifacts appear in the chat.
  */
 
-import { appendFileSync, mkdirSync, writeFileSync } from "fs"
+import { spawn } from "node:child_process"
+import { createHash, randomUUID } from "node:crypto"
+import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs"
 import { join } from "path"
 
 // ---------- debug / observability helpers ----------
 
-const recordedSessions = new Set<string>()
 let eventSampleCount = 0
 const MAX_EVENT_SAMPLES = 30
 
@@ -50,23 +51,8 @@ function writeDebug(directory: string, filename: string, data: unknown) {
   } catch {}
 }
 
-// ---------- content limits ----------
-
-const MAX_CONTENT_LEN = 4000
-const MAX_TOOL_INPUT_LEN = 4000
-const MAX_TOOL_OUTPUT_LEN = 8000
-
-function truncate(s: string, limit = MAX_CONTENT_LEN): string {
-  if (s && s.length > limit) return s.slice(0, limit) + "... [truncated]"
-  return s
-}
-
-function safeJson(v: unknown, limit = MAX_TOOL_INPUT_LEN): string {
-  try {
-    return truncate(JSON.stringify(v ?? null), limit)
-  } catch {
-    return truncate(String(v ?? ""), limit)
-  }
+function asText(v: unknown): string {
+  return typeof v === "string" ? v : JSON.stringify(v ?? null)
 }
 
 function rfc3339(msOrSec: number | undefined): string | undefined {
@@ -112,8 +98,24 @@ function detectRunnerFromCommand(cmd: string): string | undefined {
   return undefined
 }
 
+// Stream through a pipe. Long sessions exceed argv limits, and some Bun
+// shell versions silently pass an empty stdin when redirecting a buffer.
+function runMorph(directory: string, args: string[], input: Buffer): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("morph", args, { cwd: directory, stdio: ["pipe", "pipe", "ignore"] })
+    let stdout = ""
+    child.stdout.on("data", chunk => { stdout += chunk })
+    child.on("error", reject)
+    child.stdin.on("error", reject)
+    child.on("close", code => {
+      if (code === 0) resolve(stdout.trim())
+      else reject(new Error(`morph exited ${code}`))
+    })
+    child.stdin.end(input)
+  })
+}
+
 async function captureBashAsEvalRun(
-  $: any,
   directory: string,
   bashInput: Record<string, any> | undefined,
   output: any,
@@ -122,42 +124,12 @@ async function captureBashAsEvalRun(
     const cmd = typeof bashInput?.command === "string" ? bashInput.command : ""
     if (!cmd || !TEST_RUNNER_RE.test(cmd)) return
     const runner = detectRunnerFromCommand(cmd) ?? "auto"
-    const stdout =
-      typeof output?.output === "string"
-        ? output.output
-        : safeJson(output?.output, MAX_TOOL_OUTPUT_LEN)
+    const stdout = asText(output?.output ?? "")
     if (!stdout) return
-    // Write the captured stdout to a transient file under
-    // .morph/hooks/debug so we don't depend on Bun-shell stdin
-    // wiring, which is finicky across SDK versions.
-    const debugDir = join(directory, ".morph", "hooks", "debug")
-    mkdirSync(debugDir, { recursive: true })
-    const stdoutPath = join(
-      debugDir,
-      `eval-capture-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`,
+    const hash = await runMorph(
+      directory, ["eval", "from-output", "--runner", runner, "--record", "-"], Buffer.from(stdout),
     )
-    writeFileSync(stdoutPath, stdout)
-    appendLog(
-      directory,
-      `eval-capture: ${stdout.length}B of \`${cmd}\` (runner=${runner}) → ${stdoutPath}`,
-    )
-    const proc = await $`morph eval from-output --runner ${runner} --record ${stdoutPath}`
-      .cwd(directory)
-      .quiet()
-      .nothrow()
-    const code =
-      typeof proc?.exitCode === "number"
-        ? proc.exitCode
-        : typeof proc?.code === "number"
-          ? proc.code
-          : 0
-    if (code === 0) {
-      const out = String(proc?.stdout ?? "")
-      const hash = out.trim().split("\n")[0] ?? ""
-      appendLog(directory, `eval-capture: recorded run ${hash}`)
-    } else {
-      appendLog(directory, `eval-capture: morph exited ${code}`)
-    }
+    appendLog(directory, `eval-capture: recorded run ${hash}`)
   } catch (err: any) {
     appendLog(directory, `eval-capture error: ${err?.message || err}`)
   }
@@ -211,7 +183,6 @@ interface Message {
 interface FetchResult {
   messages: Message[]
   modelName: string
-  counts: Record<string, number>
 }
 
 function bump(counts: Record<string, number>, role: string) {
@@ -232,7 +203,7 @@ function partsFromTextLike(role: string, part: any): Message | null {
   const ts = rfc3339(part.time?.start ?? part.time?.end)
   return {
     role: ptype === "reasoning" ? "reasoning" : role,
-    content: truncate(String(text)),
+    content: asText(text),
     metadata: Object.keys(metadata).length ? metadata : undefined,
     timestamp: ts,
   }
@@ -251,28 +222,22 @@ function partsFromToolPart(part: any): Message[] {
   const callMeta: Record<string, any> = {
     name: toolName,
     status,
-    input: safeJson(input),
+    input: JSON.stringify(input),
+    ...(state.metadata !== undefined && { tool_metadata: state.metadata }),
+    ...(state.time && { time: state.time }),
   }
   if (callId) callMeta.call_id = callId
   if (path) callMeta.path = path
   if (state.title) callMeta.title = String(state.title)
 
-  // For file edits, also store the new/replacement content so tap can surface
-  // it in agentic eval contexts.
-  if (role === "file_edit" && typeof input === "object") {
-    const newContent =
-      input.content ?? input.newString ?? input.new_string ?? input.patchText
-    if (typeof newContent === "string") {
-      callMeta.new_content = truncate(newContent, MAX_TOOL_INPUT_LEN)
-    }
+  // Only a whole-file write supports a byte-for-byte authorship claim.
+  const edit = input.content ?? input.newString ?? input.new_string ?? input.patchText
+  if (toolName.toLowerCase() === "write" && typeof input.content === "string") {
+    callMeta.new_content = input.content
   }
-
-  const callContent =
-    role === "file_edit" && typeof callMeta.new_content === "string"
-      ? callMeta.new_content
-      : role === "file_read" && path
-        ? path
-        : safeJson(input)
+  const callContent = role === "file_edit" && typeof edit === "string"
+    ? edit
+    : role === "file_read" && path ? path : callMeta.input
 
   const events: Message[] = [
     {
@@ -284,25 +249,29 @@ function partsFromToolPart(part: any): Message[] {
   ]
 
   if (status === "completed") {
-    const output = typeof state.output === "string" ? state.output : safeJson(state.output)
+    const output = asText(state.output)
     const resMeta: Record<string, any> = { name: toolName }
     if (callId) resMeta.call_id = callId
     if (path) resMeta.path = path
+    if (state.output !== undefined && typeof state.output !== "string") resMeta.content = state.output
+    if (state.output === undefined) resMeta.withheld = ["output"]
     events.push({
       role: "tool_result",
-      content: truncate(String(output), MAX_TOOL_OUTPUT_LEN),
+      content: output,
       metadata: resMeta,
       timestamp: rfc3339(state.time?.end),
     })
   } else if (status === "error") {
     const resMeta: Record<string, any> = {
       name: toolName,
-      error: String(state.error ?? "unknown error"),
+      error: state.error ?? "unknown error",
+      is_error: true,
+      ...(state.output !== undefined && { output: state.output }),
     }
     if (callId) resMeta.call_id = callId
     events.push({
       role: "error",
-      content: truncate(String(state.error ?? ""), MAX_TOOL_OUTPUT_LEN),
+      content: asText(state.error ?? ""),
       metadata: resMeta,
       timestamp: rfc3339(state.time?.end),
     })
@@ -321,7 +290,7 @@ function partsFromFilePart(part: any): Message | null {
   if (!path && !content) return null
   return {
     role: "file_read",
-    content: truncate(String(content || path)),
+    content: asText(content || path),
     metadata: {
       name: "attach",
       path: path || undefined,
@@ -357,69 +326,64 @@ function partsFromStepFinish(part: any): Message | null {
   }
 }
 
-function extractAllMessages(rawMessages: any[], directory: string): FetchResult {
+function extractAllMessages(rawMessages: any[]): FetchResult {
   const messages: Message[] = []
-  const counts: Record<string, number> = {}
   let modelName = ""
-  let toolSamplesDumped = 0
-  const sampleParts: any[] = []
 
   for (const entry of rawMessages) {
     const info = entry.info ?? entry
     const role = info.role || "unknown"
     const parts = entry.parts ?? info.parts ?? []
     if (!modelName && info.modelID) {
-      modelName = info.providerID
-        ? `${info.providerID}/${info.modelID}`
-        : info.modelID
+      modelName = info.providerID ? `${info.providerID}/${info.modelID}` : info.modelID
+    }
+
+    function add(m: Message | null, part?: any) {
+      if (!m) return
+      m.timestamp ??= rfc3339(part?.time?.start ?? info.time?.created)
+      m.metadata = {
+        message_id: info.id, parent_id: info.parentID ?? info.parentId,
+        part_id: part?.id, model: info.modelID, ...m.metadata,
+      }
+      messages.push(m)
     }
 
     if (!Array.isArray(parts) || parts.length === 0) {
-      // Fallback: some legacy messages may carry a string `content` field
-      // without structured parts. Preserve the text.
-      const c = (info as any).content
-      if (typeof c === "string" && c) {
-        messages.push({ role, content: truncate(c) })
-        bump(counts, role)
+      const text = info.content ?? entry.content
+      if (typeof text === "string") add({ role, content: text })
+    } else {
+      for (const part of parts) {
+        switch (part?.type) {
+          case "text":
+          case "reasoning":
+            add(partsFromTextLike(role, part), part)
+            break
+          case "tool":
+            for (const m of partsFromToolPart(part)) add(m, part)
+            break
+          case "file":
+            add(partsFromFilePart(part), part)
+            break
+          case "patch":
+            for (const m of partsFromPatchPart(part)) add(m, part)
+            break
+          case "step-finish":
+            add(partsFromStepFinish(part), part)
+            break
+          case "step-start":
+          case "snapshot":
+          case "agent":
+          case "retry":
+          case "compaction":
+          case "subtask":
+            add({ role: part.type, content: asText(part) }, part)
+            break
+        }
       }
-      continue
     }
-
-    for (const part of parts) {
-      const ptype = part?.type
-      if (toolSamplesDumped < 3 && ptype === "tool") {
-        sampleParts.push(part)
-        toolSamplesDumped++
-      }
-
-      if (ptype === "text") {
-        const m = partsFromTextLike(role, part)
-        if (m) { messages.push(m); bump(counts, m.role) }
-      } else if (ptype === "reasoning") {
-        const m = partsFromTextLike(role, part)
-        if (m) { messages.push(m); bump(counts, m.role) }
-      } else if (ptype === "tool") {
-        const ms = partsFromToolPart(part)
-        for (const m of ms) { messages.push(m); bump(counts, m.role) }
-      } else if (ptype === "file") {
-        const m = partsFromFilePart(part)
-        if (m) { messages.push(m); bump(counts, m.role) }
-      } else if (ptype === "patch") {
-        const ms = partsFromPatchPart(part)
-        for (const m of ms) { messages.push(m); bump(counts, m.role) }
-      } else if (ptype === "step-finish") {
-        const m = partsFromStepFinish(part)
-        if (m) { messages.push(m); bump(counts, m.role) }
-      }
-      // Silently skip step-start, snapshot, agent, retry, compaction, subtask.
-    }
+    if (info.error) add({ role: "error", content: asText(info.error) })
   }
-
-  if (sampleParts.length) {
-    writeDebug(directory, "last-tool-parts.json", sampleParts)
-  }
-
-  return { messages, modelName, counts }
+  return { messages, modelName }
 }
 
 async function fetchAllMessages(
@@ -430,22 +394,72 @@ async function fetchAllMessages(
   const resp = await client.session.messages({ path: { id: sessionId } })
   const raw: any[] = resp?.data ?? resp ?? []
   appendLog(directory, `fetched ${raw.length} raw messages for ${sessionId}`)
-  return extractAllMessages(raw, directory)
+  return extractAllMessages(raw)
+}
+
+// Keep only a digest of the acknowledged prefix and its run reference.
+interface Snapshot {
+  length: number
+  fingerprint: string
+  run: string
+}
+
+function fingerprintOf(messages: Message[]) {
+  return createHash("sha256").update(JSON.stringify(messages)).digest("hex")
+}
+
+// Keep the cursor across plugin reloads. Only non-content metadata goes
+// in the checkpoint, and the filename never incorporates a raw session ID.
+function snapshotFile(directory: string, session: string) {
+  const dir = join(directory, ".morph", "hooks", "opencode")
+  mkdirSync(dir, { recursive: true })
+  return join(dir, createHash("sha256").update(session).digest("hex") + ".json")
+}
+
+function readSnapshot(path: string): Snapshot | undefined {
+  try {
+    const saved = JSON.parse(readFileSync(path, "utf8"))
+    if (!Number.isSafeInteger(saved.length) || saved.length <= 0 ||
+        !/^[0-9a-f]{64}$/.test(saved.fingerprint) || !/^[0-9a-f]{64}$/.test(saved.run)) {
+      throw new Error("invalid OpenCode cursor")
+    }
+    return saved
+  } catch (error: any) {
+    if (error?.code === "ENOENT") return undefined
+    throw error
+  }
 }
 
 async function recordConversation(
-  $: any,
   directory: string,
   sessionId: string,
-  messages: Message[],
+  snapshot: Message[],
   modelName: string,
-  counts: Record<string, number>,
 ): Promise<boolean> {
-  const turnKey = `${sessionId}:${messages.length}:${messages[0]?.content?.slice(0, 40) || ""}`
-  if (recordedSessions.has(turnKey)) {
-    appendLog(directory, "skipping — already recorded this turn")
-    return false
+  const cursor = snapshotFile(directory, sessionId)
+  const previous = readSnapshot(cursor)
+  const fingerprint = fingerprintOf(snapshot)
+  if (previous?.fingerprint === fingerprint) return false
+
+  // Only drop a prefix that matches exactly. On compaction or edits keep
+  // the full revision, including changes that preserve message counts.
+  const extendsPrevious = previous && snapshot.length > previous.length &&
+    fingerprintOf(snapshot.slice(0, previous.length)) === previous.fingerprint
+  const messages = extendsPrevious ? snapshot.slice(previous.length) : snapshot
+  const parameters = {
+    session_id: sessionId,
+    // Two callbacks observing the same transition must have the same
+    // delivery ID even if the recorder died before saving the cursor.
+    turn_id: createHash("sha256").update((previous?.run ?? "") + fingerprint).digest("hex"),
+    source_start: extendsPrevious ? previous.length : 0,
+    source_end: snapshot.length,
+    source_unit: "events",
+    ...(previous && { previous_run: previous.run, rotated: !extendsPrevious }),
   }
+  const input = Buffer.from(JSON.stringify({ messages, parameters }))
+  const model = modelName || "unknown"
+  const counts: Record<string, number> = {}
+  for (const m of messages) bump(counts, m.role)
 
   writeDebug(directory, "last-record.json", {
     timestamp: new Date().toISOString(),
@@ -468,13 +482,13 @@ async function recordConversation(
     )
   }
 
-  const messagesJson = JSON.stringify(messages)
-  const model = modelName || "unknown"
-  await $`morph session record --messages ${messagesJson} --model-name ${model} --agent-id opencode`
-    .cwd(directory)
-    .quiet()
+  const run = await runMorph(
+    directory, ["session", "record", "--messages", "-", "--model-name", model, "--agent-id", "opencode"], input,
+  )
 
-  recordedSessions.add(turnKey)
+  const temp = cursor + "." + randomUUID()
+  writeFileSync(temp, JSON.stringify({ length: snapshot.length, fingerprint, run }), { mode: 0o600 })
+  renameSync(temp, cursor)
   appendLog(
     directory,
     `recorded conversation (${messages.length} messages, model=${model}, counts=${JSON.stringify(counts)})`,
@@ -485,15 +499,14 @@ async function recordConversation(
 // ---------- plugin entry ----------
 
 export const MorphRecordPlugin = async ({
-  $,
   client,
   directory,
 }: {
-  $: any
   client: any
   directory: string
 }) => {
-  appendLog(directory, "plugin loaded (v8 — adds Phase 3c eval-capture for known test runners)")
+  appendLog(directory, "plugin loaded")
+  const pending = new Map<string, Promise<void>>()
 
   return {
     "tool.execute.before": async (input: any, _output: any) => {
@@ -532,7 +545,7 @@ export const MorphRecordPlugin = async ({
         // because tests legitimately fail and the metrics matter.
         typeof input?.input === "object"
       ) {
-        await captureBashAsEvalRun($, directory, input.input as any, output)
+        await captureBashAsEvalRun(directory, input.input as any, output)
       }
     },
 
@@ -562,27 +575,24 @@ export const MorphRecordPlugin = async ({
         return
       }
 
-      if (recordedSessions.has(`${sessionId}:`)) return
-
-      appendLog(directory, `session.idle: recording for ${sessionId}`)
-
-      try {
-        const result = await fetchAllMessages(client, sessionId, directory)
-        if (result.messages.length > 0) {
-          await recordConversation(
-            $,
-            directory,
-            sessionId,
-            result.messages,
-            result.modelName,
-            result.counts,
-          )
-        } else {
-          appendLog(directory, "session.idle: no messages found")
+      // Serialize callbacks per session. A failed write can be retried on
+      // the next idle event and a newer revision cannot finish out of order.
+      const record = async () => {
+        try {
+          const result = await fetchAllMessages(client, sessionId, directory)
+          if (result.messages.length > 0) {
+            await recordConversation(
+              directory, sessionId, result.messages, result.modelName,
+            )
+          }
+        } catch (err: any) {
+          appendLog(directory, `session.idle error: ${err?.message || err}`)
         }
-      } catch (err: any) {
-        appendLog(directory, `session.idle error: ${err?.message || err}`)
       }
+      const job = (pending.get(sessionId) ?? Promise.resolve()).then(record)
+      pending.set(sessionId, job)
+      await job
+      if (pending.get(sessionId) === job) pending.delete(sessionId)
     },
   }
 }

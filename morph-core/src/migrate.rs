@@ -226,11 +226,7 @@ pub fn migrate_0_3_to_0_4(morph_dir: &Path) -> Result<(), MorphError> {
         }
     }
 
-    let gitignore = morph_dir.join(".gitignore");
-    if !gitignore.exists() {
-        std::fs::write(&gitignore, "/objects/\n")?;
-    }
-
+    crate::repo::protect_store(morph_dir)?;
     set_repo_version(morph_dir, "0.4")
 }
 
@@ -344,6 +340,7 @@ fn rewrite_object(
             author: c.author.clone(),
             contributors: c.contributors.clone(),
             eval_contract: EvalContract {
+                evidence: None,
                 suite: subst(map, &c.eval_contract.suite),
                 observed_metrics: c.eval_contract.observed_metrics.clone(),
             },
@@ -449,6 +446,7 @@ mod tests {
             author: "test".into(),
             contributors: None,
             eval_contract: EvalContract {
+                evidence: None,
                 suite: suite_hash.to_string(),
                 observed_metrics: BTreeMap::new(),
             },

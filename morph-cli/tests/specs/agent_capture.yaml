@@ -48,7 +48,7 @@
         - "add a greeting file"
     - morph: [status]
       stdout_contains:
-        - "Agent sessions: 1 recorded since the last commit"
+        - "Agent sessions: 1 pending"
 
 - name: capture_claude_code_is_incremental
   init: false
@@ -223,7 +223,7 @@
     - shell: "morph session record --prompt 'add a file' --response 'done' --agent-id opencode --model-name m1 > .git/run_hash.txt"
     - morph: [status]
       stdout_contains:
-        - "Agent sessions: 1 recorded since the last commit"
+        - "Agent sessions: 1 pending"
     - shell: "echo hi > a.txt && git add a.txt && git commit -q -m 'add a'"
     - morph: [show, HEAD]
       stdout_contains:

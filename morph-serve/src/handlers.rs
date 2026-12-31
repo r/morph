@@ -3,7 +3,7 @@
 use crate::org_policy::{self, OrgPolicy};
 use crate::service::RepoContext;
 use crate::views::*;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse};
 use axum::Json;
@@ -142,12 +142,29 @@ pub async fn api_branches(
     Ok(Json(ctx.list_branches()?))
 }
 
+#[derive(serde::Deserialize)]
+pub struct BranchQuery {
+    branch: Option<String>,
+}
+
 pub async fn api_commits(
     State(state): State<AppState>,
     Path(repo): Path<String>,
+    Query(query): Query<BranchQuery>,
 ) -> Result<Json<CommitListResponse>, ApiError> {
     let ctx = state.repo(&repo)?;
-    Ok(Json(ctx.list_commits("HEAD")?))
+    // Accept a listed local branch, never a filesystem path supplied by a client.
+    let start = if let Some(branch) = query.branch {
+        ctx.list_branches()?
+            .branches
+            .into_iter()
+            .find(|b| b.name == branch)
+            .and_then(|b| b.head)
+            .ok_or_else(|| morph_core::MorphError::NotFound(format!("branch {branch}")))?
+    } else {
+        "HEAD".to_string()
+    };
+    Ok(Json(ctx.list_commits(&start)?))
 }
 
 pub async fn api_commit_detail(
@@ -156,6 +173,41 @@ pub async fn api_commit_detail(
 ) -> Result<Json<CommitDetailResponse>, ApiError> {
     let ctx = state.repo(&repo)?;
     Ok(Json(ctx.commit_detail(&hash)?))
+}
+
+#[derive(serde::Deserialize)]
+pub struct PromptQuery {
+    #[serde(default)]
+    recorded: bool,
+}
+
+pub async fn api_prompts(
+    State(state): State<AppState>,
+    Path((repo, hash)): Path<(String, String)>,
+    Query(query): Query<PromptQuery>,
+) -> Result<Json<morph_core::prompt::Snapshot>, ApiError> {
+    let store = state.repo(&repo)?.open_store()?;
+    Ok(Json(morph_core::prompt::read(
+        store.as_ref(),
+        morph_core::Hash::from_hex(&hash)?,
+        query.recorded,
+    )?))
+}
+
+pub async fn api_prompt_diff(
+    State(state): State<AppState>,
+    Path((repo, from, to)): Path<(String, String, String)>,
+    Query(query): Query<PromptQuery>,
+) -> Result<Json<morph_core::prompt::Diff>, ApiError> {
+    let store = state.repo(&repo)?.open_store()?;
+    let read = |s: &str| {
+        morph_core::prompt::read(
+            store.as_ref(),
+            morph_core::Hash::from_hex(s)?,
+            query.recorded,
+        )
+    };
+    Ok(Json(morph_core::prompt::diff(read(&from)?, read(&to)?)))
 }
 
 pub async fn api_runs(

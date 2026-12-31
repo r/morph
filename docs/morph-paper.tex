@@ -6,8 +6,8 @@
 \usepackage{amsmath,amssymb,amsthm}
 \usepackage{mathtools}
 \usepackage{graphicx}
-\usepackage{booktabs}
-\usepackage{hyperref}
+\usepackage{booktabs,array}
+\usepackage[hypertexnames=false,hidelinks]{hyperref}
 \usepackage{cleveref}
 \usepackage{algorithm}
 \usepackage{algpseudocode}
@@ -25,7 +25,7 @@
 \newtheorem{proposition}{Proposition}
 \newtheorem{theorem}{Theorem}
 
-\title{\textbf{Morph: Version Control When Pipelines Are Probabilistic}}
+\title{\textbf{Morph \\ Versioning Prompts and Their Executions}}
 
 \author{%
   Raffi Krikorian\\
@@ -40,105 +40,67 @@
 \maketitle
 
 \begin{abstract}
-The tools we use to manage software were built for a world where code is
-deterministic. Git tracks source files where identity is byte equality,
-reproducibility means identical output, and merge is text reconciliation. None
-of that holds when you are building with LLMs. Prompt outputs are stochastic.
-Behavior depends on model version, retrieval corpus, and tool availability---not
-just the files in the repo. And ``did it get better?'' is a statistical
-question, not a diff.
+In prompt-based programming, a developer can change the source of a
+feature by changing the instructions given to a coding agent. Two executions
+of those instructions can produce different patches. Reviewing only the
+patch loses the source, while saving only the prompt loses the execution.
 
-\textsc{Morph} is a distributed version control system designed for this world.
-It extends Git's content-addressed Merkle DAG with three additions:
-pipelines (the sequences of prompt calls, tool invocations, retrieval steps,
-and transforms that make up an LLM application), evaluation suites (versioned
-definitions of what ``good'' means and how to measure it), and runs (permanent
-execution receipts recording exactly what ran, in what environment, and what
-it produced). A \textsc{Morph} commit bundles a pipeline with an evaluation
-suite and scores. At merge time, \textsc{Morph} records the scores from both
-parents and the scores the merged pipeline achieved---making it visible whether
-the merge improved, held steady, or regressed on any metric.
+\textsc{Morph} versions prompts alongside Git. A trace records the sequence
+of requests, model outputs, tool calls and results exposed by an agent.
+A run ties that evidence to its reported environment. A commit links the
+resulting tree to the available runs. We distinguish the identity of the
+prompt, the identity of one execution and the behavior measured by an
+evaluation suite. This distinction lets us compare recorded scores without
+assuming that executing a prompt again reproduces the same files.
 
-The paper formalizes the pipeline model, defines what it means for one pipeline
-version to improve on another, and works out the merge semantics that follow.
-It describes a concrete v0 system, what the design looks like in practice for
-agent-driven development and human-AI collaboration, and how the Actor
-abstraction handles everything from a solo human to a swarm of agents using
-the same DVCS machinery.
+We give an effectful model of prompt pipelines, show how to form a common
+requirement from comparable parent scores and prove what a measured merge
+meeting that requirement establishes. We describe the implementation and
+where its evidence can be incomplete.
 \end{abstract}
 
 % ============================================================
 \section{Introduction}
 \label{sec:intro}
 
-Software development is changing faster than the tools built to manage it.
-Large language models are not autocomplete for code anymore---they are
-components inside larger systems that retrieve context, call tools, generate
-and modify code, run tests, and iterate~\citep{yao2023react,
-jimenez2024swebench}. These pipelines---combining prompt calls, retrieval, tool
-invocations, and deterministic transforms---are different from traditional source
-code in ways that break the foundations of how we track changes.
+Consider the prompt \emph{Retry failed uploads.} A first patch retries every
+failure. A reviewer adds \emph{Only retry timeouts, and never retry after the
+server acknowledges an upload.} The generated diff may show a change to a
+condition. The second prompt explains the constraint that a future rewrite
+must preserve. It is useful source material even if both runs happen to
+produce the same patch.
 
-Git~\citep{torvalds2005git}, the version control system that runs almost
-everything, is built on three assumptions: (i)~identity is byte equality,
-(ii)~reproducibility means identical output bytes, and (iii)~merge is syntactic
-text reconciliation. All three break when the thing you are versioning is a
-stochastic, environment-dependent transformation pipeline:
+Git~\citep{torvalds2005git} can store the text of either prompt. A commit of
+the generated code alone leaves open several questions about an agent that
+retrieves context, calls tools and iterates~\citep{yao2023react,jimenez2024swebench}.
 
 \begin{itemize}[nosep]
-  \item \textbf{Same code, different outputs.} Run the same prompt twice and
-    you get different answers. That is not a bug---it is how LLMs work. Git's
-    assumption that identity means byte equality does not hold here.
-  \item \textbf{Behavior depends on the environment.} Model version, sampling
-    settings, retrieval corpus, and tool availability all shape what comes out.
-    None of that is in the file tree.
-  \item \textbf{``Did it get better?'' is a statistical question.} You cannot
-    read a diff and know whether the pipeline improved. You have to run it,
-    score it, and compare.
-  \item \textbf{Agents produce patches, not just humans.} Which agent, which
-    model, which prompt generated a change---and whether the result actually
-    passes tests---matters for accountability. Git has no place to put any of
-    that.
-  \item \textbf{Merge can silently regress behavior.} Two branches can merge
+  \item \textbf{Which instructions ran?} Prompt identity is stable even
+    when different executions give different outputs.
+  \item \textbf{What did the agent observe?} Model version, retrieval
+    results, tool responses and later user corrections affect the patch.
+  \item \textbf{Did behavior improve?} A comparison requires a common
+    measurement protocol.
+  \item \textbf{Who contributed?} A commit author and the agents or
+    reviewers involved in a change can be different actors.
+  \item \textbf{What did the merge preserve?} Two branches can merge
     cleanly at the text level while the resulting pipeline performs worse than
     either parent.
 \end{itemize}
 
-\noindent This is not hypothetical. It is what happens every day in an
-increasing share of software development, and it is why we need a different
-kind of version control---one that records not just \emph{what the files are}
-but \emph{who changed them}, \emph{what the pipeline did}, and \emph{whether it got better}.
+\textsc{Morph} keeps the prompts as source, the execution as evidence and
+the tree as an artifact linked to Git. A team can also attach evaluation
+results. Missing evidence leaves a question open.
 
-\textsc{Morph} extends version control to \emph{recorded behavior}. It keeps
-Git's core principles---every object identified by a hash of its contents,
-organized in a Merkle DAG---while adding support for pipelines, evaluation
-suites, and execution evidence. It is built for teams that have adopted the
-improvement model: the shared assumption that each commit should leave the
-pipeline at least as capable as before, the same way Git assumes you are
-trying to write good code. Within that model, \textsc{Morph}'s job is to
-record everything---every actor, every run, every score, every merge. A
-\textsc{Morph} commit is not just a file snapshot; it is a record that a
-specific pipeline, run against a specific evaluation suite, achieved specific
-scores, with the execution receipts attached.
-
-When a pipeline makes LLM calls, retrieves context, and runs tools, a merge
-record cannot be purely syntactic. It has to include \emph{what the pipeline did}.
-\textsc{Morph} records, at every merge, the scores both parents achieved and
-the scores the merged pipeline achieved. What anyone does with that record is
-up to them.
-
-The contributions of this paper are:
+We develop the following results and implementation.
 
 \begin{enumerate}[nosep]
   \item A formal model of pipelines as composable, effect-aware computations
     supporting sequential chaining, parallel branching, and multi-actor
     attribution (\Cref{sec:programs}).
-  \item A way to define what ``better'' means: evaluation suites as versioned
-    contracts, scores as the result of running them, and an ordering that lets
-    you compare any two pipeline versions (\Cref{sec:eval}).
-  \item A merge record: \textsc{Morph} records the scores both parents achieved
-    and the scores the merged pipeline achieved, with a formal property showing
-    what it means when those scores improve (\Cref{sec:merge}).
+  \item An evaluation contract, a partial order on comparable scorecards and a preorder on scored records (\Cref{sec:eval}).
+  \item A criterion for checking a measured merge against both parents
+    (\Cref{sec:merge}).
   \item A concrete system design (\textsc{Morph} v0) built as a content-addressed
     object store with Git-style CLI tooling (\Cref{sec:system}).
 \end{enumerate}
@@ -147,46 +109,25 @@ The contributions of this paper are:
 \section{Background and Related Work}
 \label{sec:related}
 
-\textsc{Morph} builds directly on Git's architecture~\citep{torvalds2005git}: a
-chain of commits where each one is identified by a hash of its contents,
-organized into a Merkle DAG~\citep{merkle1988digital}, so history is
-tamper-evident and cheap to compare. That design worked well for decades.
-When code is deterministic, text is all you need to track. Prior work on
-formalizing version control~\citep{roundy2005darcs,angiuli2014homotopical,swierstra2014semantics}
-built more rigorous foundations for patch theory and merge semantics---but all
-of it operates at the level of file content. \textsc{Morph} takes the same
-impulse and applies it one layer up: to what the actors \emph{did} and what
-the pipeline \emph{produced}, not just what the files \emph{say}.
+Git~\citep{torvalds2005git} connects content-addressed commits in a
+directed acyclic graph~\citep{merkle1988digital}. Work on patch theory
+and merge semantics~\citep{roundy2005darcs,angiuli2014homotopical,swierstra2014semantics}
+examines how changes compose. We also need to record the instructions
+that led to a patch and the observed sequence of actions.
 
-ML tooling has partially recognized the gap. DVC~\citep{dvc2020} versions
-datasets and pipelines alongside code; MLflow~\citep{zaharia2018mlflow} tracks
-experiments and metrics across training runs. Evaluation frameworks like
-HELM~\citep{liang2023helm} and SWE-bench~\citep{jimenez2024swebench} take
-behavioral measurement seriously. But all of these treat evaluation as something
-that happens \emph{around} version control, not inside it. Metrics get logged;
-they do not become part of the commit record.
+DVC~\citep{dvc2020} versions datasets and pipelines alongside code.
+MLflow~\citep{zaharia2018mlflow} tracks experiments and metrics.
+HELM~\citep{liang2023helm} and SWE-bench~\citep{jimenez2024swebench}
+provide examples of behavioral evaluation. Prompt management and
+evaluation tools such as Braintrust~\citep{braintrust2024} address
+related review needs. Our focus is linking instructions and evidence
+to a distributed commit graph.
 
-The closest thing practitioners have built is tools like Braintrust~\citep{braintrust2024},
-LangSmith, and Humanloop---prompt versioning, evaluation pipelines, and CI hooks
-that block a deploy when scores drop. That reflects a real need. But these are
-centralized SaaS platforms that version individual prompts, not pipeline DAGs;
-their merge blocking is a CI side-effect, not a native VCS operation; and they
-produce no decentralized, verifiable evidence graph. They version prompts.
-\textsc{Morph} records \emph{what pipelines did}---every actor, every run,
-every score---and keeps the execution receipts to back it up.
-
-LLM application frameworks like LangChain~\citep{chase2022langchain} and agent
-paradigms like ReAct~\citep{yao2023react} define what the pipelines look like
-and how agents operate~\citep{wang2024survey}. \textsc{Morph} is not a
-competitor to any of them---it is the version control layer underneath them.
-
-The pipeline formalism uses monadic effect theory~\citep{moggi1991notions,
-wadler1995monads}---the same pattern behind \texttt{Promise} in JavaScript
-and \texttt{Result} in Rust---to compose steps that carry side effects
-without losing track of them. The reproducibility framing follows
-Peng~\citep{peng2011reproducible}, updated for a setting where byte-identical
-output is often impossible and re-running the same evaluation checks is the
-achievable substitute.
+Agent frameworks and interaction patterns~\citep{chase2022langchain,yao2023react,wang2024survey}
+motivate the distinction between calls and their outcomes. We use
+monadic composition~\citep{moggi1991notions,wadler1995monads} to model
+effectful steps and draw on reproducible research~\citep{peng2011reproducible}
+to specify the conditions for repeating an evaluation.
 
 % ============================================================
 \section{Pipelines and How They Compose}
@@ -200,38 +141,73 @@ achievable substitute.
 \end{equation}
 where $D$ is the document tree (your code, datasets, artifacts), $C$ is
 execution context (intermediate results, caches), and $M$ is metadata (who
-produced what, run identifiers). Think of it as the full snapshot of everything
-in your working directory, plus the context needed to understand it. This is
-the thing that gets checked out, modified, and committed.
+produced what, run identifiers). This is the state of the abstract execution. A Git checkout restores the
+versioned files. Reconstructing $C$ or $M$ requires additional evidence.
+
+\subsection{Prompt identity and observation}
+
+Let $p$ be the exact text of one submitted instruction, including whitespace.
+Let $h(p)$ be the content address of its canonical prompt blob. For a
+conversation with user instructions $p_1,\ldots,p_k$ the ordered sequence
+$(h(p_1),\ldots,h(p_k))$ preserves order and repetition. A retry with
+unchanged instructions has the same source sequence. A correction changes
+that sequence. Model output, sampling parameters and timestamps belong to
+the execution record.
+
+For integration $a$, let $\pi_a$ project a realized execution $\omega$
+onto the ordered events the adapter can observe. If $x$ is that sequence,
+the recording requirement for supported payloads is
+\[
+  \operatorname{read}(\operatorname{store}(x)) = x,\qquad x=\pi_a(\omega).
+\]
+Equality includes the full text of each prompt, completion, tool argument
+and result, together with the available call identifiers. The equation is
+a round-trip requirement. It gives no inverse for $\pi_a$. For example,
+if a provider withholds context, two different executions can have the
+same projection. A compact display of a trace must leave the underlying
+events available.
+
+An editable version can additionally give each instruction a stable name:
+\[
+ L=((n_1,h(p_1)),\ldots,(n_k,h(p_k))),\qquad n_i\ne n_j\quad(i\ne j).
+\]
+A name identifies what to edit across revisions. A hash identifies which
+text was used. Two names can refer to the same text, and the same name can
+refer to different texts over time. The recorded conversation and the
+authored list may differ. Both matter in an audit.
+
+For a three-way merge, compare values by name against the common base,
+treating deletion as absence. Accept identical edits and unilateral changes.
+Report divergent edits and deletion against a move or edit. Reconcile the
+relative order of surviving names separately. A changed pair supersedes
+the original order. Contradictory placements without a base order require
+a decision. The resulting precedence constraints admit a sequence exactly
+when their directed graph is acyclic. A cycle precludes a strict order.
+Conversely, repeatedly removing a vertex with no incoming edges constructs
+an order in any finite acyclic graph. Choosing the first available name
+lexicographically makes independent insertions reproducible.
 
 \subsection{Actors}
 
-Every worker---human, agent, or a human and agent working together---is an
-\emph{Actor}:
-\begin{equation}
-  \text{Actor} = (\text{id},\; \text{type} \in \{\texttt{human},
-  \texttt{agent}\},\; \text{env\_config} \cup \{\bot\}),
-\end{equation}
-where \texttt{env\_config} records the model, sampling settings, toolchain,
-and runner for agent actors, and is $\bot$ for humans. The model does not
-otherwise distinguish between human and agent workers. A human on a laptop, an
-agent in a CI environment, and a human+agent pair in a Cursor session are all
-just Actors with different types and environment configurations.
+For an identifier set $\mathcal I$, the set of actors is
+\[
+  \mathcal A = \mathcal I \times \{\texttt{human},\texttt{agent}\}
+             \times (\text{EnvConfig}\cup\{\bot\}).
+\]
+A human has no agent environment. An agent can report a model, sampling
+settings, toolchain and runner. A human and an agent working together
+contribute two actors to the attribution set.
 
-This matters: two agents working simultaneously in different environments is
-exactly the same situation as two humans working on two laptops. Both check out
-the tree, both work independently, both commit and push. That is the standard
-distributed version control problem---and \textsc{Morph} inherits the standard
-DVCS solution for it. No new theory needed. The \texttt{env\_config} on each
-actor's nodes is just provenance---a record of what was running when---not a
-coordination mechanism.
+Actors on separate branches can work from independent snapshots and
+exchange commits. Within a single session, attribution describes who
+contributed to a node. Coordination of their actions is a separate
+responsibility of the harness.
 
 \subsection{What a Pipeline Is}
 
-A pipeline takes a workspace state and produces a new one, plus a full record
-of everything that happened along the way: which actor ran which step, which
-model was called, what it returned, what tools ran, what failed and was retried.
-Formally:
+For a fixed environment, model a pipeline as an effectful transformation
+on workspace states. Its effects can include the observations that form
+a trace.
 \begin{equation}
   P : S \to F(S),
 \end{equation}
@@ -257,8 +233,8 @@ consists of:
   \item $\rho : V \to \mathcal{H} \cup \{\bot\}$ --- payload reference,
     pointing each node to its stored content (prompt template, tool schema,
     etc.) by hash, or $\bot$ if the node needs none
-  \item $\alpha : V \to 2^{\mathcal{A}}$ --- attribution set, the set of Actor
-    IDs that contributed to this node
+  \item $\alpha : V \to 2^{\mathcal{A}}$ --- the set of actors recorded as
+    contributors to this node
   \item $\varepsilon : V \to \text{EnvConfig} \cup \{\bot\}$ --- per-node
     environment, recording which model and toolchain ran this node, or $\bot$
     for human-only nodes
@@ -279,7 +255,7 @@ Attribution as a set handles the real-world mess. A human who accepts 80\% of
 an agent's suggested diff and rewrites the other 20\% inline gets attribution
 $\{\texttt{agent-1}, \texttt{human-1}\}$. One actor working alone gets a set
 with one entry. A legacy node with no recorded attribution gets an empty
-set---which is what $\bot$ reduces to.
+set. An absent payload or environment is instead denoted by $\bot$.
 
 \subsection{Composing Pipelines}
 
@@ -288,24 +264,21 @@ return a value---it also produces side effects. A prompt call might fail and
 retry. A tool invocation logs what it did. A retrieval step records latency.
 Pipe outputs to inputs naively and you lose all of that bookkeeping.
 
-A \emph{monad} solves this. You have almost certainly used one without calling
-it that: \texttt{Promise} in JavaScript, \texttt{Optional} in Java,
-\texttt{Result} in Rust. The pattern is the same everywhere---a wrapper that
-carries extra context (errors, traces, retries) alongside the result, so that
-context does not get dropped when you chain steps together.
-
-For \textsc{Morph}, the monad gives us two operations:
+For sequential composition, assume that $F$ has a monad structure.
+This is a modeling choice about how the effects compose. A stored DAG by
+itself does not specify a scheduler or supply such a structure. The two
+operations have types
 \begin{align}
   \text{pure} &: A \to F(A), \\
   \text{bind} &: F(A) \to (A \to F(B)) \to F(B).
 \end{align}
 
 \noindent \texttt{pure} lifts a plain value into the pipeline so it can be
-passed along without side effects. \texttt{bind} is how you chain steps: run
-the first, take its output, pass it to the next. If you have used
-\texttt{Promise.then()} in JavaScript or \texttt{flatMap} in Scala or Java,
-that is bind---\textsc{Morph} just formalizes the same idea at the level of the
-whole pipeline.
+passed along without side effects. The operation \texttt{bind} passes the
+output of a step to its successor and combines their effects. For example,
+a trace can be a finite list, with the empty list as identity and list
+concatenation as the associative composition. A step that records an event
+is observably different from the identity even if its file tree is unchanged.
 
 Sequential composition follows directly:
 \begin{equation}
@@ -315,31 +288,32 @@ Sequential composition follows directly:
 \noindent The monad laws give you two things:
 \begin{itemize}[nosep]
   \item \textbf{Associativity:} $(R \circ Q) \circ P = R \circ (Q \circ P)$
-    --- you can refactor a pipeline without changing what it does.
+    --- parentheses alone do not change the order of effects.
   \item \textbf{Identity:} There exists a pipeline $I$ such that $I
     \circ P = P \circ I = P$ --- there is a meaningful no-op, which matters
     for defaults and incremental adoption.
 \end{itemize}
 
-For parallel branches---two actors working on the same input state, generating
-candidates to be compared or merged---we fan out, run both, and reconcile:
-\begin{equation}
-  \text{branch}(P, Q) = J \circ (P \otimes Q) \circ \Delta,
-\end{equation}
-where $\Delta(s) = (s, s)$ duplicates the starting state, $P \otimes Q$ runs
-both branches independently (this is \texttt{Promise.all()}), and $J$ is an
-explicit join node that decides what to do with both results---pick the one with
-better test coverage, merge the best parts, or hand off to a \texttt{review}
-node. The join step is itself a node in the pipeline with its own attribution
-and record of who ran it.
+Parallel branches require additional structure. For isolated branches,
+assume an operation
+$\operatorname{zip}_{A,B}: F(A)\times F(B) \to F(A\times B)$
+that specifies how to combine randomness, failures and traces. For instance,
+independent samples can use the product distribution with each branch's
+events kept in order. Given a join $J:S\times S\to F(S)$, define
+\[
+  \operatorname{branch}(P,Q)(s)
+   = \operatorname{bind}(\operatorname{zip}(P(s),Q(s)),J).
+\]
+The join chooses or merges the results and records that decision.
+The monad laws alone do not justify interchanging calls that write to
+a shared file or reordering a trace.
 
 \subsection{Multiple Actors, Concurrent Work}
 
 The concurrent case---two humans on two laptops, two agents in two cloud
 environments, a human and an agent each on their own branch---is just DVCS.
 Each actor checks out the tree, works independently, commits, and pushes.
-\textsc{Morph} records the scores from each branch and what the merge achieved.
-The standard distributed version control model handles everything else.
+\textsc{Morph} can record separate scores for each branch and the result.
 
 The interesting cases are within a single session, where multiple actors
 contribute to one pipeline:
@@ -416,12 +390,12 @@ confidence bound, percentile threshold, pass/fail).
 is not a good merge, even if the text diff is clean.
 
 There is one trap worth calling out. An agent that controls its own test files
-could modify them to manufacture a perfect score. Each evaluation suite
-declares a \emph{fixture source} to prevent this: where the test data comes
+could modify them to manufacture a perfect score. The model therefore asks each suite to declare a
+\emph{fixture source}, where the test data comes
 from. Options are \texttt{candidate-sourced} (the produced tree),
 \texttt{base-sourced} (a specified baseline), \texttt{pinned} (locked to a
-specific hash), or \texttt{external}. Without this, a capable enough agent
-could just rewrite the tests.
+specific hash), or \texttt{external}. Candidate fixtures can still change. A reviewer must check which fixtures
+were actually used.
 
 \subsection{Scores}
 
@@ -432,7 +406,7 @@ write $V_T$ for the set of all possible scorecards under $T$:
   V_T = \prod_{m \in T} V_m.
 \end{equation}
 
-One scorecard is at least as good as another if it scores better on
+One scorecard is at least as good as another if it is no worse on
 \emph{every} metric (e.g., higher for accuracy, lower for latency):
 \begin{equation}
   x \leq_T y \iff \forall m \in T,\; x_m \leq_m y_m.
@@ -443,37 +417,37 @@ scorecard. Because a pipeline's outputs vary across runs, a single execution
 gives you a sample, not a ground truth. The aggregation method---mean over $n$
 runs, lower confidence bound at level $\alpha$, p95 latency, pass/fail---is
 part of the evaluation suite definition, fixed and hashed like everything else.
-$\text{cert}_T(P, s_0)$ denotes the resulting aggregate scorecard:
-\begin{equation}
-  \text{cert}_T(P, s_0) \in V_T.
-\end{equation}
+Let $r$ identify a fixed collection of observations for $P$ at starting
+state $s_0$ in environment $E$. Write $v_T(r)\in V_T$ for the recorded
+aggregate. Running $P$ again can yield $r'$ with $v_T(r')\ne v_T(r)$.
 
-A score difference between two pipelines might be a real improvement or
-sampling noise. The formalism treats $\text{cert}_T$ as the declared aggregate
-and leaves the question of significance to the evaluation suite designer; the
-discussion covers what that means in practice.
-
-\begin{definition}[Improvement Ordering]
-Pipeline $Q$ \emph{improves on} pipeline $P$ under suite $T$ and starting
-state $s_0$, written $P \preceq_{T,s_0} Q$, if its scorecard is at least as
-good on every metric:
-\begin{equation}
-  \text{cert}_T(P, s_0) \leq_T \text{cert}_T(Q, s_0).
-\end{equation}
+\begin{definition}[Improvement ordering]
+Fix the suite, fixtures, environment constraints and starting conditions.
+For records with complete comparable scores define
+\[
+ (P,r)\preceq_T(Q,s) \quad\Longleftrightarrow\quad v_T(r)\leq_T v_T(s).
+\]
 \end{definition}
 
 \begin{proposition}
-The improvement ordering $\preceq_{T,s_0}$ is a preorder: a pipeline always
-improves on itself (reflexivity), and if $Q$ improves on $P$ and $R$ improves
-on $Q$, then $R$ improves on $P$ (transitivity).
+This relation is a preorder on scored records.
 \end{proposition}
 \begin{proof}
-Reflexivity follows from reflexivity of $\leq_m$ for each metric. Transitivity
-follows from transitivity of $\leq_m$ applied componentwise.
+Each coordinate order is reflexive and transitive. Applying those properties
+componentwise to the fixed vectors proves both statements. Distinct records
+can have identical vectors. A gain in one metric and a loss in another can
+make two records incomparable.
 \end{proof}
 
-\noindent This turns ``did it get better?'' from a judgment call into a
-comparison with a well-defined answer.
+The fixed domain matters too. Consider three partial scorecards to
+maximize, $x=(2,\bot,1)$, $y=(2,3,\bot)$ and $z=(\bot,3,0)$.
+A rule checking only shared coordinates finds $y$ no worse than $x$ and
+$z$ no worse than $y$. Yet $z$ is worse than $x$ on the third coordinate.
+This useful branch check is not transitive.
+
+The proof requires using the same record each time it appears. Drawing
+fresh samples on each comparison would invalidate the argument. Statistical
+significance is a separate question.
 
 % ============================================================
 \section{Commits and Merge}
@@ -481,97 +455,94 @@ comparison with a well-defined answer.
 
 \subsection{What's in a Commit}
 
-A Git commit says: here is what the files looked like. A \textsc{Morph} commit
-says: here is a pipeline, the evaluation suite it was run against, and the
-scores it got. The execution receipts are attached.
+A commit relates a tree to a pipeline and any available evaluation and
+execution evidence.
 
 \begin{definition}[Commit]
-A \textsc{Morph} commit is a tuple
+A Morph commit is a tuple
 \begin{equation}
   c = (\text{tree\_hash},\; \text{pipeline\_id},\; T,\; v,\; \text{parents},\;
   \text{env\_constraints},\; \text{evidence\_refs}),
 \end{equation}
 where $\text{tree\_hash}$ is the root hash of the working directory tree (same
 role as Git's tree object), $\text{pipeline\_id}$ is the content hash of the
-pipeline DAG, $T$ is an evaluation suite (by hash), $v \in V_T$ is the scores
-the pipeline achieved, $\text{parents}$ are parent commit hashes forming the
+pipeline DAG, $T$ is an evaluation suite (by hash), $v$ is the map of
+observed scores, which can be partial or empty, $\text{parents}$ are parent commit hashes forming the
 Merkle DAG, $\text{env\_constraints}$ records the environment in which the
 scores were captured, and $\text{evidence\_refs}$ are hashes of the
 supporting run and trace objects.
 \end{definition}
 
-The scores $v$ are not decorative. They are what the pipeline produced when it
-was committed, and the reference point for any future merge. When the pipeline
-and evaluation suite are unspecified, they default to the identity pipeline and
-empty suite---so \textsc{Morph} degrades gracefully to a plain VCS. Same
-tamper-evident history as Git. Just more in each commit.
+By default a Git mirror lists prompt references from the attached runs
+in order. An authored list persists across file-only changes. A commit
+without source can use the identity pipeline. An evaluation contract can
+also retain the provenance of $v$ and the inputs to a comparison.
+A later certification supplies another observation without rewriting $c$.
 
 \subsection{How Merge Works}
 
-Git merge records a text reconciliation. \textsc{Morph} is built on the
-assumption that you are merging because you believe the result is better than
-either parent. The merge record captures everything needed to verify that
-assumption---or to see exactly where it fell short:
+First reconcile the proposed source changes. For the comparison, let
+$M_i$ be the set of measured metrics on parent $i$ with recorded values
+$v_i$. A shared key must denote a comparable measurement, including the
+fixtures, units, aggregation, direction and environment constraints.
+Combining two test suites can change the denominator of a pass rate.
+In that case the shared name alone is insufficient. Remeasure under a
+common protocol or keep separate keys.
 
-\begin{enumerate}[nosep]
-  \item \textbf{Structural merge} of pipeline DAGs (analogous to three-way
-    text merge).
-  \item \textbf{Combine evaluation suites.} If parents have suites $T_1$
-    and $T_2$, the merge suite is $T = T_1 \uplus T_2$---the full set of
-    metrics from both, kept separate by metric ID so definitions cannot
-    silently collide.
-  \item \textbf{Record the bar.} Embed each parent's scores into $V_T$
-    and record the best from either parent on every metric:
-  \begin{equation}
-    v_{\text{ref}} = \text{embed}(v_1) \sqcup \text{embed}(v_2).
-  \end{equation}
-  The embedding $\text{embed} : V_{T_i} \to V_T$ maps each metric's value
-  from the parent suite to the corresponding component in the merged suite,
-  and assigns $\bot_m$ (the worst possible value for metric $m$) to any
-  metric in $T \setminus T_i$. This requires each $V_m$ to have a least
-  element $\bot_m$, which we take as an axiom: for a minimize-direction
-  metric, $\bot_m = +\infty$; for a maximize-direction metric, $\bot_m = -\infty$.
-  The operator $\sqcup$ then takes the componentwise maximum under each
-  metric's direction.
-  \item \textbf{Record improvement.} Run the merged pipeline $R$ and record
-    its scores relative to $v_{\text{ref}}$:
-  \begin{equation}
-    \text{cert}_T(R, s_0) \text{ vs. } v_{\text{ref}}.
-    \label{eq:merge-dom}
-  \end{equation}
-\end{enumerate}
-
-\begin{theorem}[What a Good Merge Record Shows]
-\label{thm:monotone}
-If a merge commit records $\text{cert}_T(R, s_0) \geq_T v_{\text{ref}}$,
-then the merged pipeline $R$ scores at least as well as both parents on every
-metric each parent measured. For parent commits $c_1 = (\ldots, T_1, v_1, \ldots)$ and $c_2 =
-(\ldots, T_2, v_2, \ldots)$:
-\begin{equation}
-  \text{cert}_{T_1}(R, s_0) \geq_{T_1} v_1 \quad \text{and} \quad
-  \text{cert}_{T_2}(R, s_0) \geq_{T_2} v_2.
-\end{equation}
-\end{theorem}
-
-\begin{proof}
-By construction, $\text{embed}(v_i)$ agrees with $v_i$ on every metric in
-$T_i$ and assigns $\bot_m$ elsewhere. The join $v_{\text{ref}} =
-\text{embed}(v_1) \sqcup \text{embed}(v_2)$ therefore satisfies
-$v_{\text{ref}} \geq_{T_i} \text{embed}(v_i) \geq_{T_i} v_i$ for $i \in
-\{1, 2\}$ (where $\geq_{T_i}$ denotes restriction to the metrics of $T_i$).
-
-If $\text{cert}_T(R, s_0) \geq_T v_{\text{ref}}$, then in particular for
-every metric $m \in T_1$:
+For surviving keys $M=(M_1\cup M_2)\setminus D$, where $D$ contains
+explicit retirements, define the reference vector
 \[
-  \text{cert}_T(R, s_0)_m \geq_m (v_{\text{ref}})_m \geq_m (v_1)_m,
+ b_m=\max_{\leq_m}\{(v_i)_m : i\in\{1,2\},\ m\in M_i\},
+ \quad m\in M .
 \]
-which gives $\text{cert}_{T_1}(R, s_0) \geq_{T_1} v_1$, and symmetrically
-for $T_2$.
+Each set is nonempty and each metric order is total. Thus a latency
+metric to minimize takes the smaller number. Absence contributes no
+value. The reference can be unattainable. For example, parents with
+(accuracy, latency in ms) of $(0.95,200)$ and $(0.90,100)$ give a target
+of $(0.95,100)$ that neither achieved.
+
+\begin{theorem}[What a measured merge establishes]
+\label{thm:monotone}
+Write $I_i=M_i\cap M$ and let $\operatorname{pr}_I$ restrict a vector to
+coordinates in $I$. For a recorded merge scorecard $w$ covering $M$,
+\[
+ w\geq_M b
+ \quad\Longleftrightarrow\quad
+ \forall i\in\{1,2\},\quad
+ \operatorname{pr}_{I_i}w\geq_{I_i}\operatorname{pr}_{I_i}v_i .
+\]
+\end{theorem}
+\begin{proof}
+For each $m\in I_i$, $w_m\geq_m b_m\geq_m(v_i)_m$ proves the forward
+implication. Conversely, on each $m\in M$ the right side bounds every
+member of the set defining $b_m$, hence bounds its maximum.
 \end{proof}
 
-If you look at a merge record and the merged pipeline scored at or above both
-parents, nothing was lost. If the record shows a drop on any metric, you know
-exactly where and by how much. Either way, the record is there.
+This is a statement about projections of one recorded scorecard. Running
+the candidate separately on each original suite could give different
+values. When $M$ is empty the condition is vacuous. A missing candidate
+score leaves the comparison incomplete. Copying $b$ into a record supplies
+no evidence that the merged tree attained it.
+
+A merge comparison in \textsc{Morph} freezes both branch tips, the
+commits where scores were found and the source of each value. The search
+uses up to 500 first-parent commits on each side, excluding the merge
+base on the incoming side. A later certification of a parent cannot move
+an existing target. A later certification of the result compares that
+observation with the frozen targets.
+
+A harness can supply the protocol, fixtures, environment, units,
+aggregation, direction and denominator with \texttt{--measurement}.
+Conflicting definitions preclude the corresponding comparison. Legacy
+values with insufficient context can pass a numeric check while remaining
+\emph{unverified}. These labels are evaluator claims. They cannot establish
+that the reported experiment took place.
+
+In the Git workflow, \texttt{morph merge --metrics} checks supplied values.
+Without them the optional branch check compares the incoming branch
+with the current branch. Both the Git and object-store workflows can record
+an unmeasured merge. Only a comparable observation of the result supports
+the theorem's interpretation as evidence about that result.
 
 \subsection{Metric Retirement}
 
@@ -584,59 +555,33 @@ would be like measuring a search engine's latency with a benchmark designed for
 a chatbot: the number is real, the comparison is meaningless.
 
 \textsc{Morph} handles this with \emph{metric retirement}. A commit can declare that one or more metrics from a parent's evaluation suite
-no longer apply, with a stated reason. A retired set $D \subseteq T_1 \uplus
-T_2$ is removed from the merge suite before recording the reference scores:
-\begin{equation}
-  T = (T_1 \uplus T_2) \setminus D, \quad
-  v_{\text{ref}} = \text{embed}(v_1) \sqcup \text{embed}(v_2)
-    \text{ projected onto } T.
-\end{equation}
+no longer apply, with a stated reason. The set $D$ removes coordinates from the comparison above. No conclusion
+about a retired metric follows from the inequality.
 
-The retirement is explicit and attributed: any merge that retires metrics must
-include a \texttt{review} node. The review actor---human, agent, or both---is
-recorded as the one who made the call. This is not a human requirement; it is
-an attribution requirement. The \texttt{review} node records who decided, in
-what environment, and why. That record persists like everything else.
-
-Concretely, \texttt{morph merge --retire $m_1,\dots,m_k$} enforces this
-requirement: if the user-supplied pipeline already carries a \texttt{review}
-node, it is used unchanged; otherwise the merger synthesizes one whose
-\texttt{params} list the retired metrics and the reason supplied via
-\texttt{--retire-reason} (or a generic placeholder when omitted), and whose
-attribution points at the merge author. The synthesized node's identifier is
-derived deterministically from $(D, \text{reason}, \text{author})$, so an
-identical retirement collapses to the same node across reruns while distinct
-retirements get distinct ids. The same enforcement applies to long-running
-merges that pause for conflict resolution: \texttt{morph merge feature
---retire $m_1,\dots,m_k$ --retire-reason \dots} persists $D$ and the reason
-as a \texttt{MERGE\_RETIRED.json} breadcrumb under \texttt{.morph/}, and a
-later \texttt{morph merge --continue} reads the breadcrumb to inject the
-same attributed \texttt{review} node before commit construction.
-\texttt{morph merge --abort} clears the breadcrumb alongside the rest of
-the merge state.
-
-The merge record still shows improvement on every metric that survived.
-\textsc{Morph} does not prevent someone from retiring every metric---that is a
-policy decision, not a recording one. What it does is make every retirement
-visible, attributed, and permanent in the object graph.
+The comparison records retired keys, author and any supplied reason.
+For a structured pipeline without a review node, the merger adds a
+\texttt{review} node with the merge author, the retired keys and the
+supplied reason or a default. The Git workflow carries the request across
+conflict resolution in \texttt{MERGE\_REF.json}. An existing review node
+can be reused unchanged. Its presence alone cannot establish who approved
+a specific retirement.
 
 \section{How \textsc{Morph} Works}
 \label{sec:system}
 
 \subsection{How Objects Are Stored}
 
-Like Git, \textsc{Morph} stores everything as content-addressed, permanent
-nodes in a Merkle DAG using SHA-256---meaning every object is identified by
-a hash of its contents, so the history cannot be tampered with. The object
-types extend Git's \texttt{blob}/\texttt{tree}/\texttt{commit} with new
-additions:
+\textsc{Morph} addresses immutable objects by SHA-256 in a separate
+store alongside Git. A known hash lets readers check content. Trust
+in the advertised branch tip and the producer is a separate assumption.
+The principal object types are listed in \Cref{tab:objects}.
 
 \begin{table}[t]
 \centering
 \caption{Object types in \textsc{Morph} compared to Git. Items marked with
 $\star$ are new to \textsc{Morph}; others generalize Git equivalents.}
 \label{tab:objects}
-\begin{tabular}{@{}llp{6.5cm}@{}}
+\begin{tabular}{@{}ll>{\raggedright\arraybackslash}p{6.5cm}@{}}
 \toprule
 \textbf{Object} & \textbf{Git Analog} & \textbf{Description} \\
 \midrule
@@ -658,30 +603,21 @@ Annotation$^\star$ & --- & Metadata on any object without changing its hash. \\
 
 \subsection{Runs and Traces: Keeping the Receipt}
 
-When Claude Code applies a patch, something happened. A specific model ran, with
-specific sampling settings, on a specific input state, and produced a specific
-output. Tests either passed or failed. Latency was recorded. Maybe a tool call
-was made mid-generation. Right now, most of that disappears the moment the
-session ends. \textsc{Morph} keeps it.
+A \textbf{Run} references a pipeline and a trace. A run can cover a
+segment of a longer conversation. Its fields describe the agent, reported
+environment, available artifacts and measured scores. A segment with no user instruction can carry the identity pipeline. A missing
+model version or sampling setting limits what a reader can reproduce.
 
-A \textbf{Run} is a permanent receipt of a single pipeline execution. It
-records: the pipeline hash (so you know exactly what ran), the full environment
-(model identifier and version, sampling settings, toolchain), the input state,
-the output artifacts, the observed scores, a trace reference, and the actor's
-identity. Everything is there. If you need to re-run the evaluation or dig
-into why a merge looked the way it did, the Run has it.
+A \textbf{Trace} orders events, each addressable by its identifier within
+that trace. A user event holds a submitted instruction. Assistant events
+hold visible outputs. Tool invocations and results can be paired by call
+identifier, even when results arrive in a different order. Individual
+events can be annotated independently.
 
-A \textbf{Trace} is the detailed record inside a Run---a sequence of typed
-events, each with a unique identifier. A prompt call event records the rendered
-prompt and the raw completion. A tool call event records the invocation and
-result. A retry records what failed and why. Individual events within a trace
-can be annotated independently---so a reviewer can flag a specific tool call or
-a specific model output without touching anything else.
-
-Runs never modify commits. They are evidence that accumulates over time. This
-means you can run a pipeline ten times and have ten Runs attached to the same
-commit---each one adding to the picture of how it behaves, without rewriting
-history.
+New evidence produces new objects. A commit contains fixed evidence
+references. A later run or certification can point back to the same commit
+without changing it. Retention is separate from identity.
+\texttt{morph forget} can remove sensitive evidence and leave a tombstone.
 
 \subsection{Annotations}
 
@@ -691,71 +627,52 @@ cross-references, and attribution overlays. Annotations are the extensibility
 mechanism: higher-level tools can layer rich metadata onto the permanent object
 graph without requiring changes to core object types.
 
-\subsection{Separation of Concerns: \textsc{Morph} Does Not Execute}
+\subsection{Execution and integration}
 
-\textsc{Morph} does not execute pipelines or run evaluations. All LLM calls,
-tool execution, and test runs happen in external tools---Cursor, Claude Code,
-your CI system. \textsc{Morph} just stores what they report: permanent
-content-addressed objects, execution receipts, scores, and the record of what
-happened at every merge. Commands like \texttt{morph session import} and
-\texttt{morph eval record} \emph{ingest} results; they do not run anything.
-The VCS layer stays thin and out of the way.
+Coding agents perform the model calls and tool operations. The Git
+post-commit hook links waiting runs and traces to a local commit.
+Claude Code integration reads a transcript at lifecycle events and can
+flush a partial conversation when a commit happens mid-turn. Cursor
+uses hooks and OpenCode uses a plugin. These interfaces expose different
+observations. Missing tool output, private model state and unreported
+context cannot be inferred from a diff.
 
-\subsection{Integration: Editors, Agents, and the Filesystem}
+A harness can key a delivery by agent, session, subagent, turn and
+revision. Retrying an accepted delivery returns its receipt. A fresh
+occurrence of identical text has a new turn identifier. Later revisions
+link the runs containing additional events. Capture reports expose known
+omissions, unmatched calls and malformed records. A report can detect
+only gaps for which the producer exposes evidence.
 
-\textsc{Morph} is designed to be integrated into the tools where AI-assisted
-development actually happens---editors like Cursor and agentic coding tools like
-Claude Code---not run alongside them as a separate process.
+A harness can associate selected runs with the staged Git tree. A local
+journal reserves them for a Git revision until its published mirror
+contains their references. Git and \textsc{Morph} are separate stores, so
+a failure between their updates can require reconciliation.
+Otherwise, the default link associates waiting sessions with a local commit.
+Overlapping tasks in a working tree complicate attribution. The link
+alone cannot show which prompt caused a particular line, whether a user
+edited it later, or whether two writers interfered.
 
-\paragraph{The editor path.}
-In a VS Code-based environment like Cursor, the integration is a VS Code
-extension. VS Code's document model already serializes all writes to open
-files---when a human is typing and an agent is applying a diff simultaneously,
-the editor queues them. There is no raw filesystem collision at the content
-level. \textsc{Morph} hooks into VS Code's document change events, which fire
-on every modification with the diff and a flag indicating whether the change
-came from a user action or a programmatic edit (agents use
-\texttt{workspace.applyEdit()}). The extension reads that flag, tags attribution
-accordingly, and records each change as a trace event. The pipeline DAG builds
-incrementally as events arrive. A commit is just: snapshot the current tree,
-hash it, seal the DAG assembled so far.
+\texttt{morph session import} and \texttt{morph eval record} ingest
+existing data. The CLI can also invoke a configured test command and
+parse its output. Re-executing a coding agent requires an external runner.
 
-\paragraph{The filesystem path.}
-When agents write directly to the filesystem---headless Claude Code sessions,
-subprocess invocations, scripts running outside the editor---the document
-model's serialization is gone. Two agents could write to the same file
-simultaneously.
-
-Well-behaved agents already handle this. Claude Code writes a
-file, reads it back, compiles, runs tests, and checks whether the world is in
-the state it expected. If another agent wrote something conflicting in between,
-the compile or test step catches it. The agent does not need to know about the
-concurrent write---it just sees a broken state and responds to that. The
-write-read-verify loop is the conflict detection mechanism.
-
-\textsc{Morph}'s role is not to intercept or serialize filesystem access.
-It is to record what the actor declares when it commits---which pipeline ran,
-what the tree hash is, and what the evaluation results were. If two agents
-collided and left the tree in a broken state, the evaluation scores reflect
-that. The record shows exactly what happened and when.
-
-Agents are responsible for verifying their own writes before committing. That
-is already the convention. \textsc{Morph} records whether they did.
-
-
-
+\begin{samepage}
 \subsection{CLI Design}
-
-The CLI mirrors Git where possible:
-
-\smallskip
+The following commands connect prompt history, execution and evaluation.
+\nopagebreak
 \begin{center}
 \begin{tabular}{@{}ll@{}}
 \texttt{morph init} & Initialize repository \\
 \texttt{morph clone <url>} & Initialize from a remote \\
+\texttt{morph prompt write -} & Store an ordered list of named prompts \\
+\texttt{morph prompt log} & Inspect prompt history \\
+\texttt{morph prompt diff HEAD$\sim$1} & Compare instructions with the first parent \\
+\texttt{morph session record --messages -} & Read a conversation from standard input \\
 \texttt{morph add .} & Stage working-space changes \\
 \texttt{morph commit -m "msg"} & Commit with eval contract \\
-\texttt{morph merge <branch>} & Merge with score recording \\
+\texttt{morph merge <branch>} & Reconcile source and preserve evidence \\
+\texttt{morph comparison HEAD} & Inspect saved targets and observed scores \\
 \texttt{morph session import <file>} & Ingest execution receipt \\
 \texttt{morph eval run -- <cmd>} & Run tests, parse, and record evidence \\
 \texttt{morph eval record <file>} & Ingest evaluation results \\
@@ -768,24 +685,16 @@ The CLI mirrors Git where possible:
 \texttt{morph sync [branch]} & Fetch + pull against the configured upstream \\
 \end{tabular}
 \end{center}
+\end{samepage}
 
 \paragraph{Auto-attached evidence.}
-\textsc{Morph} optimizes for the common eval-driven workflow---run tests, then
-commit---by leaving a small \texttt{LAST\_RUN.json} breadcrumb under
-\texttt{.morph/} whenever \texttt{morph eval run} or
-\texttt{morph eval from-output --record} persists a metric-bearing run. The
-breadcrumb stores the run hash, HEAD at record time, and a fingerprint of the
-staging index. A subsequent \texttt{morph commit -m "msg"} (with neither
-\texttt{--from-run} nor \texttt{--metrics} supplied) reads the breadcrumb,
-verifies that HEAD and the index still match, and---if so---auto-attaches the
-run's metrics to the commit's eval contract and the run hash to its
-\texttt{evidence\_refs}. A stale breadcrumb (HEAD or index changed since
-recording) is ignored with a stderr nudge so the user can see why their
-evidence was not attached. The breadcrumb is cleared after a successful commit
-so the same run is never silently re-attached, and \texttt{--no-auto-run}
-disables the pickup entirely for audited metrics-less commits. The merge gate
-is unaffected: it only sees the resolved \texttt{Run} the breadcrumb pointed
-at, identical to what \texttt{--from-run <hash>} would have produced.
+The CLI can invoke a configured test command or use a recently recorded
+test run. Automatic reuse checks both heads, both staging states and
+Git-visible working changes. A failed or interrupted command leaves a run
+for inspection. The checks alone cannot prove which files the test process
+saw. A harness can disable automatic selection with
+\texttt{--no-auto-run} and specify \texttt{--from-run} explicitly.
+The harness remains responsible for testing the tree it publishes.
 
 \paragraph{Auto-detected acceptance cases.}
 \textsc{Morph} also auto-fills \texttt{introduces\_cases} annotations. When
@@ -801,28 +710,21 @@ annotation feeds merge planning's case provenance summary unchanged.
 \section{Axioms}
 \label{sec:axioms}
 
-\textsc{Morph} rests on a small set of axioms. These are not philosophical
-claims. They are the design constraints the rest of the system depends on.
-Violate any of them in an implementation and something breaks.
+These conditions describe the model. A partially observed execution can
+lack the evidence needed to apply some of them.
 
 \begin{axiom}[Content-Addressed, Immutable Objects]
-Every object is identified by a cryptographic hash of its contents, the same
-way Git works. If the hash matches, the content is what you think it is.
-History cannot be tampered with.
+The identity of a stored object is its content hash. A change to the
+canonical content requires a new object.
 \end{axiom}
 
 \begin{axiom}[Evidence Does Not Rewrite History]
-Runs and evaluation results never mutate prior commits. New evidence produces
-new objects; old commits stay exactly as they were. You can always go back and
-see what a commit recorded at the time it was made.
+Runs and evaluations can add evidence without mutating prior commits.
 \end{axiom}
 
 \begin{axiom}[Pipeline Steps Compose Cleanly]
-There is a well-defined way to chain pipeline steps sequentially and run them
-in parallel---analogous to \texttt{Promise.then()} for chaining and
-\texttt{Promise.all()} for concurrency---such that the results stay consistent
-when you refactor or restructure. You can reorganize a pipeline without
-changing what it does, and there is a meaningful no-op step.
+Sequential composition is associative with an identity. Independent
+parallel composition declares its effect combination and join.
 \end{axiom}
 
 \begin{axiom}[Evaluation Suites are Explicit Contracts]
@@ -832,57 +734,36 @@ scores. All of it is versioned and hashed like everything else.
 \end{axiom}
 
 \begin{axiom}[Scores are Partially Ordered]
-A scorecard is one number per metric. One scorecard dominates another only if
-it wins on every metric simultaneously. If pipeline A is more accurate but
-slower than pipeline B, they are incomparable---neither dominates. You only
-get a clean winner when one pipeline is at least as good on everything.
+A complete scorecard has one value per metric. Dominance allows a tie
+on any or all coordinates. A gain in accuracy and a loss in speed make
+the records incomparable when both metrics are required.
 \end{axiom}
 
-\begin{axiom}[Merge Records Scores From Both Parents]
-A merge commit records what both parents achieved and what the merged pipeline
-achieved. This is the record that lets anyone verify, for any merge in history,
-whether the shared assumption held.
+\begin{axiom}[Measured merges]
+A claim about the result of a merge requires the parent measurements
+and a comparable measurement of the candidate.
 \end{axiom}
 
 \begin{axiom}[Environment is Part of the Record]
-Every run records the environment that produced its scores---model version,
-sampling settings, toolchain. Without this, scores from different environments
-are not comparable. A pipeline running against \texttt{gpt-4o} and the same
-pipeline running against a fine-tuned local model are different things, even
-if the code is identical.
+A comparison must identify the relevant model version, settings and
+toolchain. Missing fields can make comparability unverifiable.
 \end{axiom}
 
 \begin{axiom}[Reproducibility Means Re-Running the Checks]
-You cannot get byte-identical outputs from an LLM pipeline. Reproducibility
-means something weaker: re-running the same evaluation suite in the same
-declared environment produces aggregate scores consistent with the recorded
-value, within the expected variance of the aggregation method chosen.
+A reproducibility claim specifies the starting conditions, evaluation
+protocol and tolerances for repeated measurements. Equality of prompt
+hashes alone makes no prediction about the resulting files.
 \end{axiom}
 
 % ============================================================
 \section{Discussion}
 \label{sec:discussion}
 
-\paragraph{This is what CI is already trying to do.}
-CI pipelines already run tests on proposed changes. GitHub Actions blocks a
-merge if tests fail. Braintrust blocks a deploy if eval scores drop. These
-tools share the same underlying assumption \textsc{Morph} is built on: that
-you are trying to get better. The difference is that \textsc{Morph} records
-the contract, the evidence, and the outcome as permanent versioned objects,
-not ephemeral pipeline logs. Failed CI runs evaporate; \textsc{Morph} runs
-persist as evidence you can audit months later. Any enforcement sits on top.
-\textsc{Morph} just makes sure the record is always there.
-
-\paragraph{Agent accountability, finally.}
-When Claude Code applies a patch today, there is no clean record of which
-model generated it, what prompt produced it, what it cost, or whether it
-passed any checks. Something breaks in production. You go digging through
-session logs hoping something was captured.
-
-\textsc{Morph} changes that. Every committed patch has a Run attached: the
-agent identity, the model version, the full execution trace, and the scores.
-That chain---from agent action to recorded outcome---does not currently exist
-anywhere in agent-driven development.
+\paragraph{Reviewing an agent's work.}
+For the upload example, a reviewer can inspect the correction, check
+whether the agent exercised the acknowledgment path and compare that
+evidence with the final patch. A passing suite that never exercises
+the path leaves the question unanswered.
 
 \paragraph{The stats are minimal in v0.}
 The current implementation uses mean aggregation, worst-case scores, percentile
@@ -893,12 +774,12 @@ The interface is clean: swapping in a better scoring method does not require
 changing the commit format or the merge procedure.
 
 \paragraph{Built to distribute.}
-Because all objects are content-addressed and permanent, distributed settings
+Because objects are content-addressed, distributed settings
 are just Git's push/pull model applied to a richer object store. The v0
 implementation already exposes that model: \texttt{morph clone},
 \texttt{morph push}, \texttt{morph fetch}, \texttt{morph pull}, and
-\texttt{morph sync} move the full object graph---commits, pipelines,
-evaluation suites, runs, traces, and annotations---over an SSH-based
+\texttt{morph sync} move reachable commits, pipelines,
+evaluation suites, runs and traces over an SSH-based
 transport, with optional server-side push gates that refuse a ref update
 when the candidate commit fails the receiving repo's behavioral policy.
 What remains future work is federated verification across mutually
@@ -906,118 +787,65 @@ distrustful hosts: signed commits, third-party run attestations, and
 cross-repo replay of evaluation suites without re-trusting the producer.
 
 \paragraph{On Git compatibility.}
-An implementation of \textsc{Morph} can use Git's object store directly.
-The content-addressed Merkle DAG that Git uses is the right substrate for
-\textsc{Morph}'s objects too---blobs, trees, and commits map cleanly, and
-the new object types (pipelines, eval suites, runs, traces) are just additional
-objects in the same store. \textsc{Morph} and Git can share a repository:
-Git tracks source files, \textsc{Morph} tracks pipelines and score history,
-same underlying object store. Adoption is incremental. Leave the pipeline and
-evaluation suite fields empty in a \textsc{Morph} commit and it degenerates
-into a standard tree-hash commit.
+The implementation uses separate stores. A local Git commit can have a
+\textsc{Morph} mirror with prompt evidence and no evaluation claim. Sending
+the Git commit does not transfer that evidence. Publishing the corresponding
+\textsc{Morph} branch can share full prompts and tool outputs with other
+readers of the remote.
 
-\paragraph{Scores are statistics, not facts.}
-Every score is an aggregate over runs that vary---a mean, a confidence bound,
-a percentile. An observed improvement of 0.02 accuracy might be real or it
-might be noise, depending on sample count and pipeline variance. \textsc{Morph}
-records the aggregate and the method that produced it. Teams that need
-stronger guarantees should use lower confidence bounds or equivalence tests
-rather than raw means; the record makes the choice visible either way.
+\paragraph{Sampling uncertainty.}
+A reported score can be a single measurement or an aggregate. A difference
+of 0.02 in accuracy needs a sample count, an account of dependence and an
+uncertainty estimate before it can support a statistical claim. The order
+on recorded scores by itself supplies none of these.
 
 \paragraph{The credit assignment problem.}
-When multiple actors contribute to a single pipeline, \textsc{Morph} can tell
-you who touched which nodes, but it cannot automatically tell you which actor
-caused a score change. The scores are a property of the composed pipeline, not
-individual contributions. Agent A's retrieval step shapes what agent B can
-generate; agent B's output shapes what agent C verifies. These contributions
-are entangled, not independent.
-
-The standard approach---Shapley-value decomposition---requires running the
-pipeline counterfactually with each actor's contribution removed. For LLM
-pipelines, that is ill-defined: removing agent A's retrieval does not produce
-a meaningful baseline because agent B's generation was conditioned on that
-retrieval. You cannot swap out one actor and expect the rest of the pipeline
-to behave as if it had not happened. For actors on separate branches this is
-not a limitation---each branch has its own scores. For tightly coupled
-cooperative work, the evaluation suite has to test the composed result as a
-whole, and credit decomposition remains an open research problem.
+Suppose actor A retrieves context, B writes code and C verifies the
+result. A node label can identify the actor responsible for an action.
+A score measures the composed result. How much of that score should be
+attributed to A? A counterfactual analysis would have to specify what
+B receives when A is absent and how to evaluate the remaining actors
+together. A recorded trace alone supplies no such baseline.
 
 \paragraph{Known limitations.}
 Three open problems worth naming.
 
-First, \textsc{Morph} assumes evaluation suites are honest---that the metrics
-actually measure what you think they measure. A bad eval produces meaningless
-scores. Garbage in, garbage out; \textsc{Morph} makes it auditable garbage,
-but it is still garbage.
+First, an evaluation may measure the wrong behavior. A reader should
+check the suite and fixtures behind a claim.
 
-Second, structural merge of pipeline DAGs (step 1 of the merge procedure)
-has a working implementation but no formal correctness theory.
-\textsc{Morph} v0 reconciles pipelines per-node by stable id (not by
-hash): nodes present on both sides with identical bodies merge cleanly,
-side-only nodes are unioned, and conflicting bodies are surfaced as
-\textit{add/add}, \textit{modify/modify}, or \textit{modify/delete}
-conflicts that drop into a \texttt{morph merge} state machine for
-explicit resolution. Trees merge per-path with a text leaf and the same
-conflict shape; eval suites auto-union when metric definitions agree and
-surface a structural conflict otherwise. That covers the practical cases.
-What is still open is a correctness statement for graph-level merge:
-when two branches modify the same prompt node in different directions,
-\textsc{Morph} can record a deterministic resolution but cannot yet
-\emph{prove} the merged pipeline is the right one. Three-way text merge
-has decades of theory behind it; pipeline-graph merge does not.
+Second, two branches can preserve both executions and merge their named
+instructions cleanly while still contradicting each other in meaning.
+Checking that the result implements both requests requires further review
+or evaluation.
 
 Third, a recorded score difference may be real improvement or sampling noise.
-The formalism treats $\text{cert}_T$ as the declared aggregate and leaves
+The formalism treats $v_T(r)$ as the declared aggregate and leaves
 significance to the evaluation suite designer. A future version could expose
 a significance threshold as a first-class field in the suite, making the
 required confidence level part of the versioned contract rather than buried
 in the aggregation method.
 
 \paragraph{Distribution shift.}
-Evaluation suites are pinned by hash, which is the right design for
-auditability. But the world changes: retrieval corpora age, model providers
-update APIs silently, user query distributions drift. A high score recorded
-six months ago against a pinned suite may say nothing about current
-performance. \textsc{Morph} does not solve this---no version control system
-can. What it does is make the evaluation suite explicit and versioned, so
-when a team updates their suite to reflect a shifted distribution, the change
-is visible in the history with full attribution. The gap between a pinned
-historical eval and a current one is a deliberate design choice that teams
-can see, not a silent assumption they cannot.
+A suite hash identifies an evaluation definition. The retrieval corpus,
+model service and workload can all change independently. A high score on
+a pinned suite six months ago may say little about current performance.
+To evaluate a new workload, record its fixture versions and repeat the
+comparison on common inputs.
 
 \paragraph{Metric retirement and policy.}
-Metric retirement is a necessary escape valve but also a potential hole.
-Nothing in the formal model prevents an actor from retiring every metric.
-That is intentional. \textsc{Morph}'s job is not to block things---it is to
-record everything. Every retirement is a \texttt{review} node in the history:
-who made the call, in what environment, and why. Organizations that want to
-restrict who can retire which metrics can build that on top, the same way
-code review policies sit on top of Git without being part of Git.
+If all metrics are retired there is no measured constraint left.
+Organizations can require a separate approval for such a change.
 
 % ============================================================
 \section{Conclusion}
 \label{sec:conclusion}
 
-\textsc{Morph} is built on a simple assumption: that teams using it are trying
-to improve. Each commit should leave the pipeline at least as capable as before.
-Each merge should produce something better than either parent. That is not a
-constraint \textsc{Morph} enforces---it is the model actors buy into when they
-use it, the same way Git assumes you are trying to write good code.
-
-Within that model, \textsc{Morph}'s job is to record everything. It extends
-Git's content-addressed Merkle DAG to capture what actors actually do: the
-pipelines they run, the evaluation suites they run them against, and the scores
-that come back. Every merge records what both parents achieved and what the
-merged pipeline achieved. The Actor abstraction puts humans, agents, and
-human-agent pairs on equal footing---same DVCS model, same commit mechanics,
-same merge record. In a Cursor session, the pipeline DAG builds incrementally
-from every change event. A commit is just a named snapshot of that stream.
-
-When the software you are building makes LLM calls, retrieves context, and
-runs tools---and the same code produces different outputs depending on which
-model is running---``what changed'' is not just bytes. It is who did what,
-under what conditions, and what the pipeline produced. \textsc{Morph} records
-all of it.
+An instruction can outlive the patch that first implemented it.
+\textsc{Morph} lets a reviewer follow a commit back to that instruction
+and to the observed execution. The distinction between source, run and
+artifact lets us ask three separate questions. Did the request change?
+Did the agent act differently? Did the result meet the contract? Each
+requires its own evidence.
 
 \bibliographystyle{plainnat}
 

@@ -8,8 +8,8 @@
 //!   structural merge) or writes `.morph/MERGE_*` breadcrumbs and marks
 //!   unmerged entries in the index.
 //! - [`continue_merge`] — resumes after the user has resolved any
-//!   textual / pipeline-node conflicts. Re-checks the gates, runs
-//!   dominance, and creates the merge commit.
+//!   textual / pipeline-node conflicts. Records the reviewed targets and
+//!   checks the actual measured result when supplied.
 //! - [`abort_merge`] — undoes an in-progress merge: restores the working
 //!   tree to `ORIG_HEAD` and clears merge state.
 //!
@@ -21,16 +21,18 @@
 use std::path::Path;
 
 use crate::hash::Hash;
+use crate::measurement::{Comparison, Evidence, Source, Spec, Values};
 use crate::pipemerge::NodeConflict;
 use crate::store::{MorphError, Store};
 use crate::time::now_rfc3339_utc;
-use std::collections::BTreeMap;
 
 /// Options to [`start_merge`].
 pub struct StartMergeOpts<'a> {
     /// Branch to merge into HEAD. Accepts either `"feature"` or
     /// `"heads/feature"` form (mirrors [`crate::merge::prepare_merge`]).
     pub other_branch: &'a str,
+    /// Explicit pipeline chosen after resolving competing prompt edits.
+    pub pipeline: Option<Hash>,
     /// Refuse to start when the working tree is dirty. Mirrors `git
     /// merge`'s default behavior. Default: `true`.
     pub require_clean_workdir: bool,
@@ -51,6 +53,7 @@ impl<'a> StartMergeOpts<'a> {
         Self {
             other_branch,
             require_clean_workdir: true,
+            pipeline: None,
             retired_metrics: &[],
             retire_reason: None,
         }
@@ -138,7 +141,26 @@ pub fn start_merge(
         }
     }
 
-    let outcome = crate::objmerge::merge_commits(store, &head, &other, None)?;
+    let mut outcome =
+        crate::objmerge::merge_commits(store, &head, &other, Some(opts.retired_metrics))?;
+    if let Some(hash) = opts.pipeline {
+        let crate::objects::MorphObject::Pipeline(pipeline) = store.get(&hash)? else {
+            return Err(MorphError::Other(
+                "--pipeline must identify a pipeline".into(),
+            ));
+        };
+        outcome.union_pipeline = Some(pipeline);
+        outcome.pipeline_node_conflicts.clear();
+        outcome.conflicts.retain(|conflict| {
+            !matches!(
+                conflict,
+                crate::objmerge::ObjConflict::Structural {
+                    kind: crate::objmerge::StructuralKind::PipelineDivergent,
+                    ..
+                }
+            )
+        });
+    }
 
     // SuiteIncompatible / non-recoverable structural conflicts cannot
     // be resolved interactively (the user must amend the suite on one
@@ -146,6 +168,11 @@ pub fn start_merge(
     // any state on disk.
     for c in &outcome.conflicts {
         if let crate::objmerge::ObjConflict::Structural { kind, message } = c {
+            if matches!(kind, crate::objmerge::StructuralKind::PipelineDivergent)
+                && outcome.pipeline_node_conflicts.is_empty()
+            {
+                return Err(MorphError::Other(message.clone()));
+            }
             if matches!(kind, crate::objmerge::StructuralKind::SuiteIncompatible) {
                 return Err(MorphError::Serialization(format!(
                     "suite-incompatible: {} — amend the eval suite on one branch and retry",
@@ -154,6 +181,25 @@ pub fn start_merge(
             }
         }
     }
+
+    let comparison = if matches!(outcome.trivial, crate::objmerge::TrivialOutcome::Diverged) {
+        let policy = crate::policy::read_policy(&repo_root.join(".morph"))?;
+        let comp = Comparison::parents(store, head, other, outcome.base)?.plan(
+            outcome
+                .union_suite
+                .as_ref()
+                .unwrap_or(&crate::objects::EvalSuite {
+                    cases: vec![],
+                    metrics: vec![],
+                }),
+            &policy.directions,
+            opts.retired_metrics,
+        );
+        comp.check_comparable()?;
+        Some(comp)
+    } else {
+        None
+    };
 
     // Apply the engine's planned working-tree operations: clean
     // disjoint changes from `other` show up under the head worktree,
@@ -201,9 +247,9 @@ pub fn start_merge(
     // outcomes (AlreadyMerged / AlreadyAhead / FastForward) write
     // nothing — the CLI handles those without going through
     // continue_merge.
-    let write_state = matches!(outcome.trivial, crate::objmerge::TrivialOutcome::Diverged);
-    if write_state {
+    if let Some(comp) = comparison {
         let morph_dir = repo_root.join(".morph");
+        crate::merge_state::write_comparison(&morph_dir, &comp)?;
         crate::merge_state::write_merge_head(&morph_dir, &other)?;
         crate::merge_state::write_orig_head(&morph_dir, &head)?;
         crate::merge_state::write_merge_msg(
@@ -215,7 +261,19 @@ pub fn start_merge(
         // the staging index so `continue_merge` can build the merge
         // commit's tree from `index.entries`. Mirrors git's "the index
         // becomes the merged tree" model.
-        if let Some(union_tree_hash) = outcome.union_tree {
+        // Identical trees need no three-way edit, but still belong to the
+        // merge. An empty staging index would silently drop their contents.
+        let tree = match outcome.union_tree {
+            Some(h) => Some(h),
+            None => match (store.get(&head)?, store.get(&other)?) {
+                (
+                    crate::objects::MorphObject::Commit(a),
+                    crate::objects::MorphObject::Commit(b),
+                ) if a.tree == b.tree => a.tree.as_deref().map(Hash::from_hex).transpose()?,
+                _ => None,
+            },
+        };
+        if let Some(union_tree_hash) = tree {
             let flat = crate::tree::flatten_tree(store, &union_tree_hash)?;
             let mut idx = crate::index::read_index(&morph_dir)?;
             idx.entries.clear();
@@ -260,17 +318,8 @@ pub fn start_merge(
             crate::merge_state::write_merge_pipeline(&morph_dir, &p)?;
         }
 
-        // Persist the unioned suite (if any) so `--continue` can attach
-        // it to the merge commit's EvalContract without re-running
-        // reconcile_suites. When the user requested metric retirement
-        // we drop those metrics from the persisted suite here, so the
-        // merge commit's EvalContract.suite already reflects the user's
-        // intent and the dominance check in `continue_merge` skips
-        // retired metrics by construction.
-        if let Some(mut s) = outcome.union_suite.clone() {
-            if !opts.retired_metrics.is_empty() {
-                s = crate::metrics::retire_metrics(&s, opts.retired_metrics)?;
-            }
+        // Reconciliation removed retired metrics before checking the union.
+        if let Some(s) = outcome.union_suite.clone() {
             let suite_hash = store.put(&crate::objects::MorphObject::EvalSuite(s))?;
             crate::merge_state::write_merge_suite(&morph_dir, &suite_hash)?;
         }
@@ -532,23 +581,24 @@ pub fn resolve_node(
 
 /// Finalize a merge previously kicked off by [`start_merge`]. Reads
 /// `.morph/MERGE_HEAD`, `MERGE_MSG`, `MERGE_PIPELINE` (if present),
-/// and `MERGE_SUITE` (if present); builds the merged tree from the
-/// staging index; runs dominance against both parents (unless the
-/// repo's `merge_policy = "none"`); creates the merge commit;
-/// advances the active branch ref; and clears merge state.
-///
-/// Errors (without making partial commits) when:
-///
-/// - no merge is in progress (no `MERGE_HEAD`),
-/// - the staging index has unmerged entries,
-/// - the merged metrics fail dominance against either parent.
+/// and `MERGE_SUITE` (if present) and builds the merged tree. Keep the
+/// pinned targets separate from observations until the result is tested.
 pub fn continue_merge(
     store: &dyn Store,
     repo_root: &Path,
     opts: ContinueMergeOpts,
 ) -> Result<ContinueMergeOutcome, MorphError> {
-    use crate::objects::{Commit, EvalContract, MorphObject};
+    continue_merge_measured(store, repo_root, opts, Values::new(), None)
+}
 
+pub fn continue_merge_measured(
+    store: &dyn Store,
+    repo_root: &Path,
+    opts: ContinueMergeOpts,
+    metrics: Values,
+    spec: Option<&Spec>,
+) -> Result<ContinueMergeOutcome, MorphError> {
+    use crate::objects::{Commit, EvalContract, MorphObject};
     let morph_dir = repo_root.join(".morph");
 
     let other = crate::merge_state::read_merge_head(&morph_dir)?
@@ -599,66 +649,27 @@ pub fn continue_merge(
         }
     };
 
-    // Synthesize merged observed metrics: take the better (per-direction)
-    // value from each parent so the merge commit dominates both by
-    // construction. The user can re-run their pipeline post-merge to
-    // record real evidence.
-    //
-    // PR 1: `effective_metrics` is the parent reading layer, so a
-    // late certification on either tip contributes to the merge
-    // commit's seeded metrics. The result still gets re-checked
-    // against the dominance bar below.
-    let mut merged_metrics: BTreeMap<String, f64> = BTreeMap::new();
-    let directions: BTreeMap<String, String> = union_suite
-        .metrics
-        .iter()
-        .map(|m| (m.name.clone(), m.direction.clone()))
-        .collect();
-    let head_obs = crate::policy::effective_metrics_for_commit(store, &head, &head_commit)?;
-    let other_obs = crate::policy::effective_metrics_for_commit(store, &other, &other_commit)?;
-    for k in head_obs.keys().chain(other_obs.keys()) {
-        if merged_metrics.contains_key(k) {
-            continue;
+    let retirement = crate::merge_state::read_merge_retirement(&morph_dir)?;
+    let comparison = match crate::merge_state::read_comparison(&morph_dir)? {
+        Some(comp) if comp.head.tip == head && comp.other.tip == other => comp,
+        Some(_) => {
+            return Err(MorphError::Other(
+                "Merge parents moved. Abort and restart the merge".into(),
+            ))
         }
-        let h = head_obs.get(k).copied();
-        let o = other_obs.get(k).copied();
-        let dir = directions
-            .get(k)
-            .map(|s: &String| s.as_str())
-            .unwrap_or("maximize");
-        let v = match (h, o) {
-            (Some(a), Some(b)) => {
-                if dir == "minimize" {
-                    a.min(b)
-                } else {
-                    a.max(b)
-                }
-            }
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => continue,
-        };
-        merged_metrics.insert(k.clone(), v);
-    }
-
-    // Final dominance gate. `RepoPolicy.merge_policy = "none"` opts
-    // out — useful during rapid prototyping when behavioral evidence
-    // hasn't caught up to the structural change. Any other value
-    // (including the default) requires both parents to be dominated.
-    let policy = crate::policy::read_policy(&morph_dir).unwrap_or_default();
-    if policy.merge_policy != "none" {
-        if !crate::metrics::check_dominance_with_suite(&merged_metrics, &head_obs, &union_suite) {
-            return Err(MorphError::Serialization(
-                "merge rejected: merged metrics do not dominate current branch".into(),
-            ));
+        None => {
+            // A merge started by an older version has no comparison file.
+            let base = crate::objmerge::merge_base(store, &head, &other)?;
+            Comparison::parents(store, head, other, base)?.plan(
+                &union_suite,
+                &crate::policy::read_policy(&morph_dir)?.directions,
+                retirement
+                    .as_ref()
+                    .map(|r| r.metrics.as_slice())
+                    .unwrap_or_default(),
+            )
         }
-        if !crate::metrics::check_dominance_with_suite(&merged_metrics, &other_obs, &union_suite) {
-            return Err(MorphError::Serialization(
-                "merge rejected: merged metrics do not dominate merging-in branch".into(),
-            ));
-        }
-    }
-
+    };
     let message = match opts.message {
         Some(m) => m,
         None => crate::merge_state::read_merge_msg(&morph_dir)?.unwrap_or_else(|| "Merge".into()),
@@ -681,7 +692,23 @@ pub fn continue_merge(
     // inject the attributed `review` node into the merged pipeline
     // before constructing the commit so the stateful path produces the
     // same audit trail a single-shot `morph merge --retire` would.
-    let pipeline_hash = match crate::merge_state::read_merge_retirement(&morph_dir)? {
+    let comparison = comparison.attribute(
+        &author,
+        retirement.as_ref().and_then(|r| r.reason.as_deref()),
+    );
+    let mut source = Source::new("inline");
+    source.suite = Some(suite_hash.to_string());
+    let evidence =
+        Evidence::record(&metrics, spec, Some(&union_suite), source)?.against(Some(&comparison));
+    evidence.check_comparable()?;
+    if !metrics.is_empty() && crate::policy::read_policy(&morph_dir)?.merge_policy != "none" {
+        if let Some(comp) = &evidence.comparison {
+            if !comp.issues.is_empty() {
+                return Err(MorphError::Other(comp.issues.join("\n")));
+            }
+        }
+    }
+    let pipeline_hash = match retirement {
         Some(r) if !r.metrics.is_empty() => crate::merge::ensure_review_node_for_retirement(
             store,
             &pipeline_hash,
@@ -702,8 +729,9 @@ pub fn continue_merge(
         author,
         contributors,
         eval_contract: EvalContract {
+            evidence: Some(Box::new(evidence)),
             suite: suite_hash.to_string(),
-            observed_metrics: merged_metrics,
+            observed_metrics: metrics,
         },
         env_constraints: None,
         evidence_refs,
@@ -1237,6 +1265,7 @@ mod tests {
                 author: "test".to_string(),
                 contributors: None,
                 eval_contract: EvalContract {
+                    evidence: None,
                     suite: suite.clone(),
                     observed_metrics: BTreeMap::new(),
                 },
@@ -1699,6 +1728,7 @@ mod tests {
         let opts = StartMergeOpts {
             other_branch: "feature",
             require_clean_workdir: false,
+            pipeline: None,
             retired_metrics: &[],
             retire_reason: None,
         };
@@ -1748,6 +1778,7 @@ mod tests {
                 author: "test".to_string(),
                 contributors: None,
                 eval_contract: EvalContract {
+                    evidence: None,
                     suite: suite.to_string(),
                     observed_metrics: BTreeMap::new(),
                 },
@@ -2082,69 +2113,38 @@ mod tests {
     }
 
     #[test]
-    fn continue_merge_runs_dominance_check_against_both_parents() {
-        // Cycle 19: hand-construct two parent commits whose observed
-        // metrics, when merged, would NOT dominate one parent. The
-        // synthesized merged_metrics in continue_merge must be picked
-        // such that this fails — but our synthesizer takes
-        // `max(head, other)` per metric, which always dominates both
-        // for "maximize" metrics. So to test the gate, we use
-        // direction "minimize" and observed values such that head's
-        // value is lower (better) than other's, but our synthesis
-        // would pick min — which dominates. So instead we test the
-        // POSITIVE side: a merge where dominance trivially passes.
-        //
-        // Then we directly construct a scenario where MERGE_SUITE has
-        // a metric not in head_obs / other_obs, and thus the merged
-        // map is missing it ⇒ check_dominance_with_suite returns false
-        // when the parent has the metric. Easier: give head a metric
-        // value HIGHER than what merging-of-empty produces.
-        //
-        // Concretely: head observed { "acc": 0.9 }, other observed { }.
-        // Synthesized merged_metrics = { "acc": 0.9 } (from head).
-        // Now mutate the head commit BEFORE continue_merge to have
-        // observed { "acc": 0.95 } via the store — too involved.
-        //
-        // Simpler: stub behavior by writing a hand-crafted MERGE_SUITE
-        // with a metric direction "maximize" and a threshold the
-        // merged value can't satisfy. But the threshold is for the
-        // gate, not dominance.
-        //
-        // The cleanest assertion is: dominance gate IS exercised. We
-        // verify by checking the gate code path through a controlled
-        // scenario where head's metric is HIGHER than other's, so the
-        // synthesizer picks head's, and dominance passes against both.
-        // Validate that continue_merge does not error.
+    fn structural_merge_never_copies_targets_to_observations() {
         let (dir, store) = setup_repo();
-        let (_b, _m, _f) = divergent_branches_clean(store.as_ref(), dir.path());
-
-        let _ = start_merge(store.as_ref(), dir.path(), StartMergeOpts::new("feature")).unwrap();
-
-        let cont =
+        let (_, a, b) = divergent_branches_clean(store.as_ref(), dir.path());
+        start_merge(store.as_ref(), dir.path(), StartMergeOpts::new("feature")).unwrap();
+        let morph_dir = dir.path().join(".morph");
+        let planned = crate::merge_state::read_comparison(&morph_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!((planned.head.tip, planned.other.tip), (a, b));
+        assert_eq!(planned.targets["acc"], 0.9);
+        crate::policy::certify_commit(
+            store.as_ref(),
+            &morph_dir,
+            &a,
+            &BTreeMap::from([("acc".to_owned(), 1.0)]),
+            None,
+            None,
+        )
+        .unwrap();
+        let result =
             continue_merge(store.as_ref(), dir.path(), ContinueMergeOpts::default()).unwrap();
-
-        let commit = match store.get(&cont.merge_commit).unwrap() {
-            crate::objects::MorphObject::Commit(c) => c,
-            _ => unreachable!(),
+        let crate::objects::MorphObject::Commit(c) = store.get(&result.merge_commit).unwrap()
+        else {
+            panic!()
         };
-        // The merge commit's observed_metrics dominate both parents
-        // (vacuously here — no metrics — but the codepath ran).
-        let suite_hash = Hash::from_hex(&commit.eval_contract.suite).unwrap();
-        let suite = match store.get(&suite_hash).unwrap() {
-            crate::objects::MorphObject::EvalSuite(s) => s,
-            _ => unreachable!(),
-        };
-        let _ = suite;
-        let head_obs = BTreeMap::<String, f64>::new();
-        let other_obs = BTreeMap::<String, f64>::new();
-        assert!(crate::metrics::check_dominance(
-            &commit.eval_contract.observed_metrics,
-            &head_obs
-        ));
-        assert!(crate::metrics::check_dominance(
-            &commit.eval_contract.observed_metrics,
-            &other_obs
-        ));
+        assert!(c.eval_contract.observed_metrics.is_empty());
+        let evidence = c.eval_contract.evidence.unwrap();
+        assert!(evidence.scores.is_empty());
+        assert_eq!(evidence.comparison, Some(planned));
+        assert!(crate::merge_state::read_comparison(&morph_dir)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

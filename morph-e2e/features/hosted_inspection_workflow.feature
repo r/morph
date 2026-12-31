@@ -14,7 +14,7 @@ Feature: Hosted inspection workflow
     When I create a JSON file "metrics.json" with metrics "acc=0.95,f1=0.88"
     When I run "morph certify --metrics-file metrics.json --runner ci-bot"
     Then the last command succeeded
-    When I start the morph server on port "19871"
+    When I start the morph server on a free loopback port
     And I query the server at "/api/repos/default/commits/<commit_hash>"
     Then the JSON response field "behavioral_status.certified" equals "true"
     And the JSON response field "behavioral_status.certification.runner" equals "ci-bot"
@@ -43,7 +43,7 @@ Feature: Hosted inspection workflow
     When I run "morph merge feature -m merged --pipeline <prog_hash> --metrics {\"acc\":0.9}"
     Then the last command succeeded
     When I capture the last output as "merge_hash"
-    When I start the morph server on port "19872"
+    When I start the morph server on a free loopback port
     And I query the server at "/api/repos/default/commits/<merge_hash>"
     Then the JSON response field "behavioral_status.is_merge" equals "true"
     And the JSON response field "behavioral_status.merge_status.dominates_a" is present
@@ -63,7 +63,7 @@ Feature: Hosted inspection workflow
     When I capture the last output as "pipeline_hash"
     When I run "morph commit -m snap"
     Then the last command succeeded
-    When I start the morph server on port "19873"
+    When I start the morph server on a free loopback port
     And I query the server at "/api/repos/default/runs/<run_hash>"
     Then the JSON response field "agent.id" is present
     And the JSON response field "trace" is present
@@ -75,7 +75,7 @@ Feature: Hosted inspection workflow
 
   Scenario: Invalid repo or missing object returns clear service error
     Given a morph repo
-    When I start the morph server on port "19874"
+    When I start the morph server on a free loopback port
     And I query the server at "/api/repos/default/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     Then the JSON response code is "404"
     And the JSON response field "code" equals "not_found"

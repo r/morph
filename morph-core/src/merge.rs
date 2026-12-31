@@ -7,6 +7,7 @@
 //! - `DominanceResult` / `DominanceViolation`: per-metric dominance failure explanations
 
 use crate::commit::{current_branch, resolve_head};
+use crate::measurement::{Comparison, Evidence, Source, Spec};
 use crate::objects::{
     ActorRef, AttributionEntry, Commit, EvalContract, EvalSuite, MorphObject, PipelineNode,
 };
@@ -253,6 +254,11 @@ pub struct DominanceResult {
 /// Pre-merge inspection state: both parents, union suite, reference bar.
 #[derive(Clone, Debug)]
 pub struct MergePlan {
+    /// The comparison preview contains no candidate observations.
+    pub comparison: Comparison,
+    pub measurement: Option<Spec>,
+    /// Named source decisions are independent of the metric gate.
+    pub prompts: Option<crate::named::Merge>,
     pub head_hash: Hash,
     pub other_hash: Hash,
     pub head_branch: Option<String>,
@@ -303,18 +309,57 @@ impl MergePlan {
         &self.other_commit
     }
 
-    /// Overlay per-metric directions (the repo policy's `directions`)
-    /// on the ones the union suite declares, and recompute the bar.
+    /// Check policy directions against the definitions on both parent records.
     pub fn with_directions(mut self, overrides: &BTreeMap<String, String>) -> Self {
-        self.directions
-            .extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
-        self.reference_bar = compute_reference_bar(
-            &self.head_metrics,
-            &self.other_metrics,
-            &self.directions,
-            &self.retired_metrics,
-        );
+        self.comparison = self
+            .comparison
+            .plan(&self.union_suite, overrides, &self.retired_metrics);
+        self.reference_bar = self.comparison.targets.clone();
+        self.directions = self.comparison.directions.clone();
         self
+    }
+
+    /// Restore the exact comparison approved before a conflict. A branch
+    /// move invalidates that approval even when the underlying Git SHA is unchanged.
+    pub fn restore_comparison(&mut self, comparison: Comparison) -> Result<(), MorphError> {
+        if self.head_hash != comparison.head.tip || self.other_hash != comparison.other.tip {
+            return Err(MorphError::Other(
+                "Merge parent changed. Abort and start a new merge".into(),
+            ));
+        }
+        self.head_metrics = comparison.head.values();
+        self.other_metrics = comparison.other.values();
+        self.directions = comparison.directions.clone();
+        self.reference_bar = comparison.targets.clone();
+        self.comparison = comparison;
+        Ok(())
+    }
+
+    pub fn evidence(
+        &self,
+        store: &dyn Store,
+        metrics: &BTreeMap<String, f64>,
+        author: &str,
+    ) -> Result<Box<Evidence>, MorphError> {
+        let mut source = Source::new("inline");
+        source.suite = Some(
+            store
+                .hash_object(&MorphObject::EvalSuite(self.union_suite.clone()))?
+                .to_string(),
+        );
+        let comparison = self
+            .comparison
+            .clone()
+            .attribute(author, self.retire_reason.as_deref());
+        let evidence = Evidence::record(
+            metrics,
+            self.measurement.as_ref(),
+            Some(&self.union_suite),
+            source,
+        )?
+        .against(Some(&comparison));
+        evidence.check_comparable()?;
+        Ok(Box::new(evidence))
     }
 
     fn head_label(&self) -> &str {
@@ -368,6 +413,17 @@ impl MergePlan {
         }
     }
 
+    pub fn report(&self, store: &dyn Store) -> Result<serde_json::Value, MorphError> {
+        let prompts = self.prompts.as_ref().map(|m| m.report(store)).transpose()?;
+        Ok(serde_json::json!({
+            "head": self.head_hash, "other": self.other_hash, "prompts": prompts,
+            "head_metrics":self.head_metrics,"other_metrics":self.other_metrics,
+            "reference_bar":self.reference_bar, "directions":self.directions, "comparison":self.comparison,
+            "retired_metrics":self.retired_metrics,"evidence_refs":self.evidence_refs,
+            "head_introduces_cases":self.head_introduces_cases,"other_introduces_cases":self.other_introduces_cases,
+        }))
+    }
+
     /// Format the merge plan as human-readable text for CLI output.
     pub fn format_plan(&self) -> String {
         let mut out = String::new();
@@ -377,6 +433,10 @@ impl MergePlan {
             self.other_branch, head_label
         ));
 
+        if let Some(result) = &self.prompts {
+            out.push_str(&result.description());
+            out.push_str("\n\n");
+        }
         out.push_str(&format!("Current branch ({}):\n", head_label));
         out.push_str(&format!("  commit: {}\n", self.head_hash));
         out.push_str(&format!("  suite: {}\n", self.head_suite_hash));
@@ -409,6 +469,21 @@ impl MergePlan {
         }
         out.push('\n');
 
+        out.push_str(&format!(
+            "Comparison  {}\n",
+            self.comparison.status.as_str()
+        ));
+        for (label, p) in [
+            (head_label, &self.comparison.head),
+            (self.other_branch.as_str(), &self.comparison.other),
+        ] {
+            if let Some(id) = p.measured_at {
+                out.push_str(&format!("  {label} measured at {id}\n"));
+            }
+        }
+        for issue in &self.comparison.issues {
+            out.push_str(&format!("  {issue}\n"));
+        }
         out.push_str("Reference bar:\n");
         if self.reference_bar.is_empty() {
             out.push_str("  (none)\n");
@@ -480,34 +555,6 @@ fn format_metrics_inline(m: &BTreeMap<String, f64>) -> String {
         .join(", ")
 }
 
-/// The bar a merge result must meet: for each metric either parent
-/// has a score for, the better of the two (by direction), minus the
-/// retired ones.
-fn compute_reference_bar(
-    head_metrics: &BTreeMap<String, f64>,
-    other_metrics: &BTreeMap<String, f64>,
-    directions: &BTreeMap<String, String>,
-    retired: &[String],
-) -> BTreeMap<String, f64> {
-    let mut bar: BTreeMap<String, f64> = BTreeMap::new();
-    for (name, &value) in head_metrics.iter().chain(other_metrics) {
-        if retired.contains(name) {
-            continue;
-        }
-        let minimize = directions.get(name).map(String::as_str) == Some(MINIMIZE);
-        bar.entry(name.clone())
-            .and_modify(|best| {
-                *best = if minimize {
-                    best.min(value)
-                } else {
-                    best.max(value)
-                }
-            })
-            .or_insert(value);
-    }
-    bar
-}
-
 /// Prepare a merge plan: resolve both parents, compute union suite, reference bar.
 ///
 /// If `eval_suite_hash` is Some, uses that suite directly (no auto-union).
@@ -544,54 +591,29 @@ pub fn prepare_merge(
         }
     };
 
+    let retired = retired_metrics.unwrap_or_default();
+    let surviving = |id: &str| {
+        crate::commit::load_eval_suite(store, id)
+            .map(|s| crate::metrics::without_retired(s, retired))
+    };
     let union = match eval_suite_hash {
-        Some(h) => crate::commit::load_eval_suite(store, &h.to_string())?,
-        None => {
-            let head_suite =
-                crate::commit::load_eval_suite(store, &head_commit.eval_contract.suite)?;
-            let other_suite =
-                crate::commit::load_eval_suite(store, &other_commit.eval_contract.suite)?;
-            crate::metrics::union_suites(&head_suite, &other_suite)?
-        }
+        Some(h) => surviving(&h.to_string())?,
+        None => crate::metrics::union_suites(
+            &surviving(&head_commit.eval_contract.suite)?,
+            &surviving(&other_commit.eval_contract.suite)?,
+        )?,
     };
 
-    // A retired metric need not be declared by the suite: scores often
-    // exist only as certifications. Drop from the suite the ones it
-    // does declare; the gate skips the rest by name.
-    let retired = retired_metrics.unwrap_or(&[]);
-    let declared: Vec<String> = retired
-        .iter()
-        .filter(|name| union.metrics.iter().any(|m| m.name == **name))
-        .cloned()
-        .collect();
-    let union = if declared.is_empty() {
-        union
-    } else {
-        crate::metrics::retire_metrics(&union, &declared)?
-    };
-    let directions: BTreeMap<String, String> = union
-        .metrics
-        .iter()
-        .map(|m| (m.name.clone(), m.direction.clone()))
-        .collect();
-
-    // PR 1 (unified certification): the dominance bar is computed
-    // against parents' *effective* metrics, not just inline ones.
-    // This means a parent that was certified after-the-fact (the
-    // common case for git-hook-mirrored commits in reference mode,
-    // or a flaky-test re-run in standalone mode) contributes its
-    // certified evidence to the bar — no need to rewrite the parent
-    // commit. The plan also stores the effective values so the
-    // merge commit is self-describing without re-reading annotations.
-    // Each branch's current score: its most recent scored commit. The
-    // incoming branch is judged on its own commits, back to the merge
-    // base.
     let base = crate::objmerge::merge_base(store, &head_hash, &other_hash)?;
-    let head_effective = crate::policy::latest_scored_metrics(store, &head_hash, None)?;
-    let other_effective = crate::policy::latest_scored_metrics(store, &other_hash, base.as_ref())?;
-
-    let reference_bar =
-        compute_reference_bar(&head_effective, &other_effective, &directions, retired);
+    let comparison = Comparison::parents(store, head_hash, other_hash, base)?.plan(
+        &union,
+        &BTreeMap::new(),
+        retired,
+    );
+    let head_effective = comparison.head.values();
+    let other_effective = comparison.other.values();
+    let directions = comparison.directions.clone();
+    let reference_bar = comparison.targets.clone();
 
     let head_branch = current_branch(store)?;
 
@@ -615,6 +637,9 @@ pub fn prepare_merge(
     let other_introduces_cases = collect_introduces_cases(store, &other_hash, base.as_ref())?;
 
     Ok(MergePlan {
+        comparison,
+        measurement: None,
+        prompts: crate::named::between(store, base, &head_commit, &other_commit)?,
         head_hash,
         other_hash,
         head_branch,
@@ -735,6 +760,8 @@ pub fn execute_merge(
     repo_root: Option<&Path>,
     morph_version: Option<&str>,
 ) -> Result<Hash, MorphError> {
+    let author = author.unwrap_or_else(|| "morph".to_string());
+    let evidence = plan.evidence(store, &merged_observed_metrics, &author)?;
     if dominance_required(repo_root) {
         let dominance = plan.check_dominance(&merged_observed_metrics);
         if !dominance.passed {
@@ -753,8 +780,15 @@ pub fn execute_merge(
     let tree_hash = if let Some(root) = repo_root {
         let morph_dir = root.join(".morph");
         let index = crate::index::read_index(&morph_dir)?;
-        let h = crate::tree::build_tree(store, &index.entries)?;
-        crate::index::clear_index(&morph_dir)?;
+        let rules = crate::morphignore::load_ignore_rules(root);
+        let entries = index
+            .entries
+            .into_iter()
+            .filter(|(path, _)| {
+                !crate::morphignore::is_rel_path_ignored(rules.as_ref(), path, false)
+            })
+            .collect();
+        let h = crate::tree::build_tree(store, &entries)?;
         Some(h.to_string())
     } else {
         None
@@ -765,7 +799,6 @@ pub fn execute_merge(
 
     let parents = vec![plan.head_hash.to_string(), plan.other_hash.to_string()];
     let timestamp = now_rfc3339_utc();
-    let author = author.unwrap_or_else(|| "morph".to_string());
     let morph_instance = repo_root.and_then(|r| {
         crate::agent::read_instance_id(&r.join(".morph"))
             .ok()
@@ -793,6 +826,7 @@ pub fn execute_merge(
         author,
         contributors: merged_contributors,
         eval_contract: EvalContract {
+            evidence: Some(evidence),
             suite: suite_hash_str,
             observed_metrics: merged_observed_metrics,
         },
@@ -809,7 +843,9 @@ pub fn execute_merge(
     let branch =
         current_branch(store)?.unwrap_or_else(|| crate::commit::DEFAULT_BRANCH.to_string());
     store.ref_write(&format!("heads/{}", branch), &hash)?;
-
+    if let Some(root) = repo_root {
+        crate::index::clear_index(&root.join(".morph"))?;
+    }
     Ok(hash)
 }
 

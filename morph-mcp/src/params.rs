@@ -17,6 +17,25 @@ pub struct LogParams {
     pub workspace_path: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema, Default)]
+pub struct EvidenceParams {
+    /// A commit revision. Defaults to HEAD.
+    pub commit: Option<String>,
+    pub workspace_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CertifyParams {
+    pub commit: Option<String>,
+    pub metrics: std::collections::BTreeMap<String, f64>,
+    pub runner: Option<String>,
+    pub eval_suite: Option<String>,
+    /// Stable benchmark IDs, units, denominators, aggregation and directions.
+    #[serde(default)]
+    pub measurement: Option<morph_core::measurement::Spec>,
+    pub workspace_path: Option<String>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ShowParams {
     pub hash: String,
@@ -34,6 +53,9 @@ pub struct DiffParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct MergeParams {
+    /// Stable benchmark IDs, units, denominators, aggregation and directions.
+    #[serde(default)]
+    pub measurement: Option<morph_core::measurement::Spec>,
     pub branch: String,
     pub message: String,
     pub pipeline: String,
@@ -72,12 +94,44 @@ pub struct RecordRunParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct SessionEventsParams {
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    pub run: String,
+    /// First position, starting at zero.
+    #[serde(default)]
+    pub offset: usize,
+    /// Number of complete events to return. Defaults to 32.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SessionStatusParams {
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    #[serde(default)]
+    pub run: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct RecordSessionParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Stable delivery ID scoped by agent and session.
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    /// Zero-based delta number within this turn.
+    #[serde(default)]
+    pub revision: Option<u64>,
+    /// Run metadata. Include agent_version and model_version when known.
+    #[serde(default)]
+    pub parameters: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     #[serde(default)]
     pub prompt: Option<String>,
     #[serde(default)]
     pub response: Option<String>,
-    /// Full conversation as array of {role, content} objects. When provided, prompt/response are ignored.
+    /// Ordered messages with role, content, optional metadata and timestamp. Omit prompt and response.
     #[serde(default)]
     pub messages: Option<Vec<MessageParam>>,
     #[serde(default)]
@@ -89,6 +143,7 @@ pub struct RecordSessionParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MessageParam {
     pub role: String,
     pub content: String,
@@ -202,6 +257,13 @@ pub struct StageParams {
 
 #[derive(Debug, Deserialize, JsonSchema, Default)]
 pub struct CommitParams {
+    /// Commit the Git index (like morph commit --staged --no-auto-run).
+    /// False keeps the legacy, Morph-only staging behavior.
+    #[serde(default)]
+    pub git_staged: bool,
+    /// Stable benchmark IDs, units, denominators, aggregation and directions.
+    #[serde(default)]
+    pub measurement: Option<morph_core::measurement::Spec>,
     #[serde(default)]
     pub message: String,
     #[serde(default, alias = "program")]
@@ -216,6 +278,9 @@ pub struct CommitParams {
     pub author: Option<String>,
     #[serde(default)]
     pub from_run: Option<String>,
+    /// Ordered pending run hashes. An empty array suppresses automatic capture.
+    #[serde(default)]
+    pub sessions: Option<Vec<String>>,
     /// When true, bypass the policy.required_metrics gate. The
     /// resulting response still includes a warning so the empty
     /// commit is visible to the caller.
@@ -284,16 +349,16 @@ pub struct IdentifyParams {
     pub workspace_path: Option<String>,
 }
 
-/// `morph_reference_sync`: mirror git history into Morph commits.
-/// Either appends one commit (HEAD-only sync) or walks the full
-/// `init_at_git_sha..HEAD` range (`backfill: true`).
+/// Mirror Git history, optionally binding externally committed turns.
 #[derive(Debug, Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ReferenceSyncParams {
-    /// When true, walk every git commit in `init_at_git_sha..HEAD`
-    /// and synthesise any not yet mirrored. When false (the
-    /// default), mirror only the current git HEAD.
+    /// Include all missing commits from initialization. Incompatible with bindings.
     #[serde(default)]
     pub backfill: Option<bool>,
+    /// Consecutive first-parent Git commits through HEAD, oldest first.
+    #[serde(default)]
+    pub bindings: Option<Vec<morph_core::reference::bindings::Binding>>,
     #[serde(default)]
     pub workspace_path: Option<String>,
 }
@@ -307,5 +372,59 @@ pub struct AnnotationsParams {
     #[serde(default)]
     pub target_sub: Option<String>,
     #[serde(default)]
+    pub workspace_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PromptInput {
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WritePromptsParams {
+    pub prompts: Vec<PromptInput>,
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MergePromptsParams {
+    pub base: String,
+    pub ours: String,
+    pub theirs: String,
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MergePlanParams {
+    pub branch: String,
+    #[serde(default)]
+    pub retire: Option<Vec<String>>,
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, Default)]
+pub struct PromptShowParams {
+    /// A revision, pipeline, run, trace, prompt blob or latest. Defaults to HEAD.
+    pub revision: Option<String>,
+    /// Select the actual conversation even when a named snapshot exists.
+    #[serde(default)]
+    pub recorded: bool,
+    pub workspace_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, Default)]
+pub struct PromptDiffParams {
+    /// Source revision. Defaults to HEAD~1.
+    pub from: Option<String>,
+    /// Target revision. Defaults to HEAD.
+    pub to: Option<String>,
+    /// Compare the recorded conversations instead of named snapshots.
+    #[serde(default)]
+    pub recorded: bool,
     pub workspace_path: Option<String>,
 }

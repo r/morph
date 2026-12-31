@@ -23,7 +23,7 @@ Start (or restart) Claude Code in the project. Work as usual. Commit with
 Check that it works:
 
 ```bash
-morph status               # "Agent sessions: 2 recorded since the last commit"
+morph status               # "Agent sessions: 2 pending"
 git commit -am "add retry"
 morph show HEAD            # evidence_refs lists the sessions behind this commit
 morph inspect recent       # browse recorded sessions
@@ -82,6 +82,9 @@ Claude Code reads project MCP servers from `.mcp.json`, not from
 
 ---
 
+For a Git-backed MCP commit, follow [the harness guide](HARNESSES.md).
+Use `morph_commit` with `git_staged:true`. Let the hooks record the turn.
+
 ## What is recorded
 
 `morph capture claude-code` reads the hook payload on stdin, finds the
@@ -105,20 +108,21 @@ bookkeeping entries.
 
 Limits you should know:
 
-- A tool input or tool output larger than 16 KiB is cut. The event then
-  carries `truncated: true` and the original size. Prompts and assistant
-  text are never cut.
+- Capture preserves tool input, output, structured result blocks, error
+  text and Write content without a size cutoff. The transcript may already
+  have omitted data. Image and thinking content is excluded.
 - One `Run` holds one *segment* of a session: what arrived since the
   previous capture. `environment.parameters` carries `session_id`,
   `segment`, and `previous_run`, so segments chain into one conversation.
-- Capture is silent and never fails Claude Code. A failure is written to
-  `.morph/hooks/logs/capture.log`.
+- Capture is silent by default. A failure is written to
+  `.morph/hooks/logs/capture.log`. A harness can use `--strict` to get a
+  nonzero exit on failure and a run hash when it captured new events.
 
 ---
 
 ## How sessions reach a commit
 
-Sessions recorded since the last commit wait in `.morph/PENDING_SESSIONS`.
+Pending sessions wait in `.morph/PENDING_SESSIONS`.
 The next commit in this working tree takes them:
 
 - **`git commit`** (you or the agent): the post-commit hook mirrors the

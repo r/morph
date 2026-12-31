@@ -3,30 +3,30 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Morph: the agent sessions behind every git commit</title>
-  <meta name="description" content="Morph runs beside git and records the agent sessions behind every commit: the prompts, the tool calls, the edits. You keep using git commit.">
+  <title>Morph versions prompts alongside Git</title>
+  <meta name="description" content="Record prompts, replies and tool use from a coding harness. Review the instructions and their execution alongside your Git commits.">
   <link rel="canonical" href="https://r.github.io/morph/">
 
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://r.github.io/morph/">
   <meta property="og:site_name" content="Morph">
-  <meta property="og:title" content="Morph: the agent sessions behind every git commit">
-  <meta property="og:description" content="Morph runs beside git and records the agent sessions behind every commit: the prompts, the tool calls, the edits. You keep using git commit.">
+  <meta property="og:title" content="Morph versions prompts alongside Git">
+  <meta property="og:description" content="Record prompts, replies and tool use from a coding harness. Review the instructions and their execution alongside your Git commits.">
   <meta property="og:image" content="https://r.github.io/morph/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:type" content="image/png">
-  <meta property="og:image:alt" content="Morph — refuses merges that make the code worse. Version control for AI-assisted development.">
+  <meta property="og:image:alt" content="Morph — Version the prompts behind your code.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Morph: the agent sessions behind every git commit">
-  <meta name="twitter:description" content="Morph runs beside git and records the agent sessions behind every commit: the prompts, the tool calls, the edits. You keep using git commit.">
+  <meta name="twitter:title" content="Morph versions prompts alongside Git">
+  <meta name="twitter:description" content="Record prompts, replies and tool use from a coding harness. Review the instructions and their execution alongside your Git commits.">
   <meta name="twitter:image" content="https://r.github.io/morph/og-card.png">
 
   <style>
     :root {
-      --bg: #fafbfb; --fg: #0f1a1a; --muted: #3d5250; --subtle: #8a9e9b;
+      --bg: #fafbfb; --fg: #0f1a1a; --muted: #3d5250; --subtle: #5c7471;
       --accent: #0f766e; --border: #d5e0de;
-      --code-bg: #0c1a2a; --code-fg: #e2e8f0; --code-dim: #7d95a5; --code-hi: #5eead4;
+      --code-bg: #0c1a2a; --code-fg: #e2e8f0; --code-dim: #9ab1c0; --code-hi: #5eead4;
       --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
       --mono: ui-monospace, "SF Mono", Menlo, "IBM Plex Mono", monospace;
     }
@@ -59,6 +59,13 @@
       font-size: 0.9rem; color: var(--subtle);
     }
     footer a { margin-right: 1.1rem; }
+    @media (max-width: 42rem) {
+      main { padding: 2.2rem 1.1rem 3rem; }
+      h1 { font-size: 1.9rem; margin-top: 1.1rem; text-wrap: balance; }
+      h2 { margin-top: 2rem; }
+      pre { padding: 1rem; white-space: pre-wrap; font-size: 0.75rem; }
+      pre, code { overflow-wrap: anywhere; }
+    }
   </style>
 </head>
 <body>
@@ -66,51 +73,64 @@
 
   <div class="name">morph <span>alpha</span></div>
 
-  <h1>Your agent wrote it. Git only kept the diff.</h1>
+  <h1>Version the prompts behind your code.</h1>
 
   <p class="lede">
-    Morph runs beside git and records the agent sessions behind every commit:
-    the prompts, the tool calls, the edits. You keep using
-    <code>git commit</code>. Nothing in your repository changes.
+    Your harness records the instructions, model replies, tool calls and
+    results. Morph gives each prompt a stable hash and links the session
+    to your next <code>git commit</code>.
   </p>
 
-  <h2>Install</h2>
+  <h2>Connect a harness</h2>
 <pre>brew tap r/morph &amp;&amp; brew install morph
 
 cd your-project
-morph init                 <span class="c"># adds git hooks; .morph/ stays out of git</span>
-morph setup claude-code    <span class="c"># records every Claude Code session</span></pre>
+morph init --no-agent-capture</pre>
   <p>
-    Linux and source builds are in the
-    <a href="https://github.com/r/morph/blob/main/docs/INSTALLATION.md">install guide</a>.
-    Cursor and OpenCode have their own <code>morph setup</code>.
+    See the <a href="https://github.com/r/morph/blob/main/docs/INSTALLATION.md">install guide</a>
+    for Linux and source builds. Use Morph 0.52 or later for this workflow.
+  </p>
+  <p>
+    Send each completed turn on stdin with stable session and turn IDs.
+    Save the receipt, check <code>capture.status</code> and use its
+    <code>run</code> field to link the turn to the staged Git changes.
+  </p>
+<pre>morph session record --messages - \
+  --session-id "$job" --turn-id "$step" --json &lt; turn.json
+
+morph commit --staged --session "$run" \
+  -m "Retry uploads" --json
+morph session status "$run" --json</pre>
+  <p>
+    The <a href="https://github.com/r/morph/blob/main/docs/HARNESSES.md">harness guide</a>
+    covers message formats, MCP, retries and shared worktrees.
+    For Claude Code, Cursor or OpenCode, use a single <code>morph setup</code>
+    integration and keep committing with Git.
   </p>
 
-  <h2>Then work as usual</h2>
-<pre><span class="c"># you and the agent edit code</span>
-$ morph status
-<span class="o">Agent sessions: 2 recorded since the last commit (the next commit carries them)</span>
+  <h2>Audit a change</h2>
+<pre>$ morph status
+<span class="o">Agent sessions: 2 pending (see morph session status)</span>
 
-$ git commit -am "add retry logic"    <span class="c"># plain git, by you or by the agent</span>
-
-$ morph show HEAD
-<span class="o">  "contributors": [{ "id": "claude-code", "role": "agent" }],
-  "evidence_refs": ["1b0b21de…", "77382112…"],</span>
-
-$ morph inspect recent                <span class="c"># read the sessions back</span></pre>
-  <p>
-    The commit now answers a question git cannot: which conversation produced
-    this code. Teammates who do not use Morph see an ordinary git history.
-  </p>
+$ morph prompt log -n 5
+$ morph prompt show HEAD
+$ morph prompt diff HEAD~1 HEAD
+$ morph serve   <span class="c"># inspect events and download a trace</span></pre>
 
   <h2>What else it does</h2>
   <ul>
+    <li><strong>Editable instructions.</strong>
+      <a href="https://github.com/r/morph/blob/main/docs/NAMED-PROMPTS.md">Name and merge prompts</a>
+      across branches. Review the original conversations separately.</li>
+    <li><strong>Trace transfer.</strong> Page through events or
+      <a href="https://github.com/r/morph/blob/main/docs/SESSION-STREAM.md">stream sessions as JSONL</a>
+      with integrity checks.</li>
     <li><strong>Test evidence on a commit.</strong> <code>morph commit</code> runs
       the test command you configure and attaches the result.</li>
-    <li><strong>A merge gate.</strong> A branch that scores worse than the one
-      you are on is blocked, in <code>morph merge</code> or, with the solo hook,
-      in a plain <code>git merge</code>. Morph compares the scores on the
-      commits; it does not run your tests.</li>
+    <li><strong>A merge gate.</strong> Check for regressions on comparable
+      metrics with <code>morph merge</code> or the optional Solo hooks. A
+      <a href="https://github.com/r/morph/blob/main/docs/MEASUREMENTS.md">comparison</a>
+      keeps parent targets separate from the measured result.</li>
     <li><strong>A separate remote.</strong> Sessions stay on your machine until
       you <code>morph push</code> them somewhere you chose.</li>
   </ul>
@@ -118,8 +138,8 @@ $ morph inspect recent                <span class="c"># read the sessions back</
   <h2>What to know first</h2>
   <ul>
     <li>It is an alpha. Expect bugs and breaking changes.</li>
-    <li>A recorded session holds whatever the agent saw, secrets included.
-      <code>morph forget</code> removes one. Read
+    <li>A trace can contain secrets. A prompt may also exist in several traces and a shared prompt blob.
+      <code>morph forget</code> removes one object at a time. Read
       <a href="https://github.com/r/morph/blob/main/docs/SECURITY.md">the security notes</a>
       before you share a store.</li>
   </ul>

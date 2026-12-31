@@ -2,7 +2,7 @@
 
 Morph runs alongside git. You keep committing with git; Cursor hooks record each agent turn into `.morph/` as a Run with a Trace (prompts, responses, tool calls, file reads and edits, shell commands, token usage). For installing the binaries and `morph init`, see [Installation](INSTALLATION.md).
 
-The next `git commit` attaches the Cursor sessions recorded since the previous commit, the same way it does for Claude Code. Cursor's hooks re-read the whole transcript on every turn, so each recorded session repeats the conversation so far, and a commit after several turns carries several overlapping sessions.
+The next `git commit` attaches pending Cursor sessions, the same way it does for Claude Code. For a known conversation ID, the hook compares the transcript with the last successfully recorded prefix. If the transcript grew by appending, the next run includes the new events and a `previous_run` reference. A changed prefix causes the hook to record the entire visible revision.
 
 ## Quick start
 
@@ -66,14 +66,14 @@ Cursor runs hooks on lifecycle events, so recording does not depend on the agent
 ```
 
 - `beforeSubmitPrompt` appends the prompt to `.morph/hooks/pending-<conversation_id>.jsonl`.
-- `afterAgentResponse` parses the transcript at `transcript_path` into structured events (tool calls, file reads, file edits, text, token usage), builds a Run and a Trace, stores them with `morph session import`, and clears the pending file. Without a readable transcript it falls back to the pending prompts plus the response text.
+- `afterAgentResponse` parses the transcript at `transcript_path` into structured events (tool calls, file reads, file edits, text, token usage), streams them into `morph session record --messages -`, and clears the pending file after success. It fills in missing prompt and response text when the transcript lags. Without a readable transcript it falls back to the pending prompts plus the response text.
 - `stop` does the same parsing if the response hook did not fire. `morph-record-checks.sh` then runs `morph eval gaps --json` and prints any gaps to stderr.
 
 To install by hand, copy the scripts from `morph-cli/assets/cursor/hooks/` into `.cursor/` and run `chmod +x .cursor/morph-record-*.sh`.
 
 ### The agent rule
 
-Setup also installs `.cursor/rules/morph-record.mdc`, which tells the agent to call the `morph_record_session` MCP tool at the end of a task. The hooks record every turn without it.
+Setup also installs `.cursor/rules/morph-record.mdc`, which asks the agent to leave recording to the hooks. Calling `morph_record_session` too would duplicate the instructions. Run `morph setup cursor` again after upgrading to refresh the scripts and rule.
 
 ### Reading sessions back
 
@@ -89,9 +89,10 @@ morph prompt show latest~1    # the prompt of the run before the latest
 |------|---------------|
 | `.morph/hooks/logs/cursor-invoke.log` | One line each time Cursor calls a hook script |
 | `.morph/hooks/logs/morph-record.log` | One line per stored run, with its hash |
-| `.morph/hooks/debug/last-beforeSubmitPrompt.json` | Last `beforeSubmitPrompt` payload |
-| `.morph/hooks/debug/last-afterAgentResponse.json` | Last `afterAgentResponse` payload |
-| `.morph/hooks/debug/last-stop.json` | Last `stop` payload |
+
+The recorder keeps diagnostics separate from payloads. A pending file can
+contain full prompts until the recorder succeeds. Old debug files can still
+contain text from earlier versions.
 
 ## 3. Committing
 
@@ -113,7 +114,10 @@ morph commit -m "implement feature" --from-run <run_hash>
 
 After `morph init` the policy is relaxed and metrics are optional. `morph policy init` tightens it; `--allow-empty-metrics` then bypasses the requirement for one commit.
 
-Do not commit through the MCP tools. `morph_commit`, `morph_stage`, `morph_branch`, `morph_checkout`, `morph_merge` and `morph_init` do not call git, so `morph_commit` creates a Morph commit with no git commit behind it. The installed rule `behavioral-commits.mdc` tells the agent the same. A project set up before this release has the older rule, which says to call `morph_commit`; re-run `morph setup cursor` to replace it.
+For an MCP Git commit, use `morph_git_stage`, then `morph_commit` with
+`git_staged:true`. Use `sessions` to select only the intended turns.
+[The harness guide](HARNESSES.md) describes the receipts. Re-run
+`morph setup cursor` to refresh the installed scripts and rules.
 
 ## 4. MCP tool reference
 
@@ -128,14 +132,21 @@ Read and record tools:
 | `morph_show`, `morph_identify`, `morph_diff` | Show an object, resolve a revision, compare two commits |
 | `morph_run_list`, `morph_get_recent_trace_summaries`, `morph_get_trace_*` | Read recorded sessions |
 | `morph_annotate`, `morph_annotations` | Attach and list metadata on an object |
-| `morph_record_session` | Record a prompt and response as a Run and Trace |
+| `morph_record_session` | Submit a turn when automatic capture is disabled |
+| `morph_session_status`, `morph_session_events` | Find pending and published receipts and page through full events |
+| `morph_prompt_show`, `morph_prompt_diff` | Audit prompts by revision |
+| `morph_prompt_write`, `morph_prompt_merge` | Write or reconcile named snapshots |
+| `morph_merge_plan`, `morph_comparison`, `morph_certify`, `morph_gate` | Review merge targets, record observations and check policy |
+| `morph_git_stage`, `morph_commit` with `git_staged:true` | Stage literal Git paths and commit the index |
 | `morph_record_run` | Store a Run from a JSON file |
 | `morph_record_eval`, `morph_eval_from_output`, `morph_eval_run` | Store metrics from a file, from captured test output, or by running a test command |
 | `morph_add_eval_case`, `morph_eval_suite_from_specs`, `morph_eval_suite_show` | Edit and show the eval suite |
 | `morph_eval_gaps` | List missing behavioral evidence |
-| `morph_reference_sync` | Mirror the current git HEAD into Morph |
+| `morph_reference_sync` | Mirror Git HEAD. Use [`bindings`](HARNESSES.md#when-another-program-publishes-several-git-commits) for ordered receipts from a writer that disabled hooks. |
 
-Write tools that do not call git (see section 3): `morph_init`, `morph_stage`, `morph_commit`, `morph_branch`, `morph_checkout`, `morph_merge`.
+The default `morph_commit` uses the separate Morph index. `morph_init`,
+`morph_stage`, `morph_branch`, `morph_checkout` and `morph_merge` also leave
+Git history alone. `morph_checkout` can change working files.
 
 ## Troubleshooting
 

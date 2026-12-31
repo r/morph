@@ -74,6 +74,14 @@ pub fn build_router(config: &ServiceConfig) -> Router {
             "/api/repos/{repo}/commits/{hash}",
             get(handlers::api_commit_detail),
         )
+        .route(
+            "/api/repos/{repo}/prompts/{hash}",
+            get(handlers::api_prompts),
+        )
+        .route(
+            "/api/repos/{repo}/prompt-diff/{from}/{to}",
+            get(handlers::api_prompt_diff),
+        )
         .route("/api/repos/{repo}/runs", get(handlers::api_runs))
         .route(
             "/api/repos/{repo}/runs/{hash}",
@@ -138,17 +146,16 @@ pub fn run_service(config: ServiceConfig) -> Result<(), Box<dyn std::error::Erro
 
     let addr = config.addr;
     let repo_names: Vec<_> = config.repos.iter().map(|r| r.name.clone()).collect();
-    tracing::info!(
-        "morph serve at http://{} (repos: {})",
-        addr,
-        repo_names.join(", ")
-    );
-
     let app = build_router(&config);
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let listener = tokio::net::TcpListener::bind(addr).await?;
+        tracing::info!(
+            "morph serve at http://{} (repos: {})",
+            listener.local_addr()?,
+            repo_names.join(", ")
+        );
         axum::serve(listener, app).await
     })?;
     Ok(())

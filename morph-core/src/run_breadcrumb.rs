@@ -9,11 +9,12 @@
 //! Run that the breadcrumb points at, after the commit handler has
 //! resolved it to a regular `--from-run` provenance.
 //!
-//! Two staleness checks make the breadcrumb safe to read implicitly:
+//! Compare the revision, both indexes and Git-visible working files:
 //!
 //! 1. `head` must match the current HEAD commit (or both must be
 //!    `None` for a pre-root state).
-//! 2. `index_fingerprint` must match the current staging index'sfingerprint.
+//! 2. `index_fingerprint` covers the Morph index, and for Git worktrees,
+//!    Git HEAD, staged IDs and the actual contents of unstaged changes.
 //!
 //! On any mismatch the breadcrumb is ignored. The commit handler is
 //! responsible for clearing it after a successful commit so the same
@@ -64,15 +65,65 @@ pub fn fingerprint_index(idx: &StagingIndex) -> String {
     hex::encode(digest)
 }
 
+/// Git's porcelain format v2 names the index blobs and both file modes.
+/// For unstaged and untracked files it omits the working content, so hash
+/// that separately. This never writes uncommitted files to Git's objects.
+fn candidate(morph_dir: &Path, index: &StagingIndex) -> Result<(String, bool), MorphError> {
+    let fingerprint = fingerprint_index(index);
+    let Some(root) = morph_dir
+        .parent()
+        .filter(|p| crate::reference::is_git_working_tree(p))
+    else {
+        return Ok((fingerprint, false));
+    };
+    let root = root.canonicalize()?;
+    let invalid =
+        || MorphError::Other("cannot verify Git working files for automatic test reuse".into());
+    let status = crate::reference::git_status(&root)?.ok_or_else(invalid)?;
+    if !status.unmerged.is_empty() {
+        return Err(invalid());
+    }
+    let mut hash = Sha256::new();
+    hash.update(fingerprint);
+    hash.update(status.digest);
+    let unstaged = !status.unstaged.is_empty() || !status.untracked.is_empty();
+    for change in status.unstaged.iter().chain(&status.untracked) {
+        if change.status == "deleted" {
+            continue;
+        }
+        let path = root.join(change.file_path());
+        if !path
+            .parent()
+            .ok_or_else(invalid)?
+            .canonicalize()?
+            .starts_with(&root)
+        {
+            return Err(invalid());
+        }
+        let metadata = path.symlink_metadata()?;
+        let ty = metadata.file_type();
+        let mut contents = Sha256::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            contents.update(metadata.permissions().mode().to_be_bytes());
+        }
+        if ty.is_symlink() {
+            contents.update(path.read_link()?.as_os_str().as_encoded_bytes());
+        } else if ty.is_file() {
+            std::io::copy(&mut std::fs::File::open(path)?, &mut contents)?;
+        } else {
+            // Avoid streams, devices, and dirty submodule directories.
+            return Err(invalid());
+        }
+        hash.update(contents.finalize());
+    }
+    Ok((hex::encode(hash.finalize()), unstaged))
+}
+
 /// Write (or atomically replace) the breadcrumb at `<morph_dir>/LAST_RUN.json`.
 pub fn write_last_run(morph_dir: &Path, last: &LastRun) -> Result<(), MorphError> {
-    let path = morph_dir.join(LAST_RUN_FILE);
-    let tmp = morph_dir.join(format!("{LAST_RUN_FILE}.tmp"));
-    let json =
-        serde_json::to_string_pretty(last).map_err(|e| MorphError::Serialization(e.to_string()))?;
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    crate::capture::atomic_json(&morph_dir.join(LAST_RUN_FILE), last)
 }
 
 /// Read the breadcrumb if present. Returns `Ok(None)` when the file
@@ -117,7 +168,7 @@ pub fn record_last_run(
     let last = LastRun {
         run: run_hash.to_string(),
         head,
-        index_fingerprint: fingerprint_index(&index),
+        index_fingerprint: candidate(morph_dir, &index)?.0,
         recorded_at: crate::time::now_rfc3339_utc(),
     };
     write_last_run(morph_dir, &last)?;
@@ -137,6 +188,16 @@ pub fn resolve_fresh_last_run(
     store: &dyn Store,
     morph_dir: &Path,
 ) -> Result<(Option<LastRun>, Option<StaleReason>), MorphError> {
+    resolve_for_commit(store, morph_dir, false)
+}
+
+/// A worktree result with extra local changes does not describe the Git
+/// index alone, even if no files changed since the tests were run.
+pub fn resolve_for_commit(
+    store: &dyn Store,
+    morph_dir: &Path,
+    staged: bool,
+) -> Result<(Option<LastRun>, Option<StaleReason>), MorphError> {
     let Some(last) = read_last_run(morph_dir)? else {
         return Ok((None, None));
     };
@@ -145,7 +206,11 @@ pub fn resolve_fresh_last_run(
         return Ok((None, Some(StaleReason::HeadChanged)));
     }
     let index = read_index(morph_dir)?;
-    if fingerprint_index(&index) != last.index_fingerprint {
+    let (current, unstaged) = candidate(morph_dir, &index)?;
+    if staged && unstaged {
+        return Ok((None, Some(StaleReason::UnstagedChanges)));
+    }
+    if current != last.index_fingerprint {
         return Ok((None, Some(StaleReason::IndexChanged)));
     }
     Ok((Some(last), None))
@@ -161,13 +226,16 @@ pub enum StaleReason {
     /// The staging index changed since the run was recorded
     /// (added/removed/changed files).
     IndexChanged,
+    /// The tested worktree differs from the Git index being committed.
+    UnstagedChanges,
 }
 
 impl StaleReason {
     pub fn as_human(&self) -> &'static str {
         match self {
             StaleReason::HeadChanged => "HEAD changed since recording",
-            StaleReason::IndexChanged => "worktree changed since recording",
+            StaleReason::IndexChanged => "worktree or staging index changed since recording",
+            StaleReason::UnstagedChanges => "tested worktree differs from the staged Git tree",
         }
     }
 }

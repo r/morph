@@ -1,0 +1,153 @@
+# Portable sessions are historical. Check that the receiving store can
+# resolve every prompt and retrieve every event without its source repo.
+- name: session_stream_full_multi_agent_roundtrip_and_resume
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import hashlib,json,pathlib,stat,subprocess,tempfile
+        def run(*args,body=None,repo=None):
+            return subprocess.check_output(['morph',*args],input=body,cwd=repo)
+        def obj(*args,**kwargs):
+            return json.loads(run(*args,'--json',**kwargs))
+        def record(agent,turn,messages,rev=0):
+            return obj('session','record','--messages','-','--session-id','sid','--agent-id',agent,
+              '--turn-id',turn,'--revision',str(rev),body=json.dumps(messages,ensure_ascii=False).encode())
+        big="row\nλ🔭"*132000+"the very end"
+        a=record('main','one',[dict(role='user',content=big,metadata={'message_id':'question'}),
+                        dict(role='tool_call',content='delegate',metadata={'call_id':'abc','input':{'body':big}})])
+        b=record('worker','two',[dict(role='user',content=big,metadata={'parent_id':'abc'}),
+                        dict(role='assistant',content=big)])
+        c=record('main','one',[dict(role='tool_result',content='',metadata={'call_id':'abc','result':[big]}),
+                        dict(role='assistant',content='done')],1)
+        assert c['previous_run']==a['run'] and c['capture']['status']=='complete'
+        selected=(a,b,c)
+        opts=['session','export','--mode','jsonl']+[x for record in selected for x in ['--run',record['run'][:15]]]
+        stream=run(*opts)
+        lines=stream.splitlines(keepends=True)
+        header=json.loads(lines[0])
+        assert header['version']==1 and header['format']=='morph-sessions' and header['content']=='full'
+        assert json.loads(lines[-1])['sha256']==hashlib.sha256(b''.join(lines[:-1])).hexdigest()
+        assert sum(json.loads(line)['record']=='event' for line in lines)==6
+        dst=pathlib.Path('test.jsonl')
+        assert not run(*opts,'-o',str(dst))
+        assert not dst.stat().st_mode & 0o077 and dst.read_bytes()==stream
+        with tempfile.TemporaryDirectory() as repo:
+            run('init','--git-init','--no-agent-capture',repo)
+            for _ in range(2):
+                imported=obj('session','import','--jsonl','-',repo=repo,body=stream)
+                assert [x['run'] for x in imported['runs']]==[x['run'] for x in selected]
+                assert all(not x['queued'] for x in imported['runs'])
+            assert obj('session','status',repo=repo)['pending']==[]
+            assert obj('session','list',repo=repo)['count']==3
+            assert json.loads(run('show',a['prompts'][0],repo=repo))['content']['body']==big
+            for rec in selected:
+                original=obj('session','show',rec['run'],'--with-trace')
+                assert obj('session','show',rec['run'],'--with-trace',repo=repo)==original
+                events=original['trace_data']['events']
+                command=['session','events',rec['run'][:12]]
+                assert [json.loads(line) for line in run(*command,repo=repo).splitlines()]==events
+                first=obj(*command,'--limit','1',repo=repo)
+                last=obj(*command,'--offset',str(first['next_offset']),'--limit','1',repo=repo)
+                assert first['events']+last['events']==events and last['next_offset'] is None
+            assert run(*opts,repo=repo)==stream
+        PY
+
+- name: session_stream_rejects_damaged_unknown_and_mixed_exports
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import hashlib,json,pathlib,subprocess,tempfile
+        def m(*args,**kwargs):
+            return subprocess.check_output(['morph',*args],**kwargs)
+        def rec(s):
+            return m('session','record','--prompt',s,'--response','ok').strip().decode()
+        a,b=rec('first'),rec('second')
+        data=m('session','export','--mode','jsonl','--run',a,'--run',b)
+        def rehash(data):
+            *lines,footer=data.splitlines(keepends=True)
+            footer=json.loads(footer)
+            footer['sha256']=hashlib.sha256(b''.join(lines)).hexdigest()
+            return b''.join(lines)+json.dumps(footer).encode()+b'\n'
+        def change(data,flag,val):
+            header,body=data.split(b'\n',1)
+            h=json.loads(header)
+            h[flag]=val
+            return rehash(json.dumps(h).encode()+b'\n'+body)
+        with tempfile.TemporaryDirectory() as repo:
+            m('init','--git-init','--no-agent-capture',repo)
+            original=list((pathlib.Path(repo)/'.morph/objects').rglob('*.json'))
+            for bad in [data[:-50],data+b'{}\n',data.replace(b'second',b'other'),
+                        rehash(data.replace(b'second',b'other')),change(data,'version',2),
+                        change(data,'content','metadata'),data.replace(b'"sha256":',b'"bogus":')]:
+                result=subprocess.run(['morph','session','import','--jsonl','-'],input=bad,cwd=repo,capture_output=True)
+                assert result.returncode!=0 and result.stderr and not result.stdout,result
+                assert json.loads(m('session','list','--json',cwd=repo))['count']==0
+                assert list((pathlib.Path(repo)/'.morph/objects').rglob('*.json'))==original
+            m('session','import','--jsonl','-',input=data,cwd=repo)
+            assert json.loads(m('session','list','--json',cwd=repo))['count']==2
+        PY
+
+- name: session_stream_metadata_only_omits_user_controlled_strings_and_hashes
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess,tempfile
+        def m(*args,**kwargs):
+            return subprocess.check_output(['morph',*args],**kwargs)
+        msg=[dict(role='user',content='secret λ',metadata={'secret':'secret'}),
+             dict(role='secret',content='secret',timestamp='secret'),
+             dict(role='assistant',content='secret',metadata={'result':{'secret':'secret'}})]
+        receipt=json.loads(m('session','record','--messages','-','--agent-id','secret','--model-name','secret',
+          '--session-id','secret','--turn-id','secret','--json',input=json.dumps(msg).encode()))
+        data=m('session','export','--mode','jsonl','--run',receipt['run'],'--metadata-only')
+        assert json.loads(data.splitlines()[0])['content']=='metadata'
+        for value in ['secret',receipt['run'],receipt['trace'],receipt['pipeline'],*receipt['prompts']]:
+            assert value.encode() not in data
+        with tempfile.TemporaryDirectory() as repo:
+            m('init','--git-init','--no-agent-capture',repo)
+            stream=pathlib.Path(repo)/'handoff.jsonl'
+            stream.write_bytes(data)
+            ack=json.loads(m('session','import',str(stream),'--json',cwd=repo))
+            assert ack['content']=='metadata'
+            one=ack['runs'][0]
+            assert not one['queued'] and not one['prompts'] and one['capture']['status']=='withheld'
+            raw=m('session','show',one['run'],'--with-trace','--json',cwd=repo)
+            assert b'secret' not in raw
+            events=json.loads(raw)['trace_data']['events']
+            assert [e['kind'] for e in events]==['user','other','assistant']
+            assert events[0]['payload']['bytes']==len('secret λ'.encode())
+            assert all(e['payload']['withheld'] and 'text' not in e['payload'] for e in events)
+        PY
+
+- name: session_stream_includes_output_artifacts_and_respects_forget
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import hashlib,json,pathlib,subprocess,tempfile
+        def m(*args,**kwargs):
+            return subprocess.check_output(['morph',*args],**kwargs)
+        r=json.loads(m('session','record','--prompt','a','--response','b','--json'))
+        variant=json.loads(m('show',r['run']))
+        artifact=dict(type='artifact',kind='file',content='δ'*9000,metadata={'mime':'text/plain','path':'secret'})
+        raw=json.dumps(artifact,ensure_ascii=False,separators=(',',':')).encode()
+        h=hashlib.sha256(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+        variant['output_artifacts']=[h]
+        pathlib.Path('file.json').write_bytes(raw)
+        pathlib.Path('run.json').write_text(json.dumps(variant))
+        run=json.loads(m('session','import','run.json','--artifact','file.json','--json'))['run']
+        args=('session','export','--mode','jsonl','--run',run)
+        data=m(*args)
+        attachment=next(obj for obj in map(json.loads,data.splitlines()) if obj['record']=='attachment')
+        assert attachment['hash']==h and attachment['bytes']==len(raw) and attachment['object']==artifact
+        meta=m(*args,'--metadata-only')
+        assert b'secret' not in meta and h.encode() not in meta
+        with tempfile.TemporaryDirectory() as repo:
+            m('init','--git-init','--no-agent-capture',repo)
+            m('session','import','--jsonl','-',input=data,cwd=repo)
+            assert json.loads(m('show',h,cwd=repo))==artifact
+            for obj in [r['trace'],r['prompts'][0]]:
+                m('forget',obj,'--yes','--force',cwd=repo)
+                error=subprocess.run(['morph','session','import','--jsonl','-'],input=data,cwd=repo,capture_output=True)
+                assert error.returncode and b'forgotten' in error.stderr
+                assert subprocess.run(['morph','show',obj],cwd=repo,capture_output=True).returncode
+        PY

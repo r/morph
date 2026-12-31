@@ -28,6 +28,7 @@
   dirs:
     - remote_repo
   files:
+    .gitignore: "/remote_repo/\n"
     hello.txt: "world"
   steps:
     - morph: [init, --git-init, "${repo}/remote_repo"]
@@ -48,6 +49,7 @@
   dirs:
     - remote_repo
   files:
+    .gitignore: "/remote_repo/\n"
     hello.txt: "world"
   steps:
     - morph: [init, --git-init, "${repo}/remote_repo"]

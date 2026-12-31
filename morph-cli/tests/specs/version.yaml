@@ -3,7 +3,7 @@
   steps:
     - morph: ["--version"]
       stdout_contains:
-        - "morph 0.50.4 (built"
+        - "morph 0.52.0 (built"
         - "Z)"
 
 # PR 10: a real `morph version` subcommand that mirrors `--version`
@@ -13,7 +13,7 @@
   steps:
     - morph: [version]
       stdout_contains:
-        - "morph 0.50.4 (built"
+        - "morph 0.52.0 (built"
         - "Z)"
 
 - name: version_subcommand_json_emits_machine_readable_body
@@ -22,7 +22,30 @@
     - morph: [version, --json]
       stdout_contains:
         - '"name":"morph"'
-        - '"version":"0.50.4"'
+        - '"version":"0.52.0"'
         - '"build_date":"'
         - '"protocol_version":'
         - '"supported_repo_versions":'
+
+- name: version_records_the_producer_for_git_commits_and_merges
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        version=json.loads(m('version','--json'))['version']
+        def verify():
+            c=json.loads(m('show','HEAD'))
+            assert c['morph_version']==version, c['morph_version']
+            assert c['git_origin_sha']==subprocess.check_output(['git','rev-parse','HEAD']).decode().strip()
+        m('commit','-m','base')
+        verify()
+        m('branch','topic')
+        m('checkout','topic')
+        m('commit','-m','side')
+        m('checkout','main')
+        m('commit','-m','ours')
+        m('merge','topic')
+        verify()
+        PY

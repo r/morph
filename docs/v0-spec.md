@@ -1,17 +1,7 @@
 # Morph v0 Specification
 ## Concrete System Design
 
-This document defines the first implementation target for Morph.
-
-It translates the ideas in:
-
-- [README.md](README.md) — project overview: motivation, what Morph does, and how it relates to Git
-- [THEORY.md](THEORY.md) — formal algebraic foundations
-
-into a minimal, buildable system.
-
-This is **not** the final architecture.
-It is the smallest coherent system that satisfies the Morph axioms (THEORY.md §18).
+This document maps the [formal model](THEORY.md) and the [paper](morph-paper.tex) to Morph's objects, CLI, Git integration and store-level operations. The [session guide](SESSION-TRACKING.md) describes the harness interface.
 
 ---
 
@@ -44,31 +34,11 @@ Those can come later. (A line-oriented JSON-RPC remote protocol over
 SSH **is** in v0 — see §10 — but the cross-fleet content-blob
 replication + auditing layer is out of scope.)
 
-### Morph is pure VCS (v0)
+### Recording and execution
 
-Morph does **not** execute pipelines, host LLMs, or run an
-agent loop. All LLM calls, tool execution, and the bulk of
-evidence collection happen in external tools (IDEs, agents,
-CI). Morph's role is to:
+The coding harness makes the model and tool calls. Morph records the resulting prompt sequence, execution evidence and optional scores. It can run the user's test command through `morph eval run -- <cmd>` or `commit.test_command`. The harness remains responsible for executing prompt pipelines.
 
-- **Store** immutable content-addressed objects
-- **Record** execution evidence that external tools report (runs, traces, metrics)
-- **Version** pipelines with behavioral contracts (commits)
-- **Gate** merges on metric dominance
-
-Most ingestion commands (`morph session import`, `morph eval record`,
-`morph eval from-output`) take pre-captured results and store
-them. The one exception is `morph eval run -- <test command>`,
-which is a thin convenience wrapper: it shells out to the user's
-own test runner, parses the stdout with the appropriate runner
-adapter (`cargo` / `pytest` / `vitest` / `jest` / `go`), and
-stores the resulting Run linked to HEAD. Morph itself still
-runs nothing it didn't already version-control — it just spawns
-the user's command on their behalf.
-
-The primary write path from the IDE is the **MCP server**,
-which reports session data into Morph. Reading and inspection
-happen via the CLI.
+Hooks and plugins are the automatic write path. Custom harnesses can use stdin or MCP. The CLI, MCP tools and browser inspector read the same stored objects.
 
 ---
 
@@ -78,31 +48,32 @@ This section maps THEORY.md concepts to v0 constructs.
 
 | Theory Concept | Paper / THEORY.md | v0 Construct |
 |---|---|---|
+| Prompt source | paper §3.2 | Ordered prompt hashes in a pipeline, with the full text also recorded in the trace |
 | State S = (D, C, M) | paper §3.1 | Tree (D), execution context in Run (C), Commit/Run metadata (M) |
-| Actor = (id, type, env_config) | paper §3.2 | `ActorRef` struct (`id`, `actor_type`, `env_config`) |
+| Actor = (id, type, env_config) | paper §3.3 | `ActorRef` struct (`id`, `actor_type`, `env_config`) |
 | Environment E | §5.2 | Run `environment` field; Commit `env_constraints` field |
-| Pipeline P : S → F(S) | paper §3.3 | Pipeline object (operator graph over Prompt blobs) |
-| Pipeline node types κ | paper §3.3 | Node `kind`: prompt_call, tool_call, retrieval, transform, identity, **review** |
-| Per-node env ε : V → EnvConfig | paper §3.3 | PipelineNode `env` field |
-| Attribution α : V → 2^A | paper §3.3 | Pipeline `attribution` field with `actors` array (set of ActorRefs) |
+| Pipeline P : S → F(S) | paper §3.4 | Pipeline object (operator graph over Prompt blobs) |
+| Pipeline node types κ | paper §3.4 | Node `kind`: prompt_call, tool_call, retrieval, transform, identity, **review** |
+| Per-node env ε : V → EnvConfig | paper §3.4 | PipelineNode `env` field |
+| Attribution α : V → 2^A | paper §3.4 | Pipeline `attribution` field with `actors` array (set of ActorRefs) |
 | Effect functor F | §6.1 | Run execution: running a Pipeline produces probabilistic outputs |
 | Identity pipeline | §7.2 | Built-in no-op Pipeline (identity hash, passes state through unchanged) |
 | Sequential composition Q ∘ P | §7.1 | Graph edges (data flow between operator nodes) |
 | Parallel composition P ⊗ Q | §8.3 | Independent subgraphs within a Pipeline graph |
-| Multi-agent contributions | paper §3.4 | Run `contributors` field, Commit `contributors` field |
+| Multi-agent contributions | paper §3.6 | Run `contributors` field, Commit `contributors` field |
 | Evaluation suite T | §10 | EvalSuite object (cases, metrics with direction) |
 | Fixture source | paper §4.1 | EvalCase `fixture_source` field |
-| Contract satisfaction | §11.1 | Eval pass: aggregated metrics meet declared thresholds |
-| Behavioral preorder P ⪯ Q | §11.3 | Metric dominance: Q meets or exceeds P's certified scores |
-| Certificate vector v ∈ V_T | §11.2 | `observed_metrics` in Commit's eval contract |
-| Commit = behavioral certificate | paper §5.1 | Commit object (tree + pipeline + eval + env_constraints + evidence_refs) |
+| Contract satisfaction | §11 | Eval pass: aggregated metrics meet declared thresholds |
+| Behavioral preorder | §11 | Componentwise dominance on fixed comparable records |
+| Recorded scores | §11 | Partial or complete `observed_metrics` plus later certifications |
+| Commit | paper §5.1 | Commit object (tree + pipeline + eval + env_constraints + evidence_refs) |
 | Evidence refs | paper §5.1 | Commit `evidence_refs` field (hashes of Runs and Traces) |
-| Certificate lattice join | §13.2 | Componentwise max of parent metrics during merge |
-| Merge as behavioral join | paper §5.2 | Merge commit must dominate both parents' observed metrics |
+| Reference vector | §13 | Best available parent score per surviving comparable metric in its declared direction |
+| Measured merge | paper §5.2 | Check supplied result scores against the parent requirements |
 | Metric retirement | paper §5.3 | `retire_metrics()` + `--retire` CLI flag on merge |
 | Working space vs commit space | §14 | Working directories vs `.morph/objects/` |
 | Run = execution receipt | §9.1 | Run object (environment, metrics, trace, artifacts) |
-| Trace as DAG of events | §9.2 | Trace events with IDs, types, and sequential ordering (v0 simplifies to linear) |
+| Observed trace | §9.2 | Ordered trace events with IDs, types, times and payloads |
 | Annotations | §17.1 | Annotation object (feedback, bookmarks, tags on any object) |
 | Pipeline provenance | §17.2 | Pipeline `provenance` field (derived_from_run, method, etc.) |
 
@@ -294,7 +265,7 @@ A Pipeline encodes a prompt pipeline — the core versioned unit in Morph. It co
 }
 ```
 
-**Node kinds** (paper §3.3, κ):
+**Node kinds** (paper §3.4, κ):
 - `prompt_call` — invokes an LLM with a referenced Prompt blob
 - `tool_call` — invokes an external tool
 - `retrieval` — fetches context from a document store
@@ -406,7 +377,7 @@ Statistical sophistication is minimal in v0. Future versions or custom evaluator
   ],
   "eval_contract": {
     "suite": "<eval_suite_hash>",
-    "observed_metrics": { "metric_name": "value" }
+    "observed_metrics": { "metric_name": 1.0 }
   },
   "env_constraints": { "model": "gpt-4o", "runner": "ci-v2" },
   "evidence_refs": ["<run_hash>", "<trace_hash>"],
@@ -416,19 +387,29 @@ Statistical sophistication is minimal in v0. Future versions or custom evaluator
 
 The `tree` field records the root hash of the file tree at commit time — the same role as Git's tree in a commit. `morph_version` records the store version that created this commit. Commits from before version 0.3 have `tree: null` and `morph_version: null`.
 
-A Commit stores the behavioral contract AND the file tree snapshot (paper Definition 5.1). The full tuple is:
+A Commit stores the behavioral contract AND the file tree snapshot (paper §5.1). The full tuple is:
 
 ```
 c = (tree_hash, pipeline_id, T, v, parents, env_constraints, evidence_refs)
 ```
 
-`pipeline` and `eval_contract` default to the identity pipeline and empty eval suite when not specified, so `morph commit -m 'message'` needs neither, and a commit mirrored from Git carries both defaults. (The JSON field accepts both `pipeline` and `program` for backward compatibility.)
+The default pipeline references prompt blobs from attached sessions in order, including repetitions. With no prompts the recorder uses an identity pipeline. An explicit `--pipeline` wins. Readers accept the legacy `program` field. The suite can be empty.
 
-The `observed_metrics` field records the metrics achieved at commit time. This is critical for merge: the merge commit must dominate these observed values, not merely pass the suite's base thresholds.
+`observed_metrics` can also be empty. The measured merge check compares supplied metrics against the strongest comparable values on the parents, taking account of direction, later certifications and explicit retirements.
 
-The `env_constraints` field records the environment in which the scores were captured (paper Definition 5.1). Without this, scores from different environments are not comparable.
+The `env_constraints` field records the environment in which the scores were captured (paper §5.1). Without this, scores from different environments are not comparable.
 
-The `evidence_refs` field lists hashes of supporting Run and Trace objects that back up the commit's behavioral claims (paper Definition 5.1). Runs are receipts; evidence_refs link a commit to the receipts that justify it.
+For new measurements, `eval_contract.evidence` is an optional object with
+`version: 1`, `scores` and an optional `comparison`. The map of score
+values agrees with `observed_metrics`. A score includes its source kind,
+available run, runner, suite or certification ID and its measurement
+context. The comparison contains `head` and `other` with `tip`,
+`measured_at` and per-key scores, plus `targets`, `directions`,
+`retirements`, optional `conflicts`, `issues` and `status`. Missing evidence
+on an older commit stays absent. See [Measurements](MEASUREMENTS.md) for
+the schema of a supplied measurement, status values and interpretation.
+
+The `evidence_refs` field lists hashes of supporting Run and Trace objects that back up the commit's behavioral claims (paper §5.1). Runs are receipts; evidence_refs link a commit to the receipts that justify it.
 
 The `contributors` field is optional and lists all agents and humans that contributed to this commit. The `author` field remains the primary committer (analogous to Git's author). `contributors` captures the broader set — agents that authored pipeline nodes, ran evaluations, or produced artifacts that inform this commit.
 
@@ -473,7 +454,10 @@ A Run is an execution receipt.
 
 Runs do not modify commit history.
 
-The `commit` field is null for exploratory runs in working space. It references a commit hash when the run serves as evidence for a committed pipeline. (The JSON field accepts both `pipeline` and `program` for backward compatibility.)
+A live recording's `commit` can identify HEAD at recording time. It is null
+when there is no recorded base. Later commits reference the immutable run
+through `evidence_refs`. Use `morph session status RUN --json` to find those
+commits. A reader also accepts `program` as an alias for `pipeline`.
 
 The `agent` field records the primary or orchestrating agent. The `contributors` field is optional and lists all agents that participated in producing the run's outputs. Each contributor has the same identity fields as `agent`, plus an optional `role` string (e.g., `"retrieval"`, `"generation"`, `"review"`). For single-agent runs, `contributors` is null or empty. This supports the theory's multi-agent attribution model (paper §3.5) — recording who contributed while acknowledging that credit assignment from the certificate vector to individual agents requires additional analysis.
 
@@ -616,19 +600,49 @@ morph log
 
 `morph init` creates `.morph/` alongside an existing Git repository (it offers to run `git init` when there is none) and installs Git hooks that mirror every `git commit` into a Morph commit. Fresh working repos receive a relaxed `RepoPolicy` with no required metrics; `morph policy init --force` or `morph policy require-metrics` tightens it, and `morph init --bare` starts with `tests_total` and `tests_passed` required (see §11.1). The hidden `--no-default-policy` flag exists for the test harness.
 
-`morph status` prints the working tree, accumulated runs/traces, and an **Evidence** summary block: the most recent metric-bearing run, the registered default eval suite (or a hint to register one), and any unaddressed gaps. The same data is exposed structurally over MCP via `morph_status` and `morph_eval_gaps`.
+`morph status` prints the working tree, accumulated runs/traces, and an **Evidence** summary block: the most recent metric-bearing run, the registered default eval suite (or a hint to register one), and any unaddressed gaps. Use `morph status --json` or `morph_status` for Git branch, head and
+`staged`, `unstaged`, `untracked` and `unmerged` paths under `git`. Paths
+are strings with `path_bytes` added for invalid UTF-8. The `staging` field
+describes the separate Morph index. `head.pipeline` and
+`head.git_origin_sha` identify the source revision and associated Git
+commit. `morph_eval_gaps` reports outstanding evidence gaps.
 
 ## 6.2 Prompt Operations
 
 ```
 morph prompt create <file>
 morph prompt materialize <hash> [--output <path>]
-morph prompt show [<ref>] [--run-upgrade]
+morph prompt write [<manifest>|-] [--json]
+morph prompt merge <base> <ours> <theirs> [--json]
+morph prompt show [<ref>] [--all] [--json | --manifest] [--recorded] [--run-upgrade]
+morph prompt log [<revision>] [-n <max-count>] [--json]
+morph prompt diff [<from> [<to>]] [--recorded] [--json]
 ```
 
-Prompts are canonical objects. Materialization writes them to the working directory (or `.morph/prompts/`) for review.
+`create` stores a prompt blob with `content.body` equal to the file text. `materialize` writes the body. A recorded user instruction has the same identity as the same file text, including final newlines.
 
-`morph prompt show` prints the prompt text from a Run. Ref follows a Git-like syntax: `latest` (default, most recent run), `latest~N` or `latest-N` (Nth run back), or a 64-char run hash. Pass `--run-upgrade` to attempt one store upgrade and retry when the trace referenced by the run is not found.
+`write` stores a JSON array of unique `{name,text}` entries as a
+`named-prompts-v1` pipeline. It returns its hash. `show --manifest` emits
+that input format. `merge` reconciles the names and order of three
+snapshots. See [Named prompts](NAMED-PROMPTS.md).
+
+`show` accepts a prompt, trace, run, pipeline or commit. The default
+`latest` searches runs with prompts. `latest~N` and `latest-N` skip N of
+those runs. For a run or trace, plain output prints the last prompt unless
+given `--all`. A named snapshot is preferred on a commit. `--recorded`
+requests the conversation behind it. `--json` returns all entries with
+text, hash and available names and run, trace and sequence references.
+Missing source hashes on older traces can be null. `--run-upgrade` runs
+the store migration before lookup.
+
+`log` follows first parents and skips commits without prompts. It shows
+short subjects or JSON containing full entries. `diff` compares by stable
+name when available and otherwise by position. It defaults to `HEAD~1`
+and `HEAD`. JSON contains `changed`, `from`, `to` and `changes`.
+Revision readers support branch names, tags, unambiguous Morph hash
+prefixes, `git:<id>` and suffixes such as `~2` and `^2`. A Git ID can
+correspond to multiple Morph revisions. Use the branch or Morph hash
+to disambiguate.
 
 ## 6.3 Pipeline Management
 
@@ -637,20 +651,22 @@ morph pipeline create <file>
 morph pipeline show <hash>
 morph pipeline identity-hash
 morph pipeline extract --from-run <run_hash>
+morph pipeline from-trace <trace_hash>
 ```
 
 Pipeline manifests are created via `morph pipeline create <file>` and exist only in the object store. There is no `pipelines/` directory.
 
 `morph pipeline identity-hash` prints the hash of the identity pipeline (creating it in the store if needed). Useful for hook scripts and automation.
 
-`morph pipeline extract --from-run <run_hash>` extracts a Pipeline from a recorded Run. For session-backed Runs (created by `morph session record`, was `morph run record-session` pre-v0.46 and removed in v0.48), this produces a deterministic minimal graph: a `generate` (prompt_call) node flowing into a `review` node. The extracted Pipeline includes provenance (`derived_from_run`, `derived_from_trace`, `derived_from_event`, `method: "extracted"`), attribution derived from the Run's agent and contributors, and a prompt blob reference. The extracted Pipeline is a first-class object reusable anywhere a Pipeline hash is accepted (e.g., `morph commit --pipeline <hash>`).
+`morph pipeline from-trace` stores ordered text prompts from the trace. The source pipeline uses a chain of `prompt_call` nodes and omits execution-specific metadata. `morph pipeline extract --from-run` adds a review node, attribution and provenance linking the extraction to the run and trace.
 
 ## 6.4 Commit Workflow
 
 ```
 morph add .
 morph commit -m "message"
-morph commit -m "message" --from-run <run_hash>
+morph commit --staged -m "message" [--session RUN ... | --no-sessions] [--no-auto-run] [--json]
+morph commit -m "message" --from-run <run_hash> [--measurement FILE|-]
 morph commit -m "message" --metrics '{"tests_passed":42,"tests_total":42}'
 morph commit -m "message" --allow-empty-metrics              # bypass policy.required_metrics
 morph commit -m "message" --new-cases id1,id2                # record introduced acceptance cases
@@ -658,11 +674,14 @@ morph commit -m "message" --new-cases id1,id2                # record introduced
 
 `morph add .` stages files and updates the staging index. `morph commit -m "message"` runs `git add -A` and `git commit`, then mirrors the Git commit into a Morph commit and attaches evidence. Neither command is required: a plain `git commit` is mirrored by the post-commit hook.
 
-`--pipeline` and `--eval-suite` are optional flags. When omitted, the commit carries the identity pipeline and an empty eval suite. When specified, `morph commit` validates:
+`--staged` commits only the existing Git index. Repeat `--session` to
+select pending receipts in the specified order. `--no-sessions` suppresses
+automatic selection. `--from-run` can attach an explicit run in either case.
+The Git hooks also accept `MORPH_SESSIONS` with comma-separated runs or
+`none`. A reservation binds selected runs to a Git SHA until the published
+mirror contains them. See [recovery](HARNESSES.md#recover-before-retrying-a-commit).
 
-- Pipeline graph integrity (DAG, valid node/edge kinds)
-- Eval suite presence and hash integrity
-- Uses **recorded** observed metrics (from external evaluation or prior `morph eval record`) to form the eval contract
+`--pipeline` overrides automatic prompt extraction. Both pipeline and suite can be supplied by hash.
 
 `--eval-suite <hash>` is optional: when omitted, the commit picks up `policy.default_eval_suite` so the suite registered by `morph eval add` flows into every commit automatically. Pass an explicit hash to override.
 
@@ -673,13 +692,13 @@ morph commit -m "message" --new-cases id1,id2                # record introduced
 - `contributors`: the run's agent (with role "primary") and any additional contributors
 - `observed_metrics`: copied from the Run when no explicit `--metrics` is given
 
-If the run hash points to a missing object, a non-Run object, or a Run whose trace cannot be resolved, commit creation fails with a clear error. When `--from-run` is omitted, provenance fields are absent.
+If the run hash points to a missing object, a non-Run object, or a Run whose trace cannot be resolved, commit creation fails with a clear error. Queued recordings and automatic evaluation runs can supply provenance even when `--from-run` is omitted.
 
-`--allow-empty-metrics` bypasses the commit-time policy gate. The default policy on a fresh repo requires `tests_total` and `tests_passed` (see §11.1); this flag is the documented escape hatch for genuinely metric-less commits (rebases, backports). It is recorded in the trace so reviewers can audit when the gate was skipped.
+`--allow-empty-metrics` bypasses the commit-time metrics requirement. A fresh working repository has relaxed defaults (§11.1).
 
 `--new-cases id1,id2` writes an `introduces_cases` annotation against the new commit. The case ids are caller-defined (typically `<spec_basename>:<case_name>` matching the suite). `morph merge-plan` reads these annotations and prints per-branch case provenance so a reviewer can see which acceptance cases each branch contributed.
 
-Morph does not run the eval suite; external tools do. Morph applies its **metrics validation layer** (aggregation, threshold checks) to reported scores.
+`morph commit` can run a configured `commit.test_command` and parse its results. External runners can also supply measurements.
 
 ## 6.5 Branching
 
@@ -693,22 +712,41 @@ morph checkout <name|hash>
 ## 6.6 Session ingestion
 
 ```
-morph session record [--prompt <text> --response <text> | --messages <json>] [--model-name <name>] [--agent-id <id>]
-morph session import <file> [--trace <file>] [--artifact <file>...]
+morph session record [--prompt <text> --response <text> | --messages <json|->] [--model-name <name>] [--agent-id <id>] [--session-id <id> --turn-id <id> [--revision N]] [--json]
+morph session import <file> [--trace <file>] [--artifact <file>...] [--json]
+morph session import <suite-export-directory> [--json]
+morph session status [<run>] [--json]
+morph session events <run> [--offset N] [--limit N] [--json]
+morph session export --mode jsonl (--run RUN ... | --all) [--metadata-only] [-o FILE]
+morph session import [--jsonl | --suite-native] FILE|- [--json]
+morph session list [--json]
+morph session show <run> [--with-trace] [--json]
 ```
 
-`morph session record` (Phase 4.1, v0.46+) is the primary user-facing
-command for recording an agent session as a Run + Trace pair from a
-single prompt/response or a structured message array. Used by hook
-scripts and automation to record IDE sessions without constructing the
-full Run JSON. Replaced `morph run record-session`, which was removed
-in Phase 4.3 (v0.48).
+For a harness, use `--messages -` and send a JSON array on stdin or wrap it as `{"messages":[...],"parameters":{...}}`. Each message has string `role` and `content`, optional `timestamp` and optional object `metadata`. Put structured values in metadata. The recorder maps content to `payload.text`, rejects a colliding metadata field and keeps the order. Only text events of kind `user` or `prompt` contribute to the source pipeline.
 
-`morph session import` (Phase 4.3, v0.48+) **ingests** a pre-built Run
-object (JSON). Does not execute any pipeline. External tools (IDE,
-agent, CI) produce the run and report it. Morph stores the Run, its
-Trace, and Artifacts. Replaced `morph run record`, which was removed in
-v0.48 along with the rest of the `morph run` namespace.
+Recording and direct Run JSON import queue runs for a local commit. JSON
+receipts report `run`, `trace`, `pipeline`, `prompts`, `session_id` and
+`queued`. A keyed submission adds `turn_id` and `revision`. The default
+revision is zero. Each next revision delivers new events and links its
+`previous_run`. Repeating the same key and body returns the stored run with
+`replayed:true`. A changed body at an accepted key fails. The key also
+includes the agent and optional subagent. `capture` describes known gaps,
+omissions and call/result matching. An unkeyed live submission gets a fresh
+`capture.observation_id`, so identical provider timestamps cannot collapse
+independent turns. Reported `parameters.agent_version` and
+`parameters.model_version` populate agent and environment versions. They
+default to `unknown`. Live harness recordings carry the version of Morph
+that made them and the local instance ID, when configured.
+
+Folder import reads Suite's Morph manifest and resolves placeholder
+references. Native Suite JSONL retains each exported record once under
+`payload.suite`. Neither queues historical sessions. The portable
+[Morph JSONL format](SESSION-STREAM.md) transfers selected sessions and
+validates the footer before publishing objects. Offset pages use
+zero-based positions within the stored trace and return `next_offset`.
+
+`session show --with-trace --json` emits one JSON document with the run's `trace` hash intact and the trace under `trace_data`. See [session tracking](SESSION-TRACKING.md) for the event schema, capture boundaries, Suite access controls and export examples.
 
 ## 6.7 Eval ingestion
 
@@ -756,6 +794,11 @@ binaries reject them as unrecognized subcommands.
   (`morph-record-checks.sh`, installed by `morph setup cursor`)
   shells out to this command.
 
+`morph eval run --json` and `morph_eval_run` return `success` and
+`exit_code` separately from the parsed `metrics`, `run` and `trace`.
+Only successful commands can be reused automatically. The CLI checks the
+[working candidate](EVAL-DRIVEN.md#5-commit-with-evidence) first.
+
 The same surface is exposed over MCP as `morph_record_eval`,
 `morph_eval_from_output`, `morph_eval_run`, `morph_add_eval_case`,
 `morph_eval_suite_from_specs`, `morph_eval_suite_show`, and
@@ -767,6 +810,7 @@ The same surface is exposed over MCP as `morph_record_eval`,
 
 ```
 morph merge-plan <branch>
+morph merge-plan <branch> --json
 morph merge-plan <branch> --retire 'old_metric1,old_metric2'
 ```
 
@@ -782,7 +826,12 @@ This command does not create a commit. It is the inspection/planning step.
 
 ### Merge execution
 
-The `morph merge` command runs in two modes. The **stateful** form is the default and matches Git's three-step lifecycle; the **single-shot** form is a backwards-compatible shortcut for scripts that already have the merged metrics in hand. In a Git working tree `morph merge` runs `git merge` and mirrors the result (see [MERGE.md](MERGE.md)); the steps below describe the store-level engine in `morph-core`.
+In a Git working tree, `morph merge` checks the incoming branch against the current branch or checks the supplied `--metrics` against both parents. It then runs Git and mirrors the result. Git handles file conflicts. Morph retains merge options across conflict resolution in `MERGE_REF.json`. See [MERGE.md](MERGE.md) for branch scores, overrides and limits.
+
+The following flows describe the lower-level store engine in `morph-core`.
+The stateful path stores the original comparison in `MERGE_COMPARISON.json`.
+In a Git checkout, `--continue` and `--abort` distinguish this state from
+`MERGE_REF.json` left by a Git merge.
 
 #### Stateful flow
 
@@ -816,18 +865,18 @@ morph merge <branch> -m <message> --pipeline <hash> --metrics '<json>' --retire 
 
 When the user supplies `--pipeline`, `--metrics`, and `-m` together, `morph merge` skips the stateful flow and calls `prepare_merge` + `execute_merge` directly. `--eval-suite` is optional: when omitted, the union of both parents' evaluation suites is computed automatically. `--retire` (comma-separated) drops the named metrics from the union suite before the dominance check (paper §5.3).
 
-In both flows the merge procedure is:
+The preflight checks the named prompts, reconciles the suite and applies
+explicit retirements before comparing surviving definitions. The comparison
+retains parent observations and score sources, the targets on surviving keys,
+direction and any conflicts. Supplied scores can include `--measurement FILE`.
+When dominance applies, the candidate must meet every surviving comparable
+target, including observed metrics outside the suite. A clean structural
+merge without an observation has empty `observed_metrics`. Resolving
+conflicts with `--continue` can supply a new observation. The saved targets
+alone never count as result scores.
 
-1. Resolve both parent commits (current HEAD and target branch).
-2. Combine evaluation suites: if `--eval-suite` is provided, use it; otherwise compute T = T1 ⊎ T2 (union by metric id).
-3. Apply metric retirement (if `--retire` is specified): remove retired metrics from the union suite.
-4. Record the bar: embed each parent's scores into V_T and record the best from either parent on every surviving metric.
-5. Validate **dominance**: the merged pipeline's observed metrics must meet or exceed both parents' `observed_metrics` on every surviving metric (direction-aware). Only metrics in the post-retirement union suite are checked. The check is skipped when `RepoPolicy.merge_policy = "none"` (see §11.1).
-6. Create merge commit if satisfied. The commit's `evidence_refs` is the deduped sorted union of both parents' `evidence_refs` (paper §5.1).
-
-If dominance is not achieved, merge aborts with a detailed explanation identifying which metric failed, the merged and parent values, and which parent was violated. Morph does not run evaluations; external tools do and report results.
-
-This realizes the paper's merge semantics (§5) and metric retirement (§5.3): merge candidate R must dominate both parents on every non-retired metric.
+See `5 of the paper and [Measurements](MEASUREMENTS.md) for the distinction
+between a branch check and an evaluation of the combined result.
 
 ## 6.9 Rollup (Squash)
 
@@ -917,7 +966,7 @@ Compares the file trees of two commits and reports added, deleted, and modified 
 
 ```
 morph inspect summary                      # overview of all runs in the repo
-morph inspect show <hash>                  # grouped steps (Run) or raw events (Trace); "all" iterates Runs
+morph inspect show <hash>                  # full events (Run or Trace), "all" iterates Runs
 morph inspect diagnose [<run_hash>]        # recording quality report (default: all runs)
 morph inspect export --mode <mode>         # export eval cases (prompt-only, with-context, agentic)
 morph inspect stats <trace_hash>           # detailed event-level statistics for a trace
@@ -970,19 +1019,13 @@ This aligns with THEORY.md §18, Axiom 8: reproducibility is behavioral, not byt
 
 # 8. IDE Adapter Contract (v0)
 
-IDE must emit:
+Use the native hooks, a plugin or the structured input in §6.6. A single integration should own each turn. Include the available instructions, model output, tool arguments and results, errors, stable IDs, timestamps, model information and usage. A custom harness can use the MCP tool `morph_record_session` and read the returned references with `morph_show`.
 
-- Prompt object definitions
-- Pipeline graph updates
-- Run execution metadata (runs, traces, metrics)
-- Filesystem diffs (working-space changes)
-- Environment descriptor
-
-**Primary write path:** Cursor MCP server. Cursor (or other IDEs) write to Morph via an MCP server that exposes morph-core operations as tools: record run, record eval, annotate. This is how the development environment reports execution evidence into Morph. The MCP `morph_stage` and `morph_commit` tools do not call Git; in a Git project, commit with `git commit` or the `morph commit` CLI.
-
-**Read path:** CLI. Users inspect history, status, annotations, and object contents via `morph log`, `morph status`, `morph annotations`, etc.
-
-Git is the source of truth for source history. Morph records evidence alongside it.
+For Git-backed changes, use Git, the Morph CLI or `morph_git_stage` plus
+`morph_commit` with `git_staged:true`. The default `morph_commit` and
+`morph_stage` operate on the Morph store alone. `morph_session_status`
+locates pending and published runs. `morph_session_events` pages through
+the trace. See [the harness contract](HARNESSES.md).
 
 ---
 
@@ -997,11 +1040,11 @@ How v0 satisfies each Morph axiom:
 | 3 | Pipeline Steps Compose Cleanly | Pipeline DAG with data/control edges; sequential via bind, parallel via independent subgraphs; identity pipeline as no-op |
 | 4 | Evaluation Suites are Explicit Contracts | EvalSuite objects define T with metrics (name, aggregation, threshold, direction) and fixture sources |
 | 5 | Scores are Partially Ordered | Observed metrics in commits form certificate vectors; dominance is componentwise with per-metric direction |
-| 6 | Merge Records Scores From Both Parents | Parent commits retain their `observed_metrics`; merge stores the merged candidate's metrics; merge flow computes union suite (with optional retirement), reference bar from parents, and requires dominance (see §6.8 notes) |
-| 7 | Environment is Part of the Record | Run `environment` + Commit `env_constraints` record full environment (model, version, params, toolchain) |
-| 8 | Reproducibility Means Re-Running the Checks | Reproducibility = eval contract preservation under declared environment, not byte equality |
-| — | Actor Model (paper §3.2) | `ActorRef` struct with id/type/env_config; attribution as sets of actors per pipeline node |
-| — | Review Nodes (paper §3.3) | `review` node kind for explicit acceptance/modification decisions with attribution |
+| 6 | Measured merges | Parent measurements define a target. Use supplied result scores to check it. |
+| 7 | Environment is part of the record | Run `environment` and Commit `env_constraints` record available environment data |
+| 8 | Reproducibility | Recheck behavior under declared conditions and tolerances |
+| — | Actor Model (paper §3.3) | `ActorRef` struct with id/type/env_config; attribution as sets of actors per pipeline node |
+| — | Review Nodes (paper §3.4) | `review` node kind for explicit acceptance/modification decisions with attribution |
 | — | Metric Retirement (paper §5.3) | `retire_metrics()` removes obsolete metrics from union suite during merge; `--retire` CLI flag |
 
 ---
@@ -1030,6 +1073,8 @@ Sync is content-addressed and minimal:
 - Determines which objects are reachable from the branch tip
 - Transfers only objects the destination lacks
 - Preserves object hashes exactly (no rewriting)
+
+The branch transfer also carries whole-commit certifications for reachable commits even if the branch tip is unchanged. SSH peers advertise `supports_certifications`. See [Multi-machine workflows](MULTI-MACHINE.md).
 
 The reachable closure from a commit includes: the commit, its tree and all entries recursively, the pipeline and its prompts/eval_suite/provenance refs, the eval contract suite, evidence_refs (runs, traces, and their transitive references), and parent commits recursively.
 
@@ -1089,9 +1134,9 @@ A repository-level policy is stored in `.morph/config.json` under the `"policy"`
 ```
 
 Fields:
-- **required_metrics**: Metric names that must be present on every commit (commit-time gate). `morph init` writes `["tests_total", "tests_passed"]` by default so commits without test results fail loudly. `morph commit --allow-empty-metrics` (or `morph_commit { allow_empty_metrics: true }`) bypasses the gate. `morph policy require-metrics <name>...` sets or clears the list (pass no names to disable).
+- **required_metrics**: Metric names that must be present on every commit (commit-time gate). A working repository starts with no required metrics. A bare repository starts with `["tests_total", "tests_passed"]`. `morph commit --allow-empty-metrics` (or `morph_commit { allow_empty_metrics: true }`) bypasses the gate. `morph policy require-metrics <name>...` sets or clears the list (pass no names to disable).
 - **thresholds**: Minimum values per metric (direction-aware).
-- **directions**: Override direction per metric ("maximize" default, or "minimize").
+- **directions** declares the order per metric. Conflicting measurement directions must be resolved before comparison.
 - **default_eval_suite**: Hash of the default eval suite for certification. Set automatically by `morph eval add` / `morph eval rebuild` (was `add-case` / `suite-from-specs` pre-v0.46) unless `--no-set-default` is passed.
 - **merge_policy**: `"dominance"` (default) requires behavioral dominance at merge. Setting it to `"none"` opts out of the dominance gate — useful during rapid prototyping when behavioral evidence has not caught up to the structural change. Both `morph-core::merge::execute_merge` and `morph-core::merge_flow::continue_merge` honor this setting.
 - **ci_defaults**: Default CI runner metadata.
@@ -1111,7 +1156,8 @@ Certification does not execute evaluations. External tools (CI, test runners, hu
 `morph gate` checks whether a commit satisfies the project's behavioral policy:
 1. Verifies required metrics exist (in commit or certification).
 2. Verifies thresholds are met.
-3. Verifies the commit has a passing certification annotation.
+3. Requires the latest whole-commit certification to pass. A later failure supersedes a pass. An origin listed in `exempt_origins` is exempt only until the first certification.
+4. Checks any measured result against its frozen comparison. Use `morph comparison REF --json` to inspect the evidence separately.
 
 Gate is read-only and suitable for CI blocking steps. Exit code 0 = pass, 1 = fail.
 
@@ -1124,7 +1170,8 @@ morph policy set <file>                 # set policy from JSON file
 morph policy set-default-eval <hash>    # set default eval suite
 morph policy require-metrics <name>...  # replace required_metrics (empty list disables)
 morph certify --metrics-file <file>     # certify HEAD or --commit <hash>
-morph certify --metrics-file <file> --json  # JSON output for CI
+morph certify --metrics-file <file> [--measurement FILE|-] --json
+morph comparison [REF] [--json]
 morph gate                              # gate check on HEAD
 morph gate --commit <hash> --json       # gate check with JSON output
 ```
@@ -1147,19 +1194,21 @@ morph gate --commit <hash> --json       # gate check with JSON output
 - Policy enforcement at network level
 - Advanced statistical testing (two-sample equivalence, Bayesian comparison)
 - Federated merge verification
-- Network-based remote transport (HTTP, SSH)
+- HTTP object synchronization. The SSH transport is in §17.5.
 
 ---
 
 # 13. v0 Success Criteria
 
-Morph v0 is successful if:
+The following checks define a successful implementation.
 
-- Pipelines can be versioned as first-class objects
-- Runs are recorded as execution receipts with full environment
-- Traces capture typed, addressable events
+- Each recorded prompt can be recovered exactly by hash, including whitespace.
+- A sequence preserves instruction order and repeated occurrences across commits and sync.
+- Changing the reply leaves the prompt identity unchanged.
+- Runs record the available environment and evidence.
+- A harness can round-trip full supported prompts, replies and structured tool events through stdin and JSON.
 - Annotations can attach feedback, bookmarks, tags, and notes to any object
-- Merge is behaviorally gated (dominance, not just structural)
+- Measured merges can be checked against comparable parent scores.
 - IDE integration works via the adapter contract
 - Git users feel comfortable with the CLI
 - Agent-generated patches are accountable (agent identity in runs)
@@ -1169,18 +1218,7 @@ Morph v0 is successful if:
 
 # 14. Guiding Constraint
 
-If something feels too clever, remove it.
-
-v0 must:
-
-- Be coherent
-- Be minimal
-- Preserve Git mental models
-- Satisfy the Morph axioms
-
-Complexity can grow later.
-
-Correct foundations cannot.
+Preserve familiar Git operations for humans. Give a harness a way to submit events, check the result and retrieve the full record without parsing human-readable output.
 
 ---
 
@@ -1196,7 +1234,7 @@ The reference v0 implementation is in Rust.
 |---|---|
 | `morph-core` | Library: object model, storage, hashing, commits, metrics, trees, migration |
 | `morph-cli` | CLI: read path + manual writes (`morph init`, `add`, `commit`, `log`, ...) |
-| `morph-mcp` | Cursor MCP server: primary write path from the IDE |
+| `morph-mcp` | MCP server for harnesses and IDEs |
 | `morph-serve` | Hosted service: `morph serve` (multi-repo JSON API + browser UI) and `morph visualize` (single-repo alias), with behavioral status derivation and org-level policy |
 | `morph-e2e` | End-to-end Cucumber scenarios that drive the real `morph` CLI against a temp filesystem |
 

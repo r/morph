@@ -1,0 +1,67 @@
+# A test result is evidence for a particular candidate.
+- name: measurement_freshness_tracks_git_index_and_unstaged_edits
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import pathlib,subprocess,json
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        def score():
+            return m('eval','run','--runner','cargo','--','printf','test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n').decode().strip()
+        def commit(*args):
+            m('commit','-m','candidate',*args)
+            return json.loads(m('show','HEAD'))['eval_contract']['observed_metrics']
+        def stage():
+            subprocess.check_call(['git','add','--',str(f)])
+        f=pathlib.Path('a name\nwith newline')
+        f.write_text('1')
+        stage()
+        score()
+        f.write_text('2')
+        stage()
+        assert not commit('--staged')
+        f.write_text('3')
+        score()
+        f.write_text('4')
+        assert not commit()
+        f.write_text('5')
+        score()
+        assert commit()['tests_passed']==7
+        f.write_text('6')
+        stage()
+        f.write_text('7')
+        score()
+        assert not commit('--staged')
+        assert subprocess.check_output(['git','show','HEAD:'+str(f)])==b'6'
+        stage()
+        score()
+        assert commit('--staged')['tests_passed']==7
+        PY
+
+- name: measurement_freshness_does_not_reuse_failed_command_or_interrupted_test
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, subprocess, pathlib
+        def m(*a, check=True):
+            return subprocess.run(['morph',*a],capture_output=True,check=check)
+        def runner(end):
+            pathlib.Path('.morph/run.py').write_text('print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",flush=True)\n'+end)
+        m('config','commit.test_command','python3 .morph/run.py')
+        runner('raise SystemExit(1)')
+        for _ in range(2):
+            failure=m('commit','-m','failed',check=False)
+            assert failure.returncode and b'commit.test_command' in failure.stderr,failure
+        runner('import os,signal; os.kill(os.getpid(),signal.SIGTERM)')
+        failure=m('commit','-m','interrupted',check=False)
+        assert failure.returncode and b'commit.test_command' in failure.stderr,failure
+        failure=m('eval','run','--runner','cargo','--','python3','.morph/run.py',check=False)
+        assert failure.returncode and len(failure.stdout.strip())==64,failure
+        evidence=json.loads(m('session','show',failure.stdout.strip().decode(),'--with-trace','--json').stdout)
+        assert '1 passed' in evidence['trace_data']['events'][0]['payload']['text']
+        assert not pathlib.Path('.morph/LAST_RUN.json').exists()
+        assert subprocess.run(['git','rev-parse','--verify','HEAD'],capture_output=True).returncode
+        runner('raise SystemExit(0)')
+        m('commit','-m','success')
+        assert json.loads(m('show','HEAD').stdout)['eval_contract']['observed_metrics']['tests_passed']==1
+        PY

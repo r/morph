@@ -1,0 +1,244 @@
+# Stable names keep the editable order and identity distinct from executions.
+- name: named_prompts_roundtrip_exact_text_and_diff_by_name
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        def m(*a,**kw):
+            return subprocess.check_output(['morph',*a],**kw)
+        def doc(items):
+            return [dict(name=n,text=t) for n,t in items]
+        def put(items):
+            return json.loads(m('prompt','write','-','--json',input=json.dumps(doc(items)).encode()))
+        def materialize(ref):
+            return json.loads(m('prompt','show',ref,'--manifest'))
+        text=' hello λ\n'*27000
+        base=[('plan/inspect',text),('write','same'),('test','same')]
+        p=put(base)
+        assert put(base)==p and materialize(p['pipeline'])==doc(base)
+        assert p['prompts'][1]['hash']==p['prompts'][2]['hash']
+        assert [e['name'] for e in p['prompts']]==[k for k,v in base]
+        after=[('start','x'),base[0],('write','changed\n'),base[2]]
+        q=put(after)
+        diff=json.loads(m('prompt','diff',p['pipeline'],q['pipeline'],'--json'))
+        assert diff['changed'] and {c['name']:c['kind'] for c in diff['changes']}=={'start':'added','write':'modified'}
+        human=m('prompt','diff',p['pipeline'],q['pipeline'])
+        assert b'write' in human and b'-same' in human and b'+changed' in human and text.encode() not in human
+        swapped=put([base[0],base[2],base[1]])
+        delta=json.loads(m('prompt','diff',p['pipeline'],swapped['pipeline'],'--json'))
+        assert delta['changed'] and {c['kind'] for c in delta['changes']}=={'moved'}
+        for bad in [base+[base[0]],[('../file','bad')],[('','x')],[('a\nb','x')],[('a//b','x')]]:
+            result=subprocess.run(['morph','prompt','write','-'],input=json.dumps(doc(bad)).encode(),capture_output=True)
+            assert result.returncode and not result.stdout,bad
+        assert materialize(put([])['pipeline'])==[]
+        PY
+
+- name: named_prompts_three_way_reorders_insertions_and_conflicts
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        def put(order,**changes):
+            entries=[dict(name=k,text=changes.get(k,k)) for k in order]
+            return subprocess.check_output(['morph','prompt','write','-'],input=json.dumps(entries).encode()).strip().decode()
+        base=put('abc')
+        def merge(one,two,conflict=None):
+            r=subprocess.run(['morph','prompt','merge',base,one,two,'--json'],capture_output=True)
+            v=json.loads(r.stdout)
+            if conflict:
+                assert r.returncode and not v['clean'] and v['pipeline'] is None
+                assert conflict in [x['kind'] for x in v['conflicts']],v
+            else:
+                assert not r.returncode and v['clean'] and v['pipeline'] and not v['conflicts'],v
+                assert v['prompts']==json.loads(subprocess.check_output(['morph','prompt','show',v['pipeline'],'--manifest']))
+            return v
+        a,b=put('axbc',a='old\n'),put('abyc',c='new\n')
+        both=merge(a,b)
+        assert ''.join(e['name'] for e in both['prompts'])=='axbyc'
+        assert [e['text'] for e in both['prompts']]==['old\n','x','b','y','new\n']
+        assert merge(b,a)['pipeline']==both['pipeline']
+        assert merge(put('axbc'),put('aybc'))['pipeline']==merge(put('aybc'),put('axbc'))['pipeline']
+        assert merge(put('bac'),put('abc',b='fixed'))['prompts'][0]==dict(name='b',text='fixed')
+        assert merge(put('bc'),base)['pipeline']==put('bc')
+        assert merge(put('abc',a='A'),put('abc',a='A'))['pipeline']==put('abc',a='A')
+        c=merge(put('abc',a='left'),put('abc',a='right'),'edit/edit')['conflicts'][0]
+        assert c['name']=='a' and [c[k] for k in ['base','ours','theirs']]==['a','left','right']
+        merge(put('ac'),put('abc',b='changed'),'delete/edit')
+        merge(put('axbc'),put('axbc',x='other'),'add/add')
+        merge(put('bac'),put('acb'),'order')
+        merge(put('axbc'),put('abxc'),'order')
+        PY
+
+- name: named_prompts_branch_merge_retains_both_runs_without_measurement
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        def m(*a,**kw):
+            return subprocess.check_output(['morph',*a],**kw)
+        def put(*names):
+            return m('prompt','write','-',input=json.dumps([{'name':s,'text':s.upper()} for s in names]).encode()).decode().strip()
+        def snapshot():
+            return json.loads(m('prompt','show','HEAD','--manifest'))
+        def commit(name,p):
+            r=json.loads(m('session','record','--prompt',name,'--response','answer','--json'))
+            m('commit','--pipeline',p,'-m',name,'--metrics','{"accuracy":1}','--json')
+            assert json.loads(m('prompt','show','HEAD','--recorded','--json'))[0]['text']==name
+            return r
+        commit('start',put('prep','finish'))
+        m('branch','left')
+        m('checkout','left')
+        a=commit('topic',put('prep','audit','finish'))
+        m('checkout','main')
+        b=commit('main change',put('prep','finish','verify'))
+        plan=json.loads(m('merge-plan','left','--json'))
+        assert plan['prompts']['clean'] and plan['prompts']['conflicts']==[]
+        assert b'prompt' in m('merge-plan','left').lower()
+        m('merge','left')
+        parent=json.loads(m('show','HEAD'))
+        assert [e['name'] for e in snapshot()]==['prep','audit','finish','verify']
+        assert len(parent['parents'])==2 and parent['eval_contract']['observed_metrics']=={}
+        for run in (a,b):
+            assert {run['run'],run['trace']} <= set(parent['evidence_refs'])
+        assert {e['text'] for e in json.loads(m('prompt','show','HEAD','--recorded','--json'))}=={'topic','main change'}
+        subprocess.check_call(['git','commit','--allow-empty','-qm','no prompt changes'])
+        assert json.loads(m('show','HEAD'))['pipeline']==parent['pipeline']
+        PY
+
+- name: named_prompts_branch_conflict_requires_explicit_resolution_before_git_moves
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import subprocess,json
+        def m(*a,**kw):
+            return subprocess.check_output(['morph',*a],**kw)
+        def put(text):
+            return m('prompt','write','-',input=json.dumps([{'name':'build/run','text':text}]).encode()).decode().strip()
+        def commit(s):
+            m('commit','--pipeline',put(s),'-m',s,'--allow-empty-metrics')
+        commit('base')
+        m('branch','topic')
+        m('checkout','topic')
+        commit('other')
+        m('checkout','main')
+        commit('us')
+        head=m('show','HEAD')
+        git=lambda:subprocess.check_output(['git','rev-parse','HEAD'])
+        sha=git()
+        report=json.loads(m('merge-plan','topic','--json'))['prompts']
+        assert not report['clean'] and report['conflicts'][0]['name']=='build/run'
+        failure=subprocess.run(['morph','merge','topic'],capture_output=True)
+        assert failure.returncode and b'build/run' in failure.stderr and b'--pipeline' in failure.stderr,failure
+        assert head==m('show','HEAD') and git()==sha
+        chosen=put('resolved')
+        m('merge','topic','--pipeline',chosen)
+        assert json.loads(m('show','HEAD'))['pipeline']==chosen
+        assert json.loads(m('prompt','show','HEAD','--json'))[0]['text']=='resolved'
+        PY
+
+- name: named_prompts_preserve_authored_snapshots_across_rewrite_and_bad_override
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import subprocess,json,pathlib
+        def m(*a,**kw):
+            return subprocess.check_output(['morph',*a],**kw)
+        def git(*a):
+            return subprocess.check_output(['git',*a])
+        def commit(s):
+            p=json.loads(m('prompt','write','-','--json',input=json.dumps([{'name':'build','text':s}]).encode()))
+            m('commit','--pipeline',p['pipeline'],'-m',s,'--allow-empty-metrics')
+            return p
+        def check(p):
+            assert json.loads(m('show','HEAD'))['pipeline']==p['pipeline']
+        base=commit('base')
+        m('branch','feature')
+        m('checkout','feature')
+        pathlib.Path('f').write_text('change')
+        topic=commit('topic')
+        bad=subprocess.run(['morph','commit','-m','bad','--pipeline',topic['prompts'][0]['hash'],'--allow-empty-metrics'],capture_output=True)
+        assert bad.returncode and b'pipeline' in bad.stderr
+        check(topic)
+        git('commit','-qm','amended','--amend','--allow-empty')
+        check(topic)
+        m('checkout','main')
+        pathlib.Path('g').write_text('other work')
+        git('add','g')
+        git('commit','-qm','other work')
+        check(base)
+        m('checkout','feature')
+        git('rebase','main')
+        check(topic)
+        PY
+
+- name: named_prompts_two_branches_can_share_a_git_sha_without_losing_receipts
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,os,subprocess
+        env=dict(os.environ, GIT_AUTHOR_DATE='2026-08-01T00:00:00+00:00',GIT_COMMITTER_DATE='2026-08-01T00:00:00+00:00')
+        def m(*a,**kw):
+            return subprocess.check_output(['morph',*a],env=env,**kw)
+        def put(s):
+            return m('prompt','write','-',input=json.dumps([{'name':x,'text':x} for x in s]).encode()).decode().strip()
+        def head():
+            return json.loads(m('show','HEAD'))
+        def commit(s):
+            r=json.loads(m('session','record','--prompt',s,'--response','ok','--json'))
+            c=json.loads(m('commit','--session',r['run'],'--pipeline',put(s),'-m','same message','--allow-empty-metrics','--json'))
+            assert r['run'] in head()['evidence_refs'] and head()['pipeline']==put(s)
+            return head()['git_origin_sha'],c['hash'],r['run']
+        commit('ad')
+        m('branch','side')
+        m('checkout','side')
+        other=commit('abd')
+        m('checkout','main')
+        own=commit('acd')
+        assert own[0]==other[0] and own[1]!=other[1]
+        for branch,r in [('side',other),('main',own)]:
+            subprocess.check_call(['git','checkout','-q',branch])
+            m('reference-sync')
+            assert r[2] in head()['evidence_refs']
+        m('merge','side')
+        assert set(head()['parents'])=={own[1],other[1]}
+        assert {own[2],other[2]} <= set(head()['evidence_refs'])
+        assert head()['pipeline']==put('abcd')
+        assert not json.loads(m('session','status','--json'))['pending']
+        m('reference-sync')
+        assert head()['pipeline']==put('abcd')
+        m('commit','-m','later','--allow-empty-metrics')
+        assert head()['pipeline']==put('abcd')
+        PY
+
+- name: named_prompts_pull_rejects_competing_edits_before_writes_then_accepts_resolution
+  init: false
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        a,b=pathlib.Path('a').absolute(),pathlib.Path('b').absolute()
+        def m(work,*args,**kw):
+            return subprocess.check_output(['morph',*args],cwd=work,**kw)
+        def create(work,v):
+            return m(work,'prompt','write','-',input=json.dumps([dict(name='title',text=v)]).encode()).decode().strip()
+        def save(work,name):
+            m(work,'commit','-m',name,'--pipeline',create(work,name),'--allow-empty-metrics')
+        for path in (a,b):
+            path.mkdir()
+            m(path,'init','--git-init','--no-agent-capture')
+        save(a,'original')
+        m(b,'remote','add','origin',str(a))
+        m(b,'pull','origin','main')
+        (a/'remote.txt').write_text('hello')
+        save(a,'remote')
+        save(b,'local')
+        before=m(b,'show','HEAD')
+        args=['pull','origin','main','--merge']
+        r=subprocess.run(['morph',*args],cwd=b,capture_output=True)
+        assert r.returncode and b'title' in r.stderr and b'--pipeline' in r.stderr,r
+        assert before==m(b,'show','HEAD') and not (b/'remote.txt').exists() and not (b/'.morph/MERGE_HEAD').exists()
+        resolution=create(b,'chosen')
+        m(b,*args,'--pipeline',resolution)
+        assert json.loads(m(b,'show','HEAD'))['pipeline']==resolution
+        assert (b/'remote.txt').read_text()=='hello'
+        PY

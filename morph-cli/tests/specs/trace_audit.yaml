@@ -1,0 +1,163 @@
+# CLI audit views must show what was actually delivered. Context and tool
+# arguments can exist only in structured metadata.
+- name: trace_audit_reads_complete_events_in_order
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, subprocess
+        msg = [
+            {'role':'system','content':'setting'},
+            {'role':'user','content':'λ'*4200+' last-prompt'},
+            {'role':'tool_call','content':'edit','metadata':{'call_id':'invoke-9','input':{'old':'before','new':'β'*3400+' last-edit'}}},
+            {'role':'tool_result','content':'result','metadata':{'call_id':'invoke-9','output':['γ'*3581+' last-output'],'error':{'reason':'last-error'}}},
+            {'role':'file_edit','content':'δ'*8192+' last-file','metadata':{'path':'script'}},
+            {'role':'assistant','content':'ε'*4096+' last-reply'},
+            {'role':'custom','content':'\x1b]0;unsafe\x07','metadata':{'info':'last-extra'}}
+        ]
+        def m(*a,body=None):
+            return subprocess.check_output(['morph',*a],input=body).decode()
+        r=json.loads(m('session','record','--messages','-','--json',body=json.dumps(msg).encode()))
+        for cmd in [('inspect','show',r['trace']),('inspect','show',r['run']),('inspect','show','all'),('session','show',r['run'],'--with-trace')]:
+            lines=m(*cmd)
+            previous=-1
+            for part in ['setting','last-prompt','invoke-9','last-edit','last-output','last-file','last-reply','last-extra']:
+                assert lines.find(part)>previous, (cmd,part)
+                previous=lines.find(part)
+            assert 'last-error' in lines and '\x1b' not in lines and '\x07' not in lines
+        t=json.loads(m('show',r['trace']))
+        assert t['events'][-1]['payload']['text']==msg[-1]['content']
+        PY
+
+- name: trace_audit_reports_broken_output_without_panicking
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, subprocess
+        body=json.dumps([{'role':'user','content':'z'*1100000}]).encode()
+        r=json.loads(subprocess.check_output(['morph','session','record','--messages','-','--json'],input=body))
+        for args in [('show',r['trace']),('inspect','show',r['trace']),('prompt','show',r['run']),('session','show',r['run'],'--with-trace')]:
+            child=subprocess.Popen(['morph',*args],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            child.stdout.close()
+            err=child.stderr.read()
+            assert child.wait()!=0 and b'panicked' not in err,(args,err)
+        PY
+
+- name: trace_audit_pages_and_exports_existing_pretty_objects
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, pathlib, subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        r=json.loads(m('session','record','--prompt','one','--response','two','--json'))
+        h=r['trace']
+        p=pathlib.Path('.morph/objects',h[:2],h[2:]+'.json')
+        trace=json.loads(p.read_text())
+        p.write_text(json.dumps(trace,indent=2))
+        first=json.loads(m('session','events',r['run'],'--json','--limit','1'))
+        assert first['next_offset']==1 and first['events']==trace['events'][:1]
+        last=json.loads(m('session','events',r['run'],'--json','--offset','1'))
+        assert last['next_offset'] is None and last['events']==trace['events'][1:]
+        assert b'two' in m('session','export','--mode','jsonl','--run',r['run'])
+        p.write_text(p.read_text().replace('"two"','"changed"'))
+        for args in [('session','events',r['run']),('inspect','show',r['run']),('inspect','show',h)]:
+            assert subprocess.run(['morph',*args],capture_output=True).returncode,args
+        PY
+
+- name: trace_audit_preserves_decimal_metrics_and_nested_tool_values
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        def m(*a, data=None):
+            return subprocess.check_output(['morph',*a],input=data)
+        def show(h):
+            return json.loads(m('show',h))
+        rate=46/47
+        report="test result: FAILED. 46 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+        cmd=['morph','eval','run','--runner','cargo','--json','--','python3','-c','print('+repr(report)+');raise SystemExit(1)']
+        p=subprocess.run(cmd,capture_output=True)
+        assert p.returncode==1,p
+        receipt=json.loads(p.stdout)
+        assert receipt['metrics']['pass_rate']==rate
+        assert show(receipt['run'])['metrics']==receipt['metrics'],receipt
+        assert report in json.loads(m('session','events',receipt['run']))['payload']['text']
+        msg=[{'role':'tool_result','content':'measured','metadata':{'values':[rate,1.0000000000000002]}}]
+        r=json.loads(m('session','record','--messages','-','--json',data=json.dumps(msg).encode()))
+        assert show(r['trace'])['events'][0]['payload']['values']==msg[0]['metadata']['values']
+        data=m('session','export','--mode','jsonl','--run',receipt['run'],'--run',r['run'])
+        imported=json.loads(m('session','import','-','--json',data=data))
+        assert [x['run'] for x in imported['runs']]==[receipt['run'],r['run']]
+        PY
+
+- name: trace_audit_publishes_private_complete_eval_exports
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,os,pathlib,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        def record(agent):
+            return json.loads(m('session','record','--agent-id',agent,'--model-name',agent,'--prompt','q','--response','a','--json'))
+        a,b=record('early'),record('late')
+        out=pathlib.Path('.git/examples.json')
+        out.write_text('different')
+        out.chmod(0o644)
+        for verb in ('session','inspect'):
+            m(verb,'export','--mode','agentic','-o',out)
+            assert not (out.stat().st_mode & 0o077)
+            assert {c['run_hash'] for c in json.loads(out.read_bytes())}=={a['run'],b['run']}
+        expected=out.read_bytes()
+        h=b['trace']
+        p=pathlib.Path('.morph/objects',h[:2],h[2:]+'.json')
+        p.write_text(p.read_text().replace('"a"','"edited"'))
+        for verb in ('session','inspect'):
+            failed=subprocess.run(['morph',verb,'export','--mode','agentic','-o',out],capture_output=True)
+            assert failed.returncode and b'hash mismatch' in failed.stderr,failed
+            assert out.read_bytes()==expected
+            one=json.loads(m(verb,'export','--mode','agentic','--agent','early'))
+            assert len(one)==1 and one[0]['run_hash']==a['run']
+        PY
+
+- name: trace_audit_browser_uses_its_bound_port_and_shows_pending_turns_and_commit_links
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import http.client,json,re,select,subprocess
+        def m(*args):
+            return json.loads(subprocess.check_output(['morph',*args,'--json']))
+        receipt=m('session','record','--session-id','job-alpha','--turn-id','step-<1>','--prompt','private body','--response','ok')
+        service=subprocess.Popen(['morph','serve','--interface','127.0.0.1','--port','0'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+        try:
+            assert select.select([service.stdout],[],[],10)[0], 'no readiness message'
+            line=service.stdout.readline()
+            match=re.search(rb'http://127\.0\.0\.1:([0-9]+)',line)
+            assert match and int(match[1])>0,line
+            conn=http.client.HTTPConnection('127.0.0.1',int(match[1]),timeout=5)
+            def get(path):
+                conn.request('GET',path)
+                response=conn.getresponse()
+                body=response.read()
+                assert response.status==200,(response.status,body[:160])
+                return body
+            def pending():
+                data=get('/api/repos/default/runs')
+                assert b'private body' not in data
+                r,=json.loads(data)['runs']
+                assert r['hash']==receipt['run'] and r['session_id']=='job-alpha'
+                assert r['turn_id']=='step-<1>' and r['revision']==0
+                return r['queued']
+            assert pending()
+            assert json.loads(get('/api/repos/default/commits'))['commits']==[]
+            commit=m('commit','--staged','--session',receipt['run'],'-m','audit','--metrics','{"passed":3}')
+            assert not pending()
+            summary,=json.loads(get('/api/repos/default/commits'))['commits']
+            assert summary['hash']==commit['hash'] and receipt['run'] in summary['evidence_refs']
+            assert summary['metric_count']==1
+            html=get('/')
+            assert b'Search trace' in html and b'Event type' in html and b'private body' not in html
+            conn.close()
+        finally:
+            service.terminate()
+            service.wait(timeout=5)
+        PY

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Morph — Hosted Inspection</title>
+  <title>Morph · Prompt history</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -11,7 +11,7 @@
       font-family: ui-sans-serif, system-ui, sans-serif;
       background: #0f0f12;
       color: #e4e4e7;
-      min-height: 100vh;
+      height: 100dvh;
       display: flex;
       flex-direction: column;
     }
@@ -23,7 +23,7 @@
     }
     header a { color: inherit; text-decoration: none; }
     header .nav-link { font-size: 0.85rem; font-weight: normal; color: #3b82f6; }
-    header select { background: #18181b; color: #e4e4e7; border: 1px solid #3f3f46; border-radius: 4px; padding: 0.25rem 0.5rem; font-size: 0.8rem; }
+    header select { max-width: 100%; background: #18181b; color: #e4e4e7; border: 1px solid #3f3f46; border-radius: 4px; padding: 0.25rem 0.5rem; font-size: 0.8rem; }
     main {
       flex: 1;
       display: flex;
@@ -39,16 +39,47 @@
       border-radius: 8px; cursor: pointer;
       border: 1px solid transparent; background: #18181b;
     }
+    button.commit-card { display: block; color: inherit; font: inherit; text-align: left; width: 100%; }
+    .run-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .badge-pending { background: #1e3a5f; color: #bfdbfe; }
+    .trace-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; max-width: 65rem; margin: 1rem 0; }
+    .trace-filter input, .trace-filter select { min-width: 0; color: inherit; background: #18181b;
+      border: 1px solid #52525b; border-radius: .4rem; padding: .55rem .75rem; font: inherit; font-size: .87rem; }
+    .trace-filter input { flex: 1 1 16rem; }
+    .trace-filter input::placeholder { color:#a1a1aa; }
+    #trace-count { font-size:.8rem; color:#b6b6bf; }
     .commit-card:hover { background: #27272a; }
     .commit-card.selected { border-color: #3b82f6; background: #1e3a5f33; }
     .commit-hash { font-family: ui-monospace, monospace; font-size: 0.7rem; color: #71717a; }
     .commit-msg { font-size: 0.9rem; margin-top: 0.2rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .commit-meta { font-size: 0.75rem; color: #a1a1aa; margin-top: 0.15rem; }
     .badge { display: inline-block; font-size: 0.65rem; padding: 0.1rem 0.35rem; border-radius: 3px; color: #fff; margin-left: 0.4rem; vertical-align: middle; }
-    .badge-version { background: #3b82f6; }
-    .badge-pre-tree { background: #71717a; }
-    .badge-certified { background: #22c55e; }
-    .badge-merge { background: #a855f7; }
+    .badge-certified { background: #14532d; color: #bbf7d0; }
+    .history-title { font-size:.72rem; letter-spacing:.06em; text-transform:uppercase; font-weight:600; color:#a1a1aa; margin:.5rem .75rem .75rem; }
+    .commit-line { font-size:.8rem; line-height:1.8; color:#b6b6bf; }
+    .commit-line code { font-size:.79rem; color:#e4e4e7; }
+    .commit-details { margin: .9rem 0; }
+    .commit-details dl { display:grid; grid-template-columns:auto 1fr; gap:.7rem; padding:.5rem .9rem; margin:0; }
+    .commit-details dt { color:#a1a1aa; font-size:.82rem; }
+    .commit-details dd { min-width:0; margin:0; }
+    .message { white-space: pre-wrap; font: inherit; line-height:1.5; }
+    .branch { color:#a1a1aa; font-weight:400; font-size:.8rem; margin-left:auto; display:flex; gap:.5rem; align-items:center; min-width:0; }
+    .branch select { min-width:0; }
+    #detail > .section, #detail > .actions, #detail > details, #detail > .status-box { max-width: 65rem; }
+    .status-title { font-size:.84rem; margin:.8rem 0 1.1rem; }
+    .status-title.pass {color:#86efac;} .status-title.fail {color:#fca5a5;}
+    #detail .gate {margin: .3rem 0 1.35rem; font-size:.83rem; line-height:1.65;}
+    #detail .gate ul { padding-bottom:.65rem; }
+    #detail .gate summary { margin:0; }
+    .delta > div { padding:.5rem .6rem; }
+    .delta pre { white-space:pre-wrap; font:.87rem/1.6 ui-monospace,monospace; margin:.5rem .3rem; max-height:48vh; overflow:auto; }
+    .removed { background:#450a0a42; border-left:3px solid #f87171; }
+    .added { background:#052e1644; border-left:3px solid #4ade80; }
+    .removed strong { color:#fca5a5; }
+    .added strong { color:#86efac; }
+    .delta strong { font: .8rem ui-monospace,monospace; }
+    .capture-alert { background: #fbbf241a; color: #fcd34d; border: 1px solid #fbbf2444; }
+    .badge-merge { background: #4c1d95; color:#ede9fe; }
     .badge-uncertified { background: #ef4444; font-size: 0.6rem; }
     .no-tree-label { font-size: 0.7rem; color: #f59e0b; margin-left: 0.4rem; }
     #detail {
@@ -61,6 +92,17 @@
     #detail .hash a:hover { text-decoration: underline; }
     .metrics { display: flex; flex-wrap: wrap; gap: 0.5rem; }
     .metric { padding: 0.25rem 0.5rem; background: #27272a; border-radius: 4px; font-size: 0.8rem; }
+    .comparison { border: 1px solid #3f3f46; border-radius: 8px; margin: .65rem 0; overflow: hidden; }
+    .comparison .status-box { margin: 0; border: none; border-radius: 0; line-height: 1.65; }
+    .comparison .status-pass strong {color: #86efac;}
+    .comparison .status-fail strong {color: #fca5a5;}
+    .comparison table {width: 100%; text-align: left; font-size: .85rem; border-collapse: collapse; table-layout: fixed;}
+    .comparison td, .comparison th {padding: .6rem .8rem; border-top: 1px solid #3f3f46; font-variant-numeric: tabular-nums;}
+    .comparison th {font-size: .75rem; color:#a1a1aa; font-weight: 500;}
+    .comparison tr td:first-child {font-family: ui-monospace, monospace;}
+    .comparison td.pending {color:#a1a1aa;}
+    .score-row {font-size:.85rem; padding:.4rem .9rem .7rem; line-height:1.65;}
+    .score-info {color:#b6b6bf; font-size:.8rem;}
     .metric.pass { border-left: 3px solid #22c55e; }
     .metric.fail { border-left: 3px solid #ef4444; }
     .status-box { padding: 0.75rem; border-radius: 8px; margin-bottom: 0.5rem; font-size: 0.85rem; }
@@ -89,13 +131,38 @@
     .evidence-list li a { color: #3b82f6; text-decoration: none; }
     .contributors { display: flex; flex-wrap: wrap; gap: 0.5rem; }
     .contributor { padding: 0.2rem 0.5rem; background: #27272a; border-radius: 4px; font-size: 0.8rem; }
+    #detail, main { min-width: 0; min-height: 0; }
+    #detail { padding: clamp(1rem, 3vw, 2.5rem); overflow-wrap: anywhere; }
+    #detail h1 { font-size: 1.2rem; margin: .25rem 0 .75rem; }
+    #detail a, header .nav-link, #detail .hash a { color: #93c5fd; }
+    .commit-hash, .empty-detail { color: #aaaab4; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin: .85rem 0 1.25rem; }
+    .actions a, .actions button { font: inherit; font-size: .85rem; border: 1px solid #3f3f46; background: #18181b;
+      border-radius: 6px; padding: .45rem .8rem; cursor: pointer; color: #d4d4d8; text-decoration: none; }
+    .actions a:hover, .actions button:hover, summary:hover { background: #27272a; }
+    details { border-left: 2px solid #52525b; margin: .35rem 0; }
+    details.instruction { border-color: #60a5fa; }
+    details.failure { border-color: #f87171; }
+    summary { padding: .7rem .9rem; cursor: pointer; font-size: .9rem; }
+    .event-meta { font: .75rem ui-monospace, monospace; color: #a1a1aa; margin-left: .75rem; }
+    .prompt-body { margin: 0 .6rem .6rem; padding: 1rem; line-height: 1.55; max-height: 55vh; overflow: auto; }
+    @media(max-width: 720px) {
+      header { flex-wrap: wrap; gap:.6rem; }
+      label.branch { margin-left:0; flex: 1 1 auto; }
+      .event-meta { display: block; margin: .35rem 0 0 1rem; }
+      .actions { gap: .45rem; }
+      .actions a, .actions button { font-size: .8rem; padding: .45rem .55rem; }
+      main { flex-direction: column; }
+      #strip { width: 100%; max-height: 28vh; border-bottom: 1px solid #3f3f46; }
+    }
   </style>
 </head>
 <body>
   <header>
-    <a href="/">Morph Hosted Inspector</a>
+    <a href="/">Morph · Prompt history</a>
     <a href="/graph" class="nav-link">Graph</a>
-    <select id="repoSelect" style="display:none"></select>
+    <select id="repoSelect" aria-label="Repository" hidden></select>
+    <label class="branch">Branch<select id="branchSelect" aria-label="Browse branch"></select></label>
   </header>
   <main>
     <section id="strip" aria-label="Commit history"></section>
@@ -107,43 +174,87 @@
     const strip = document.getElementById('strip');
     const detail = document.getElementById('detail');
     const repoSelect = document.getElementById('repoSelect');
+    const branchSelect = document.getElementById('branchSelect');
     let currentRepo = 'default';
+    let activeRequest;
+    const address = new URL(location.href);
 
-    async function api(path) {
-      const r = await fetch(path);
+    async function api(path, signal) {
+      const r = await fetch(path, {signal});
       if (!r.ok) throw new Error(await r.text());
       return r.json();
     }
 
-    function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+    function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML.replaceAll('"', '&quot;'); }
+
+    function browse(branch) {
+      address.hash = '';
+      address.searchParams.set('repo', currentRepo);
+      if (branch) address.searchParams.set('branch', branch);
+      else address.searchParams.delete('branch');
+      location.assign(address);
+    }
 
     async function initRepos() {
       try {
-        const data = await api('/api/repos');
-        if (data.repos.length > 1) {
-          repoSelect.style.display = '';
-          data.repos.forEach(r => {
-            const o = document.createElement('option');
-            o.value = r.name; o.textContent = r.name;
-            repoSelect.appendChild(o);
-          });
-          repoSelect.addEventListener('change', () => { currentRepo = repoSelect.value; loadStrip(); });
+        const {repos} = await api('/api/repos');
+        currentRepo = repos.find(r => r.name === address.searchParams.get('repo'))?.name || repos[0]?.name || 'default';
+        if (repos.length > 1) {
+          repoSelect.hidden = false;
+          for (const r of repos) repoSelect.add(new Option(r.name, r.name));
+          repoSelect.value = currentRepo;
+          repoSelect.onchange = () => { currentRepo = repoSelect.value; browse(null); };
         }
-        if (data.repos.length > 0) currentRepo = data.repos[0].name;
-      } catch(_) {}
+        const {branches, current} = await api('/api/repos/' + encodeURIComponent(currentRepo) + '/branches');
+        if (!current || !branches.some(b => b.name === current)) branchSelect.add(new Option(current || 'HEAD', ''));
+        for (const b of branches) branchSelect.add(new Option(b.name, b.name));
+        const branch = address.searchParams.get('branch') ?? current;
+        if (branches.some(b => b.name === branch)) branchSelect.value = branch;
+        else if (address.searchParams.has('branch')) throw new Error('Branch unavailable. Choose another branch to browse.');
+      } catch (err) {
+        strip.innerHTML = '<p class="error">' + esc(err.message) + '</p>';
+        return;
+      } finally {
+        branchSelect.onchange = () => browse(branchSelect.value);
+      }
       loadStrip();
     }
 
+    let runIndex = new Map();
+    let historyCommits = [];
+
+    function runLabel(r) {
+      const who = r.agent.replace(/(?:^| )unknown$/, '').trim();
+      const turn = r.turn_id && 'Turn ' + r.turn_id;
+      const rev = r.revision != null && 'r' + r.revision;
+      return [turn, rev, r.session_id, who === 'unknown' ? '' : who].filter(Boolean).join(' · ') ||
+        (r.metric_count ? 'Evaluation' : 'Recorded session');
+    }
+
+    function queueBadge(r) {
+      return r?.queued ? '<span class="badge badge-pending">pending</span>' : '';
+    }
+
+    function identity(name, version) {
+      return [name, version].filter(v => v && v !== 'unknown').map(esc).join(' ');
+    }
+    function captureBadge(r) {
+      if (!['partial', 'withheld'].includes(r.capture_status)) return '';
+      return '<span class="badge capture-alert">' + esc(r.capture_status) + '</span>';
+    }
     async function loadStrip() {
       strip.innerHTML = '<span class="loading">Loading…</span>';
       detail.innerHTML = '<p class="empty-detail">Select a commit or run to inspect.</p>';
       try {
         const [commitData, runData] = await Promise.all([
-          api(`/api/repos/${currentRepo}/commits`),
-          api(`/api/repos/${currentRepo}/runs`)
+          api(`/api/repos/${encodeURIComponent(currentRepo)}/commits` +
+            (branchSelect.value ? '?branch=' + encodeURIComponent(branchSelect.value) : '')),
+          api(`/api/repos/${encodeURIComponent(currentRepo)}/runs`)
         ]);
         const commits = commitData.commits || [];
+        historyCommits = commits;
         const runs = runData.runs || [];
+        runIndex = new Map(runs.map(r => [r.hash, r]));
         strip.innerHTML = '';
 
         if (!commits.length && !runs.length) {
@@ -153,18 +264,18 @@
 
         if (commits.length) {
           const sec = document.createElement('div');
-          sec.innerHTML = '<h3 style="font-size:0.75rem;color:#71717a;margin:0 0 0.5rem 0;text-transform:uppercase;">Commits</h3>';
+          sec.innerHTML = '<h3 class="history-title">Commits</h3>';
           strip.appendChild(sec);
           commits.forEach(c => {
-            const card = document.createElement('div');
+            const card = document.createElement('button');
             card.className = 'commit-card';
-            const vBadge = c.morph_version ? `<span class="badge badge-version">v${esc(c.morph_version)}</span>` : `<span class="badge badge-pre-tree">pre-tree</span>`;
             const mergeBadge = c.is_merge ? `<span class="badge badge-merge">merge</span>` : '';
             const certBadge = c.certified ? `<span class="badge badge-certified">certified</span>` : '';
             const noTree = !c.has_tree ? `<span class="no-tree-label">no tree</span>` : '';
-            const metricInfo = c.metric_count > 0 ? ` · ${c.metric_count} metrics` : '';
-            card.innerHTML = `<div class="commit-hash">${c.hash.slice(0,12)}…${vBadge}${mergeBadge}${certBadge}${noTree}</div><div class="commit-msg">${esc(c.message.split('\n')[0] || '(no message)')}</div><div class="commit-meta">${esc(c.author)}${metricInfo}</div>`;
-            card.addEventListener('click', () => loadCommitDetail(c.hash, card));
+            const metricInfo = c.metric_count > 0 ? ` · ${c.metric_count} metric${c.metric_count === 1 ? '' : 's'}` : '';
+            card.innerHTML = `<div class="commit-hash">${c.hash.slice(0,12)}${mergeBadge}${certBadge}${noTree}</div><div class="commit-msg">${esc(c.message.split('\n')[0] || '(no message)')}</div><div class="commit-meta">${esc(c.timestamp.slice(0,10))} · ${esc(c.author.split(' <')[0])}${metricInfo}</div>`;
+            card.dataset.hash = c.hash;
+            card.addEventListener('click', () => navigate('commit', c.hash));
             strip.appendChild(card);
           });
         }
@@ -172,16 +283,20 @@
         if (runs.length) {
           const sec = document.createElement('div');
           sec.style.marginTop = '1rem';
-          sec.innerHTML = '<h3 style="font-size:0.75rem;color:#71717a;margin:0 0 0.5rem 0;text-transform:uppercase;">Runs</h3>';
+          sec.innerHTML = '<h3 class="history-title">All runs</h3>';
           strip.appendChild(sec);
           runs.forEach(r => {
-            const card = document.createElement('div');
+            const card = document.createElement('button');
             card.className = 'commit-card';
-            card.innerHTML = `<div class="commit-hash">${r.hash.slice(0,12)}…</div><div class="commit-meta">${esc(r.agent)}</div>`;
-            card.addEventListener('click', () => loadRunDetail(r.hash, card));
+            card.title = runLabel(r);
+            card.innerHTML = '<div class="commit-hash">' + r.hash.slice(0,12) + queueBadge(r) + captureBadge(r) +
+              '</div><div class="commit-meta run-label">' + esc(card.title) + '</div>';
+            card.dataset.hash = r.hash;
+            card.addEventListener('click', () => navigate('run', r.hash));
             sec.appendChild(card);
           });
         }
+        restoreDetail();
       } catch(err) {
         strip.innerHTML = `<p class="error">${esc(err.message)}</p>`;
       }
@@ -189,56 +304,234 @@
 
     function selectCard(card) {
       strip.querySelectorAll('.commit-card').forEach(x => x.classList.remove('selected'));
-      card.classList.add('selected');
+      if (card) card.classList.add('selected');
+    }
+
+    // Keep the selected object in the URL so Back returns to the commit.
+    function navigate(kind, hash) {
+      const path = '#' + kind + '/' + hash;
+      if (location.hash === path) restoreDetail();
+      else location.hash = path;
+    }
+
+    function restoreDetail() {
+      activeRequest?.abort();
+      activeRequest = new AbortController();
+      const compare = /^#(diff|recorded-diff)\/([0-9a-f]{64})\/([0-9a-f]{64})$/.exec(location.hash);
+      if (compare) {
+        const [, type, from, to] = compare;
+        selectCard(strip.querySelector('[data-hash="' + to + '"]'));
+        return loadPromptDiff(from, to, type === 'recorded-diff');
+      }
+      const route = /^#(recorded|commit|run|pipeline|trace)\/([0-9a-f]{64})$/.exec(location.hash);
+      if (!route) {
+        selectCard(null);
+        detail.innerHTML = '<p class="empty-detail">Select a commit or run to inspect.</p>';
+        return;
+      }
+      const [, kind, hash] = route;
+      const card = strip.querySelector('[data-hash="' + hash + '"]');
+      const load = {recorded: loadRecorded, commit: loadCommitDetail, run: loadRunDetail, pipeline: loadPipelineDetail, trace: loadTraceDetail};
+      load[kind](hash, card);
+    }
+    window.addEventListener('hashchange', restoreDetail);
+
+    function displayScores(title, scores) {
+      const entries = Object.entries(scores || {});
+      if (!entries.length) return '';
+      return '<details><summary>' + esc(title) + '</summary>' + entries.map(([name, score]) => {
+        const source = score.source || {};
+        const facts = [['Protocol', score.protocol], ['Fixtures', score.fixtures],
+          ['Environment', score.environment], ['Denominator', score.denominator],
+          ['Aggregation', score.aggregation], ['Direction', score.direction], ['Runner', source.runner]]
+          .filter(([,value]) => value != null).map(([k,v]) => esc(k) + ' ' + esc(v));
+        const links = [['Run',source.run,'data-load-run'],['Certification',source.certification,'data-fetch'],
+          ['Suite',source.suite,'data-fetch']].filter(([,h])=>h).map(([label,h,attr]) =>
+            '<a href="#" ' + attr + '="' + esc(h) + '">' + label + ' ' + esc(h.slice(0,12)) + '</a>');
+        return '<div class="score-row"><strong>' + esc(name) + '</strong> &nbsp; ' +
+          esc(score.value) + ' ' + esc(score.unit || '') + ' · ' + esc(source.kind) +
+          '<div class="score-info">' + facts.join(' · ') + '</div>' + links.join(' · ') + '</div>';
+      }).join('') + '</details>';
+    }
+
+    function comparisonPanel(evidence) {
+      const c = evidence?.comparison;
+      if (!c) return '';
+      const states = {
+        unmeasured: ['Awaiting a measurement', 'neutral'],
+        unverified: ['Scores lack a verified measurement protocol', 'neutral'],
+        meets_targets: ['Measured result meets the targets', 'pass'],
+        regression: ['Measured result missed a target', 'fail'],
+        incomparable: ['Measurements are incompatible', 'fail'],
+        incomplete: ['Some measurements are missing', 'fail'],
+        no_targets: ['No parent targets to check', 'neutral']
+      };
+      const [label,style] = states[c.status] || ['Comparison unavailable', 'neutral'];
+      let html = '<section class="section"><h2>Merge comparison</h2><div class="comparison" data-status="' + esc(c.status) +
+        '"><div class="status-box status-' + style + '"><strong>' + label + '</strong>';
+      const link = h => '<a href="#" data-load-commit="' + esc(h) + '">' + esc(h.slice(0,12)) + '</a>';
+      const parent = p => link(p.tip) + (p.measured_at && p.measured_at !== p.tip ? ' (measured at ' + link(p.measured_at) + ')' : '');
+      html += '<br>Current ' + parent(c.head) + ' · Incoming ' + parent(c.other);
+      for (const issue of c.issues) html += '<br>' + esc(issue);
+      for (const r of c.retirements) html += '<br>Retired ' + esc(r.metric) + ' by ' + esc(r.author || 'unknown') +
+        (r.reason ? ' · ' + esc(r.reason) : '');
+      html += '</div>';
+      const targets = Object.entries(c.targets);
+      if (targets.length) {
+        html += '<table><thead><tr><th>Metric</th><th>Target</th><th>Observed</th></tr></thead><tbody>';
+        for (const [key, target] of targets) {
+          const op = c.directions[key] === 'minimize' ? '≤' : '≥';
+          const unit = c.head.scores[key]?.unit || c.other.scores[key]?.unit || '';
+          const score = Object.hasOwn(evidence.scores,key) ? evidence.scores[key] : null;
+          html += '<tr><td>' + esc(key) + '</td><td>' + op + ' ' + esc(target) + ' ' + esc(unit) + '</td>' +
+            (score ? '<td>' + esc(score.value) + ' ' + esc(score.unit || '') + '</td>' : '<td class="pending">—</td>') + '</tr>';
+        }
+        html += '</tbody></table>';
+      }
+      return html + '</div>' + displayScores('Current branch measurements', c.head.scores) +
+        displayScores('Incoming branch measurements', c.other.scores) + displayScores('Result measurements', evidence.scores) + '</section>';
+    }
+
+    function commitHeader(c) {
+      const [subject, ...body] = c.message.split('\n');
+      const label = h => '<code title="' + esc(h) + '">' + esc(h.slice(0,12)) + '</code>';
+      const ids = ['Morph ' + label(c.hash)];
+      if (c.git_origin_sha) ids.push('Git ' + label(c.git_origin_sha));
+      const parents = c.parents.map(h => '<a href="#" data-load-commit="' + esc(h) + '">' + esc(h.slice(0,12)) + '</a>');
+      if (parents.length) ids.push((parents.length === 1 ? 'Parent ' : 'Parents ') + parents.join(' · '));
+      return '<div class="section"><h1>' + esc(subject || '(no message)') + '</h1>' +
+        '<div class="commit-line">' + esc(c.author) + ' · ' + esc(c.timestamp) + '</div>' +
+        '<div class="commit-line">' + ids.join(' &nbsp;·&nbsp; ') + '</div>' +
+        (body.length ? '<p class="message">' + esc(body.join('\n')) + '</p>' : '') + '</div>';
+    }
+
+    function certificationStatus(bs) {
+      const cert = bs.certification;
+      const reasons = [...new Set([...(cert?.failures || []), ...(bs.gate_reasons || [])])];
+      const awaiting = !cert && bs.evidence?.comparison?.status === 'unmeasured';
+      const failed = cert && (!cert.passed || bs.gate_passed === false);
+      const title = failed ? (cert.passed ? 'Gate failed' : 'Certification failed')
+        : cert ? 'Certified' : bs.gate_passed ? 'Exempt from certification' : 'Uncertified';
+      const style = failed ? 'fail' : cert ? 'pass' : '';
+      const text = title + (cert?.runner ? ' · ' + esc(cert.runner) : '');
+      if (!reasons.length) return awaiting ? '' : '<div class="status-title ' + style + '">' + text + '</div>';
+      return '<details class="gate"' + (failed ? ' open' : '') + '><summary class="status-title ' + style + '">' +
+        (awaiting ? 'Gate requirements' : text) + '</summary><ul>' +
+        reasons.map(r => '<li>' + esc(r) + '</li>').join('') + '</ul></details>';
+    }
+
+    function commitObjects(c) {
+      const items = [['Commit',c.hash,'data-fetch'], ['Git',c.git_origin_sha],
+        ['Origin',c.morph_origin], ['Version',c.morph_version],
+        ['Tree',c.tree,'data-fetch'], ['Pipeline',c.pipeline,'data-fetch'],
+        ['Suite',c.eval_contract.suite,'data-fetch'],
+        ...(c.evidence_refs || []).map(h => ['Evidence',h,'data-fetch'])];
+      return '<details class="commit-details"><summary>Object IDs and provenance</summary><dl>' +
+        items.filter(([,v]) => v).map(([name, v, attr]) =>
+          '<dt>' + name + '</dt><dd class="hash">' +
+          (attr ? '<a href="#" ' + attr + '="' + esc(v) + '">' + esc(v) + '</a>' : esc(v)) +
+          '</dd>').join('') + '</dl></details>';
+    }
+
+    function promptBlock(prompt, label, style) {
+      const block = document.createElement('div');
+      block.className = style;
+      const title = document.createElement('strong');
+      title.textContent = label;
+      block.appendChild(title);
+      if (prompt.trace) {
+        const link = document.createElement('a');
+        link.href = '#trace/' + prompt.trace;
+        link.className = 'event-meta';
+        link.textContent = 'Trace ' + prompt.trace.slice(0,12) + ' · event ' + prompt.seq;
+        block.appendChild(link);
+      }
+      const body = document.createElement('pre');
+      body.textContent = prompt.text;
+      block.appendChild(body);
+      return block;
+    }
+
+    async function loadRecorded(hash, card) {
+      selectCard(card);
+      detail.innerHTML = '<span class="loading">Reading recorded prompts…</span>';
+      try {
+        const {prompts} = await api(`/api/repos/${encodeURIComponent(currentRepo)}/prompts/${hash}?recorded=true`, activeRequest.signal);
+        detail.innerHTML = `<h1>Recorded prompts</h1><a href="#commit/${hash}">Commit ${hash.slice(0,12)}</a>`;
+        const list = document.createElement('section');
+        list.className = 'section delta';
+        if (!prompts.length) list.textContent = 'No recorded prompts found for this commit.';
+        prompts.forEach((p, i) => list.appendChild(promptBlock(p, 'Prompt ' + (i+1), 'prompt-body')));
+        detail.appendChild(list);
+        detail.scrollTop = 0;
+      } catch (err) {
+        if (err.name !== 'AbortError') detail.innerHTML = '<p class="error">' + esc(err.message) + '</p>';
+      }
+    }
+
+    async function loadPromptDiff(from, to, recorded) {
+      detail.innerHTML = '<span class="loading">Comparing instructions…</span>';
+      try {
+        const url = `/api/repos/${encodeURIComponent(currentRepo)}/prompt-diff/${from}/${to}?recorded=${recorded}`;
+        const result = await api(url, activeRequest.signal);
+        detail.innerHTML = `<h1>${recorded ? 'Recorded prompt changes' : 'Prompt changes'}</h1>
+          <div class="commit-line"><a href="#commit/${from}">${from.slice(0,12)}</a> → <a href="#commit/${to}">${to.slice(0,12)}</a></div>
+          <div class="actions"><a href="#${recorded ? 'diff' : 'recorded-diff'}/${from}/${to}">${recorded ? 'Compare source' : 'Compare recordings'}</a>
+          <a href="${url}" download="prompt-diff.json">Download diff JSON</a></div>`;
+        if (!result.changed) {
+          const msg = document.createElement('p');
+          msg.textContent = result.from.length ? 'No prompt changes.' : 'Neither side has prompts in this view.';
+          detail.appendChild(msg);
+        }
+        for (const change of result.changes) {
+          const {from:i, to:j, name, moved, kind} = change;
+          const row = document.createElement('details');
+          row.className = 'delta';
+          const title = document.createElement('summary');
+          title.textContent = (name ?? ('Prompt ' + ((j ?? i) + 1))) + ' · ' + kind + (moved ? ' · ' + (i+1) + ' → ' + (j+1) : '');
+          row.appendChild(title);
+          if (kind === 'moved') row.appendChild(promptBlock(result.to[j], 'Unchanged text', 'prompt-body'));
+          else {
+            if (i != null) row.appendChild(promptBlock(result.from[i], '− Before', 'removed'));
+            if (j != null) row.appendChild(promptBlock(result.to[j], '+ After', 'added'));
+          }
+          row.open = true;
+          detail.appendChild(row);
+        }
+        detail.scrollTop = 0;
+      } catch (err) {
+        if (err.name !== 'AbortError') detail.innerHTML = '<p class="error">' + esc(err.message) + '</p>';
+      }
     }
 
     async function loadCommitDetail(hash, card) {
       selectCard(card);
       detail.innerHTML = '<span class="loading">Loading…</span>';
       try {
-        const c = await api(`/api/repos/${currentRepo}/commits/${hash}`);
-        let html = '';
-
-        // Header
-        const vBadge = c.morph_version ? `<span class="badge badge-version">v${esc(c.morph_version)}</span>` : `<span class="badge badge-pre-tree">pre-tree</span>`;
-        html += `<div class="section"><h2>Commit ${vBadge}</h2><p class="hash">${c.hash}</p><p>${esc(c.message)}</p><p class="commit-meta">${esc(c.author)} · ${c.timestamp}</p></div>`;
-
-        // Behavioral status
-        const bs = c.behavioral_status;
-        if (bs) {
-          let statusClass = 'status-neutral';
-          let statusText = 'No certification';
-          if (bs.certified) { statusClass = 'status-pass'; statusText = 'Certified'; }
-          else if (bs.gate_passed === false) { statusClass = 'status-fail'; statusText = 'Gate failed'; }
-
-          html += `<div class="section"><h2>Behavioral Status</h2><div class="status-box ${statusClass}">`;
-          html += `<strong>${statusText}</strong>`;
-          if (bs.certification) {
-            const cert = bs.certification;
-            html += `<br>Runner: ${esc(cert.runner || '—')}`;
-            if (cert.failures && cert.failures.length) html += `<br>Failures: ${cert.failures.map(f => esc(f)).join(', ')}`;
-          }
-          if (bs.gate_reasons && bs.gate_reasons.length) {
-            html += `<br>Gate reasons: ${bs.gate_reasons.map(r => esc(r)).join('; ')}`;
-          }
-          html += '</div>';
-
-          if (bs.is_merge && bs.merge_status) {
-            const ms = bs.merge_status;
-            html += `<div class="status-box ${(ms.dominates_a && ms.dominates_b) ? 'status-pass' : 'status-neutral'}">`;
-            html += `<strong>Merge</strong> — parents: <span class="hash"><a href="#" data-load-commit="${ms.parent_a}">${ms.parent_a.slice(0,12)}…</a></span>, <span class="hash"><a href="#" data-load-commit="${ms.parent_b}">${ms.parent_b.slice(0,12)}…</a></span>`;
-            if (ms.dominates_a !== null) html += `<br>Dominates parent A: ${ms.dominates_a ? '✓' : '✗'}`;
-            if (ms.dominates_b !== null) html += `<br>Dominates parent B: ${ms.dominates_b ? '✓' : '✗'}`;
-            html += '</div>';
-          }
-          html += '</div>';
+        const c = await api(`/api/repos/${encodeURIComponent(currentRepo)}/commits/${hash}`, activeRequest.signal);
+        let html = commitHeader(c);
+        const links = c.parents.map((id, i) => `<a href="#diff/${esc(id)}/${esc(c.hash)}">Compare with parent${c.parents.length > 1 ? ' ' + (i + 1) : ''}</a>`);
+        if (c.evidence_refs?.length) links.push(`<a href="#recorded/${esc(c.hash)}">Recorded prompts</a>`);
+        html += `<div class="actions"><a href="#" data-load-pipeline="${esc(c.pipeline)}">View prompts</a>${links.join('')}</div>`;
+        const recordings = (c.evidence_refs || []).map(h => runIndex.get(h)).filter(Boolean);
+        if (recordings.length) {
+          html += '<div class="section"><h2>Recorded sessions</h2>' + recordings.map(r =>
+            `<div class="actions"><a href="#" data-load-run="${esc(r.hash)}">${esc(runLabel(r))} · ${esc(r.hash.slice(0,12))}${captureBadge(r)}</a>
+             <a href="#" data-load-trace="${esc(r.trace)}">Open trace</a></div>`).join('') + '</div>';
         }
 
-        // Metrics
-        if (c.eval_contract && c.eval_contract.observed_metrics) {
-          const m = c.eval_contract.observed_metrics;
+        const bs = c.behavioral_status;
+        if (bs?.is_merge) {
+          html += comparisonPanel(bs.evidence) || '<p class="empty-detail">No historical comparison recorded.</p>';
+        }
+        if (bs) html += certificationStatus(bs);
+
+        if (!bs?.evidence?.comparison) {
+          const m = bs?.certification?.metrics || c.eval_contract?.observed_metrics || {};
           if (Object.keys(m).length) {
-            html += '<div class="section"><h2>Metrics</h2><div class="metrics">' + Object.entries(m).map(([k,v]) => `<span class="metric">${esc(k)}: ${v}</span>`).join('') + '</div></div>';
+            html += '<div class="section"><h2>Observed scores</h2><div class="metrics">' +
+              Object.entries(m).map(([k,v]) => '<span class="metric">' + esc(k) + ' ' + esc(v) + '</span>').join('') +
+              '</div>' + displayScores('Measurement sources',bs?.evidence?.scores) + '</div>';
           }
         }
 
@@ -247,21 +540,7 @@
           html += '<div class="section"><h2>Contributors</h2><div class="contributors">' + c.contributors.map(ct => `<span class="contributor">${esc(ct.id)}${ct.role ? ' ('+esc(ct.role)+')' : ''}</span>`).join('') + '</div></div>';
         }
 
-        // Evidence refs
-        if (c.evidence_refs && c.evidence_refs.length) {
-          html += '<div class="section"><h2>Evidence</h2><ul class="evidence-list">' + c.evidence_refs.map(h => `<li><a href="#" data-fetch="${h}">${h.slice(0,12)}…</a></li>`).join('') + '</ul></div>';
-        }
-
-        // Tree
-        if (c.tree) {
-          html += `<div class="section"><h2>File tree</h2><p class="hash"><a href="#" data-fetch="${c.tree}">${c.tree}</a></p></div>`;
-        }
-
-        // Pipeline
-        html += `<div class="section"><h2>Pipeline</h2><p class="hash"><a href="#" data-load-pipeline="${c.pipeline}">${c.pipeline}</a></p></div>`;
-
-        // Eval suite
-        html += `<div class="section"><h2>Eval contract</h2><p class="hash">Suite: <a href="#" data-fetch="${c.eval_contract.suite}">${c.eval_contract.suite}</a></p></div>`;
+        html += commitObjects(c);
 
         // Object browser
         html += `<div class="section"><h2>Browse object</h2><div class="object-browser"><input type="text" id="objHash" placeholder="Paste any object hash" /><button type="button" id="fetchObj">Fetch</button></div><div id="objectResult"></div></div>`;
@@ -269,25 +548,70 @@
         detail.innerHTML = html;
         wireDetailLinks();
       } catch(err) {
+        if (err.name === 'AbortError') return;
         detail.innerHTML = `<p class="error">${esc(err.message)}</p>`;
       }
+    }
+
+    function captureDetails(r) {
+      const p = r.environment.parameters;
+      const report = p.capture;
+      if (!report && !p.session_id) return '';
+      let html = '<div class="section"><h2>Capture</h2>';
+      if (report) {
+        const status = {complete: 'Complete', partial: 'Partial transcript', withheld: 'Content withheld'}[report.status];
+        const color = report.status === 'complete' ? 'status-neutral' : 'capture-alert';
+        html += '<div class="status-box ' + color + '"><strong>' + esc(status || 'Unknown') + '</strong>';
+        for (const [key, label] of [
+            ['missing_results', 'Missing tool results'], ['malformed_offsets', 'Malformed records at byte offsets'],
+            ['withheld', 'Withheld'], ['gaps', 'Gaps']]) {
+          if (Array.isArray(report[key]) && report[key].length)
+            html += '<br>' + label + ' · ' + report[key].map(x => esc(key === 'gaps' ? String(x).replaceAll('_', ' ') : x)).join(', ');
+        }
+        if (report.rotated) html += '<br>The producer replaced an earlier transcript. Some events may overlap.';
+        html += '</div>';
+      }
+      const source = [['Session',p.session_id],['Turn',p.turn_id],['Revision',p.revision]]
+        .filter(([,v]) => v != null).map(([name,v]) => name + ' ' + esc(v));
+      if (p.source_start != null && p.source_end != null)
+        source.push((p.source_unit === 'events' ? 'Events ' : 'Bytes ') + esc(p.source_start) + '–' + esc(p.source_end));
+      html += '<div class="commit-meta">' + source.join(' · ') + '</div>';
+      const links = [];
+      if (runIndex.has(p.previous_run)) links.push(['Previous segment', p.previous_run]);
+      for (const next of runIndex.values()) if (next.previous_run === r.hash) links.push(['Next segment', next.hash]);
+      if (links.length) {
+        html += '<div class="actions">' + links.map(([title,h]) =>
+          '<a href="#" data-load-run="' + esc(h) + '">' + title + ' · ' + esc(h.slice(0,8)) + '</a>').join('') + '</div>';
+      }
+      return html + '</div>';
     }
 
     async function loadRunDetail(hash, card) {
       selectCard(card);
       detail.innerHTML = '<span class="loading">Loading…</span>';
       try {
-        const r = await api(`/api/repos/${currentRepo}/runs/${hash}`);
-        let html = `<div class="section"><h2>Run</h2><p class="hash">${r.hash}</p>`;
-        html += `<p>Agent: ${esc(r.agent.id)} ${esc(r.agent.version)}</p>`;
-        html += `<p>Model: ${esc(r.environment.model)} ${esc(r.environment.version)}</p></div>`;
-
+        const r = await api(`/api/repos/${encodeURIComponent(currentRepo)}/runs/${hash}`, activeRequest.signal);
+        const summary = runIndex.get(r.hash);
+        let html = '<div class="section"><h1>Run' + queueBadge(summary) + '</h1><p class="hash">' + esc(r.hash) + '</p>';
+        const agent = identity(r.agent.id, r.agent.version);
+        const model = identity(r.environment.model, r.environment.version);
+        const source = [agent && 'Agent ' + agent, model && 'Model ' + model].filter(Boolean);
+        html += '<p class="commit-line">' + (source.join(' · ') || 'Agent and model unreported') + '</p></div>';
+        const linked = historyCommits.filter(c => c.evidence_refs?.includes(r.hash));
+        if (linked.length) {
+          html += '<div class="section"><h2>Commits in this history</h2>' + linked.map(c =>
+            '<p class="commit-line"><a href="#commit/' + esc(c.hash) + '">' + esc(c.hash.slice(0, 12)) +
+            ' · ' + esc(c.message.split('\n')[0] || '(no message)') + '</a></p>').join('') + '</div>';
+        }
+        html += captureDetails(r);
+        html += `<div class="actions"><a href="#" data-load-pipeline="${esc(r.pipeline)}">View prompts</a>
+          <a href="#" data-load-trace="${esc(r.trace)}">Open trace</a></div>`;
         if (Object.keys(r.metrics).length) {
           html += '<div class="section"><h2>Metrics</h2><div class="metrics">' + Object.entries(r.metrics).map(([k,v]) => `<span class="metric">${esc(k)}: ${v}</span>`).join('') + '</div></div>';
         }
 
-        html += `<div class="section"><h2>Trace</h2><p class="hash"><a href="#" data-load-trace="${r.trace}">${r.trace}</a></p></div>`;
-        html += `<div class="section"><h2>Pipeline</h2><p class="hash"><a href="#" data-load-pipeline="${r.pipeline}">${r.pipeline}</a></p></div>`;
+        html += `<div class="section"><h2>Trace</h2><p class="hash"><a href="#" data-load-trace="${esc(r.trace)}">${esc(r.trace)}</a></p></div>`;
+        html += `<div class="section"><h2>Pipeline</h2><p class="hash"><a href="#" data-load-pipeline="${esc(r.pipeline)}">${esc(r.pipeline)}</a></p></div>`;
 
         if (r.contributors && r.contributors.length) {
           html += '<div class="section"><h2>Contributors</h2><div class="contributors">' + r.contributors.map(ct => `<span class="contributor">${esc(ct.id)} ${esc(ct.version)}${ct.role ? ' ('+esc(ct.role)+')' : ''}</span>`).join('') + '</div></div>';
@@ -298,53 +622,185 @@
         detail.innerHTML = html;
         wireDetailLinks();
       } catch(err) {
+        if (err.name === 'AbortError') return;
         detail.innerHTML = `<p class="error">${esc(err.message)}</p>`;
       }
     }
 
-    async function loadTraceDetail(hash) {
-      try {
-        const t = await api(`/api/repos/${currentRepo}/traces/${hash}`);
-        let html = `<div class="section"><h2>Trace (${t.event_count} events)</h2><p class="hash">${t.hash}</p></div>`;
-        t.events.forEach(ev => {
-          const text = ev.payload && ev.payload.text ? esc(ev.payload.text) : '';
-          html += `<div class="section"><h2>${esc(ev.kind)} (#${ev.seq})</h2><pre class="prompt-body">${text || '(no text)'}</pre></div>`;
+    // Add large fields on first expansion. Use textContent for untrusted
+    // output, including leading newlines and strings that resemble markup.
+    function field(parent, text) {
+      const block = document.createElement('pre');
+      block.className = 'prompt-body';
+      block.textContent = text;
+      parent.appendChild(block);
+    }
+
+    function eventRow(ev) {
+      const row = document.createElement('details');
+      const instruction = ['prompt', 'user'].includes(ev.kind);
+      const {text, ...attributes} = ev.payload || {};
+      const failed = ev.kind === 'error' || attributes.is_error || attributes.error;
+      row.className = failed ? 'failure' : instruction ? 'instruction' : '';
+      const title = document.createElement('summary');
+      const tool = attributes.tool_name || attributes.name;
+      title.textContent = [ev.kind, tool, failed && 'Error'].filter(Boolean).join(' · ');
+      const meta = document.createElement('span');
+      meta.className = 'event-meta';
+      meta.textContent = ['#' + ev.seq, attributes.call_id, ev.ts?.replace(/(\.\d{3})\d+/, '$1').replace('+00:00','Z'), ev.id].filter(Boolean).join(' · ');
+      meta.title = ev.ts || '';
+      title.appendChild(meta);
+      row.appendChild(title);
+      row.addEventListener('toggle', () => {
+        if (!row.open || row.children.length > 1) return;
+        // A typed or empty text field is part of the original payload.
+        const separate = typeof text === 'string' && text.length > 0;
+        if (separate) field(row, text);
+        const payload = separate ? attributes : ev.payload;
+        if (!separate || Object.keys(payload).length) field(row, JSON.stringify(payload, null, 2));
+      });
+      row.open = instruction || ['assistant','response'].includes(ev.kind);
+      return row;
+    }
+
+    // Search stays in the browser. Read even collapsed events and nested
+    // arguments without inserting their full contents into the document.
+    function includesText(value, term) {
+      if (value == null) return false;
+      if (Array.isArray(value)) return value.some(item => includesText(item, term));
+      if (typeof value === 'object') return Object.keys(value).some(k =>
+        k.toLowerCase().includes(term) || includesText(value[k], term));
+      return String(value).toLowerCase().includes(term);
+    }
+
+    function traceControls(events, rows, signal) {
+      const search = detail.querySelector('#trace-search');
+      const kind = detail.querySelector('#trace-kind');
+      const count = detail.querySelector('#trace-count');
+      const types = {
+        prompts: e => ['user','prompt'].includes(e.kind),
+        replies: e => ['assistant','response'].includes(e.kind),
+        tools: e => e.kind === 'tool' || e.kind.startsWith('tool_'),
+        errors: (_, row) => row.classList.contains('failure')
+      };
+      let timer;
+      function filter() {
+        clearTimeout(timer);
+        const query = search.value.toLowerCase();
+        const match = types[kind.value];
+        let seen = 0;
+        rows.forEach((row, i) => {
+          const event = events[i];
+          row.hidden = !!((match && !match(event, row)) || (query && !includesText(event, query)));
+          if (!row.hidden) seen++;
         });
-        detail.innerHTML = html;
+        count.textContent = (seen === rows.length ? seen : seen + ' of ' + rows.length) +
+          (rows.length === 1 ? ' event' : ' events');
+      }
+      search.oninput = () => {
+        clearTimeout(timer);
+        timer = setTimeout(filter, 100);
+      };
+      signal.addEventListener('abort', () => clearTimeout(timer), {once:true});
+      kind.onchange = filter;
+      const toggle = open => rows.forEach(row => { if (!row.hidden) row.open = open; });
+      detail.querySelector('#expand').onclick = () => toggle(true);
+      detail.querySelector('#collapse').onclick = () => toggle(false);
+      filter();
+    }
+
+    async function loadTraceDetail(hash) {
+      const repo = encodeURIComponent(currentRepo);
+      detail.innerHTML = '<span class="loading">Loading trace…</span>';
+      try {
+        const t = await api(`/api/repos/${repo}/traces/${encodeURIComponent(hash)}`, activeRequest.signal);
+        const count = t.events.filter(e => ['user','prompt'].includes(e.kind)).length;
+        const runs = [...runIndex.values()].filter(r => r.trace === hash);
+        const links = runs.map(r => '<a href="#run/' + esc(r.hash) + '">Run ' + esc(r.hash.slice(0,12)) + '</a>');
+        detail.innerHTML = '<h1>Trace</h1><div class="hash">' + esc(t.hash) + '</div>' +
+          '<div class="actions">' + links.join('') +
+          '<a href="/api/repos/' + repo + '/objects/' + encodeURIComponent(t.hash) + '" download="' + esc(t.hash) + '.json">Download trace JSON</a>' +
+          '<button id="expand">Expand all</button><button id="collapse">Collapse all</button></div>' +
+          '<div class="trace-filter"><input id="trace-search" type="search" aria-label="Search trace" autocomplete="off" spellcheck="false" placeholder="Search text, tools or call IDs">' +
+          '<select id="trace-kind" aria-label="Event type"><option value="all">All events</option><option value="prompts">Prompts (' +
+          count + ')</option><option value="replies">Replies</option><option value="tools">Tools</option><option value="errors">Errors</option></select>' +
+          '<span id="trace-count" role="status"></span></div>';
+        const rows = t.events.map(eventRow);
+        for (const row of rows) detail.appendChild(row);
+        traceControls(t.events, rows, activeRequest.signal);
+        detail.scrollTop = 0;
       } catch(err) {
+        if (err.name === 'AbortError') return;
         detail.innerHTML = `<p class="error">${esc(err.message)}</p>`;
       }
     }
 
     async function loadPipelineDetail(hash) {
+      detail.innerHTML = '<span class="loading">Loading prompts…</span>';
       try {
-        const p = await api(`/api/repos/${currentRepo}/pipelines/${hash}`);
+        const p = await api(`/api/repos/${encodeURIComponent(currentRepo)}/pipelines/${hash}`, activeRequest.signal);
         let html = `<div class="section"><h2>Pipeline</h2><p class="hash">${p.hash}</p>`;
-        html += `<p>${p.node_count} nodes, ${p.edge_count} edges</p></div>`;
+        html += `<p>${p.node_count} node${p.node_count === 1 ? "" : "s"} · ${p.edge_count} edge${p.edge_count === 1 ? "" : "s"}</p></div>`;
 
+        const named = p.provenance?.method === 'named-prompts-v1';
+        const names = named ? p.graph.nodes.filter(n => n.kind === 'prompt_call').map(n => n.id.replace(/^prompt:/, '')) : [];
+        if (p.prompts?.length) {
+          html += '<div class="section"><h2>Prompts</h2><div id="prompts"></div></div>';
+        } else if (named) {
+          html += '<p class="empty-detail">This snapshot has no prompts.</p>';
+        } else {
+          html += '<p class="empty-detail">No prompt blobs linked. Older runs can still contain prompts in their traces.</p>';
+        }
         if (p.provenance) {
           html += `<div class="section"><h2>Provenance</h2><div class="status-box status-neutral">`;
           html += `Method: ${esc(p.provenance.method)}`;
-          if (p.provenance.derived_from_run) html += `<br>From run: <a href="#" data-load-run="${p.provenance.derived_from_run}" style="color:#3b82f6">${p.provenance.derived_from_run.slice(0,12)}…</a>`;
-          if (p.provenance.derived_from_trace) html += `<br>From trace: <a href="#" data-load-trace="${p.provenance.derived_from_trace}" style="color:#3b82f6">${p.provenance.derived_from_trace.slice(0,12)}…</a>`;
+          if (p.provenance.derived_from_run) html += `<br>From run: <a href="#" data-load-run="${esc(p.provenance.derived_from_run)}" style="color:#3b82f6">${esc(p.provenance.derived_from_run.slice(0,12))}…</a>`;
+          if (p.provenance.derived_from_trace) html += `<br>From trace: <a href="#" data-load-trace="${esc(p.provenance.derived_from_trace)}" style="color:#3b82f6">${esc(p.provenance.derived_from_trace.slice(0,12))}…</a>`;
           html += '</div></div>';
         }
 
-        if (p.graph && p.graph.nodes.length) {
+        if (!named && p.graph && p.graph.nodes.length) {
           html += '<div class="section"><h2>Graph</h2>';
           p.graph.nodes.forEach(n => {
-            html += `<div class="metric">${esc(n.id)} (${esc(n.kind)})${n.ref ? ' → ' + n.ref.slice(0,12) + '…' : ''}</div> `;
+            html += `<div class="metric">${esc(n.id)} (${esc(n.kind)})${n.ref ? ' → ' + esc(n.ref.slice(0,12)) + '…' : ''}</div> `;
           });
           html += '</div>';
         }
 
-        if (p.prompts && p.prompts.length) {
-          html += '<div class="section"><h2>Prompts</h2><ul class="evidence-list">' + p.prompts.map(h => `<li><a href="#" data-fetch="${h}">${h.slice(0,12)}…</a></li>`).join('') + '</ul></div>';
-        }
-
         detail.innerHTML = html;
         wireDetailLinks();
+        const list = detail.querySelector('#prompts');
+        for (const [index, id] of (p.prompts || []).entries()) {
+          const row = document.createElement('details');
+          row.className = 'instruction';
+          const title = document.createElement('summary');
+          title.textContent = names[index] ? `${index + 1}. ${names[index]}` : `Prompt ${index + 1}`;
+          const short = document.createElement('span');
+          short.className = 'event-meta';
+          short.textContent = id.slice(0,12);
+          short.title = id;
+          title.appendChild(short);
+          row.appendChild(title);
+          list.appendChild(row);
+          const url = `/api/repos/${encodeURIComponent(currentRepo)}/objects/${encodeURIComponent(id)}`;
+          row.ontoggle = async () => {
+            if (!row.open) return;
+            row.ontoggle = null;
+            try {
+              const blob = await api(url);
+              field(row, blob.content?.body ?? blob.content?.text ?? JSON.stringify(blob, null, 2));
+              const download = document.createElement('a');
+              download.href = url;
+              download.download = id + '.json';
+              download.textContent = 'Download prompt JSON';
+              download.className = 'event-meta';
+              row.appendChild(download);
+            } catch (err) { field(row, err.message); }
+          };
+          row.open = index === 0;
+        }
       } catch(err) {
+        if (err.name === 'AbortError') return;
         detail.innerHTML = `<p class="error">${esc(err.message)}</p>`;
       }
     }
@@ -354,10 +810,10 @@
       const target = document.getElementById('objectResult') || detail;
       target.innerHTML = '<span class="loading">Loading…</span>';
       try {
-        const obj = await api(`/api/repos/${currentRepo}/objects/${hash}`);
+        const obj = await api(`/api/repos/${encodeURIComponent(currentRepo)}/objects/${encodeURIComponent(hash)}`);
         if (obj.type === 'tree') {
           const entries = obj.entries || [];
-          target.innerHTML = '<ul class="tree-entries">' + entries.map(e => `<li><a href="#" data-fetch="${e.hash}">${esc(e.name)}</a> <span class="hash">${e.hash.slice(0,12)}…</span></li>`).join('') + '</ul>';
+          target.innerHTML = '<ul class="tree-entries">' + entries.map(e => `<li><a href="#" data-fetch="${esc(e.hash)}">${esc(e.name)}</a> <span class="hash">${esc(e.hash.slice(0,12))}…</span></li>`).join('') + '</ul>';
         } else {
           target.innerHTML = '<pre class="prompt-body">' + esc(JSON.stringify(obj, null, 2)) + '</pre>';
         }
@@ -365,28 +821,24 @@
       } catch(err) {
         target.innerHTML = `<p class="error">${esc(err.message)}</p>`;
       }
+      target.scrollIntoView({block:'nearest'});
     }
 
     function wireDetailLinks() {
+      detail.scrollTop = 0;
       detail.querySelectorAll('[data-fetch]').forEach(el => {
-        el.addEventListener('click', e => { e.preventDefault(); fetchAndShowObject(el.dataset.fetch); });
+        el.onclick = e => { e.preventDefault(); fetchAndShowObject(el.dataset.fetch); };
       });
-      detail.querySelectorAll('[data-load-commit]').forEach(el => {
-        el.addEventListener('click', e => { e.preventDefault(); loadCommitDetail(el.dataset.loadCommit, el); });
-      });
-      detail.querySelectorAll('[data-load-trace]').forEach(el => {
-        el.addEventListener('click', e => { e.preventDefault(); loadTraceDetail(el.dataset.loadTrace); });
-      });
-      detail.querySelectorAll('[data-load-pipeline]').forEach(el => {
-        el.addEventListener('click', e => { e.preventDefault(); loadPipelineDetail(el.dataset.loadPipeline); });
-      });
-      detail.querySelectorAll('[data-load-run]').forEach(el => {
-        el.addEventListener('click', e => { e.preventDefault(); loadRunDetail(el.dataset.loadRun, el); });
-      });
+      for (const kind of ['commit', 'trace', 'pipeline', 'run']) {
+        const attr = 'data-load-' + kind;
+        detail.querySelectorAll('[' + attr + ']').forEach(el => {
+          el.href = '#' + kind + '/' + el.getAttribute(attr);
+        });
+      }
       const fetchBtn = detail.querySelector('#fetchObj');
       const objInput = detail.querySelector('#objHash');
       if (fetchBtn && objInput) {
-        fetchBtn.addEventListener('click', () => fetchAndShowObject(objInput.value.trim()));
+        fetchBtn.onclick = () => fetchAndShowObject(objInput.value.trim());
       }
     }
 

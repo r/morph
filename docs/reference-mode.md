@@ -8,8 +8,8 @@ git. For the workflow, read [`MORPH-AND-GIT.md`](MORPH-AND-GIT.md).
 ## What `morph init` changes in a git repository
 
 - It creates `.morph/` and adds `.morph/` to `.git/info/exclude`. That
-  file is local to the clone and untracked, so `git add .` cannot pick
-  up Morph state.
+  file is local to the clone. A nested `.morph/.gitignore` also excludes
+  every file in the store, including indexes and delivery records. Review [exceptions](SECURITY.md#what-crosses-the-wire).
 - It records the current git HEAD as `init_at_git_sha` in
   `.morph/config.json`. History older than that commit stays in git.
 - It installs hooks in `.git/hooks/`. Git does not track that
@@ -17,12 +17,48 @@ git. For the workflow, read [`MORPH-AND-GIT.md`](MORPH-AND-GIT.md).
   `morph install-hooks` reinstalls them. It refuses to overwrite a hook
   that Morph did not write.
 
-Nothing Morph writes is tracked by git.
+### Projects that manage their own hooks
+
+Use `morph status --json` and check `reference.hooks`. The report lists
+`installed` executable Morph scripts, `missing` hooks and `outdated` stubs
+that `morph install-hooks` can repair. `managed` entries are left to the
+project. The report cannot tell whether a custom script invokes Morph or
+whether `morph` is on Git's PATH.
+
+When `core.hooksPath` selects a different directory or the private hooks
+directory is a symlink, `custom_path` is true. Morph leaves both directories
+alone. In the private directory, individual symlinks and user scripts are
+also left in place, even if they mention a Morph command. Solo setup fails
+if Morph cannot install its `pre-merge-commit` gate.
+
+For a harness, use `morph commit --staged --session RUN -m "Subject"`
+with the intended index. This publishes both histories even without the
+passive hooks. If your hook manager handles plain Git commits, an equivalent
+passive `post-commit` entry is
+
+```sh
+if [ "${MORPH_INTERNAL:-}" != 1 ] && [ -f .morph/config.json ]; then
+    morph hook post-commit >/dev/null 2>&1 || true
+fi
+```
+
+For the other passive hooks, use the corresponding event name and pass
+`"$@"` to the dispatcher. Preserve standard input for `post-rewrite`.
+Verify the link with `morph session status RUN --json` after a test commit.
+See [receipt recovery](HARNESSES.md#recover-before-retrying-a-commit).
+
+### Linked worktrees
+
+Run `morph init` once in each worktree that should record sessions. The
+hooks and `info/exclude` are shared through the common Git directory.
+Each initialized worktree has its own `.morph` store, refs, reservations,
+pending turns and settings. Changes in one store travel to another via
+[explicit transfer](MULTI-MACHINE.md). Check `morph session status` in the
+intended checkout.
 
 ## Submodes
 
-A clone is in one of two submodes, stored as `repo_submode` in
-`.morph/config.json`. The setting is local to the clone.
+Each checkout stores its submode as `repo_submode` in `.morph/config.json`. When other worktrees may need Solo hooks, switching back keeps the shared scripts and disables the gate locally.
 
 **Stowaway** (default). Four passive hooks. They observe git and never
 block it. Use it when teammates work with plain git.
@@ -55,9 +91,12 @@ when `morph` is missing or fails.
 **post-commit** mirrors the new git commit into a Morph commit. The
 mirror has `morph_origin = "git-hook"`, `git_origin_sha` set to the git
 SHA, a snapshot of the git tree, and no metrics. It also attaches the
-agent sessions recorded since the previous commit as `evidence_refs`
+pending agent sessions as `evidence_refs`
 and `contributors`. If the agent committed in the middle of its turn,
-the hook first reads the unread tail of the agent's transcript.
+the default hook tries to read the unread Claude Code transcript tail.
+Use `MORPH_SESSIONS=RUN1,RUN2` to choose recorded runs or
+`MORPH_SESSIONS=none` to leave them pending. A post-commit failure can
+leave Git ahead of Morph. [Verify the published links](HARNESSES.md#recover-before-retrying-a-commit).
 
 **post-merge** mirrors every commit that arrived, walking git's
 first-parent chain from HEAD back to the last mirrored commit. It never
@@ -65,12 +104,12 @@ attaches local sessions: those commits came from elsewhere.
 
 **post-checkout** moves Morph's HEAD to the git branch you switched to.
 If the branch tip is already mirrored, the Morph branch ref moves to
-that mirror. A detached HEAD and a file checkout change nothing.
+that mirror. A detached checkout and a file checkout leave branch refs
+alone. A commit or sync on a detached Git HEAD detaches Morph at its mirror.
 
 **post-rewrite** handles amend and rebase. For each rewritten commit it
 mirrors the new commit and attaches a `rewritten` annotation to the old
-Morph commit, naming its successor. The old commit and any
-certification on it are not modified. `morph status` reports the
+Morph commit, naming its successor. The successor carries the source and conversation evidence. Prior certifications stay on the earlier tree. `morph status` reports the
 result:
 
 ```text
@@ -127,24 +166,26 @@ commit (inclusive) to HEAD and mirrors every commit that has no mirror.
 Use it when the hooks were missing or disabled for a while. It does not
 reach back before `morph init`.
 
-Commits mirrored by sync or backfill carry no sessions and no metrics.
+Sync and backfill respect outstanding reservations for the original Git SHA.
+They leave other pending runs alone. Use `morph reference-sync --session RUN`
+for a missed callback at an unmirrored tip. For several commits with known
+associations, use `morph reference-sync --bindings FILE --json` before
+ordinary catch-up. Supply [one row per consecutive Git commit](HARNESSES.md#when-another-program-publishes-several-git-commits)
+through HEAD. This confirms or creates mirrors without changing Git history.
 Attach metrics later with `morph certify`.
 
 ## Policy and mirrored commits
 
 `morph init` writes a relaxed policy: no required metrics, and
 `exempt_origins = ["git-hook"]`. With that exemption `morph gate`
-passes hook-mirrored commits even after you add required metrics
-(`morph policy init`). Commits made with `morph commit` are not exempt.
+passes hook mirrors until the first certification. Once a commit has
+been evaluated, the latest certification and current policy apply.
+Commits made with `morph commit` have a separate origin.
 
 ## Removing Morph
 
-```sh
-rm .git/hooks/post-commit .git/hooks/post-checkout \
-   .git/hooks/post-rewrite .git/hooks/post-merge \
-   .git/hooks/pre-merge-commit .git/hooks/pre-commit   # the last two exist only in Solo;
-                                 # keep pre-commit if it is your own
-rm -rf .morph                    # deletes the recorded sessions too
-```
-
-Neither step changes anything git tracks.
+Back up the store first if its sessions are still needed. Review the shared
+hooks in `git rev-parse --git-common-dir` under `hooks/`. Remove only
+Morph-managed scripts, and only when no linked worktree needs them. Review
+the corresponding lines in `info/exclude`. Removing a checkout's `.morph/`
+deletes its local source history, queue, receipts and evidence.

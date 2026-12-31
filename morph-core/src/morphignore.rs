@@ -11,7 +11,7 @@ use std::path::Path;
 
 const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
     // VCS internals
-    ".git/",
+    ".git",
     ".hg/",
     ".svn/",
     // Dependencies
@@ -62,9 +62,11 @@ pub fn load_ignore_rules(repo_root: &Path) -> Option<Gitignore> {
     }
 
     // The clone-local excludes git itself honours.
-    let local_exclude = repo_root.join(".git").join("info").join("exclude");
-    if local_exclude.is_file() {
-        let _ = builder.add(&local_exclude);
+    if let Ok(common) = crate::reference::common_git_dir(repo_root) {
+        let local_exclude = common.join("info/exclude");
+        if local_exclude.is_file() {
+            let _ = builder.add(&local_exclude);
+        }
     }
 
     let morphignore = repo_root.join(".morphignore");

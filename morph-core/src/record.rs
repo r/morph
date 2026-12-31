@@ -1,7 +1,7 @@
 //! Ingest execution evidence: run record and eval record (v0-spec §6.6, §6.7).
 
 use crate::identity::identity_pipeline;
-use crate::objects::{AgentInfo, Blob, MorphObject, Run, RunEnvironment, Trace, TraceEvent};
+use crate::objects::{AgentInfo, MorphObject, Run, RunEnvironment, Trace, TraceEvent};
 use crate::store::{MorphError, Store};
 use crate::time::now_rfc3339_utc;
 use crate::Hash;
@@ -16,27 +16,74 @@ pub fn record_run(
     trace_path: Option<&Path>,
     artifact_paths: &[&Path],
 ) -> Result<Hash, MorphError> {
-    let run_json = std::fs::read_to_string(run_path)?;
-    let run_obj: MorphObject =
-        serde_json::from_str(&run_json).map_err(|e| MorphError::Serialization(e.to_string()))?;
-    let run = match &run_obj {
-        MorphObject::Run(r) => r,
-        _ => return Err(MorphError::Serialization("file is not a Run object".into())),
-    };
+    record_run_checked(store, run_path, trace_path, artifact_paths, None)
+}
 
-    if let Some(tp) = trace_path {
-        let trace_json = std::fs::read_to_string(tp)?;
-        let trace_obj: MorphObject = serde_json::from_str(&trace_json)
-            .map_err(|e| MorphError::Serialization(e.to_string()))?;
-        let trace_hash = store.put(&trace_obj)?;
-        if trace_hash.to_string() != run.trace {
-            return Err(MorphError::Serialization(format!(
-                "trace hash mismatch: computed {} vs run.trace {}",
-                trace_hash, run.trace
-            )));
-        }
+/// Import an exported pair. A producer without a Morph store may leave
+/// both references null. Fill them from the supplied trace only, without
+/// changing either source file or accepting a mismatched declared hash.
+pub fn record_run_checked(
+    store: &dyn Store,
+    run_path: &Path,
+    trace_path: Option<&Path>,
+    artifact_paths: &[&Path],
+    expected_events: Option<usize>,
+) -> Result<Hash, MorphError> {
+    let invalid = |e: serde_json::Error| MorphError::Serialization(e.to_string());
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(run_path)?).map_err(invalid)?;
+    if doc.get("type").and_then(|v| v.as_str()) != Some("run") {
+        return Err(MorphError::Serialization("file is not a Run object".into()));
     }
 
+    if let Some(tp) = trace_path {
+        let obj: MorphObject = serde_json::from_slice(&std::fs::read(tp)?).map_err(invalid)?;
+        let MorphObject::Trace(trace) = &obj else {
+            return Err(MorphError::Serialization(
+                "file is not a Trace object".into(),
+            ));
+        };
+        if expected_events.is_some_and(|n| n != trace.events.len()) {
+            return Err(MorphError::Serialization(
+                "trace event count differs from index".into(),
+            ));
+        }
+        let hash = store.hash_object(&obj)?.to_string();
+        if doc.get("trace").is_some_and(|v| v.is_null())
+            && doc.get("pipeline").is_some_and(|v| v.is_null())
+        {
+            if let Some(params) = doc
+                .get_mut("environment")
+                .and_then(|env| env.get_mut("parameters"))
+                .and_then(|v| v.as_object_mut())
+            {
+                if !params.contains_key("capture") {
+                    let mut observed: BTreeMap<_, _> = std::mem::take(params).into_iter().collect();
+                    if let Some(turn) = observed.get("suite").and_then(|s| s.get("turn")).cloned() {
+                        observed.entry("turn_id".into()).or_insert(turn);
+                    }
+                    crate::capture::CaptureReport::default().record(
+                        store,
+                        &mut observed,
+                        &trace.events,
+                    )?;
+                    params.extend(observed);
+                }
+            }
+            doc["trace"] = hash.into();
+            doc["pipeline"] = crate::extract::store_session_pipeline(store, &trace.events)?
+                .to_string()
+                .into();
+        } else if doc["trace"] != hash {
+            return Err(MorphError::Serialization(format!(
+                "trace hash mismatch: computed {} vs run.trace {}",
+                hash, doc["trace"]
+            )));
+        }
+        store.put(&obj)?;
+    }
+
+    let run_obj: MorphObject = serde_json::from_value(doc).map_err(invalid)?;
     for ap in artifact_paths {
         let art_json = std::fs::read_to_string(ap)?;
         let art_obj: MorphObject = serde_json::from_str(&art_json)
@@ -46,6 +93,111 @@ pub fn record_run(
 
     let hash = store.put(&run_obj)?;
     Ok(hash)
+}
+
+/// A receipt contains references only. The caller chooses when to load the content.
+pub fn session_receipt(
+    store: &dyn Store,
+    hash: Hash,
+    queued: bool,
+) -> Result<serde_json::Value, MorphError> {
+    let MorphObject::Run(run) = store.get(&hash)? else {
+        return Err(MorphError::Serialization(format!(
+            "expected a run at {hash}"
+        )));
+    };
+    let prompts = match store.get(&Hash::from_hex(&run.pipeline)?) {
+        Ok(MorphObject::Pipeline(p)) => Some(p.prompts),
+        Err(MorphError::NotFound(_)) => None,
+        Ok(_) => {
+            return Err(MorphError::Serialization(format!(
+                "expected a pipeline at {}",
+                run.pipeline
+            )))
+        }
+        Err(err) => return Err(err),
+    };
+    let mut receipt = serde_json::json!({
+        "run": hash, "trace": run.trace, "pipeline": run.pipeline,
+        "prompts": prompts, "queued": queued,
+        "session_id": run.environment.parameters.get("session_id"),
+    });
+    for key in [
+        "capture",
+        "turn_id",
+        "revision",
+        "previous_run",
+        "source_start",
+        "source_end",
+    ] {
+        if let Some(v) = run.environment.parameters.get(key) {
+            receipt[key] = v.clone();
+        }
+    }
+    Ok(receipt)
+}
+
+/// Order by local ingestion time, with hashes breaking ties.
+pub fn list_sessions(store: &dyn Store, morph_dir: &Path) -> Result<Vec<Hash>, MorphError> {
+    let mut runs = store.list(crate::ObjectType::Run)?;
+    runs.sort_by_cached_key(|hash| {
+        (
+            std::cmp::Reverse(
+                morph_dir
+                    .join(format!("runs/{hash}.json"))
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok(),
+            ),
+            hash.to_string(),
+        )
+    });
+    Ok(runs)
+}
+
+/// The CLI and MCP expose the same links without loading large traces.
+pub fn session_list_json(
+    store: &dyn Store,
+    runs: &[Hash],
+) -> Result<serde_json::Value, MorphError> {
+    let mut entries = Vec::with_capacity(runs.len());
+    for hash in runs {
+        let MorphObject::Run(r) = store.get(hash)? else {
+            return Err(MorphError::Serialization(format!(
+                "expected a run at {hash}"
+            )));
+        };
+        let mut entry = serde_json::json!({
+            "hash": hash, "short": hash.short(), "agent_id": r.agent.id, "agent_version": r.agent.version,
+            "model": r.environment.model, "model_version": r.environment.version,
+            "morph_version": r.morph_version,
+            "pipeline": r.pipeline, "trace": r.trace, "has_metrics": !r.metrics.is_empty(),
+        });
+        for field in [
+            "session_id",
+            "prompt_id",
+            "turn_id",
+            "revision",
+            "capture",
+            "source_start",
+            "source_end",
+            "segment",
+            "previous_run",
+            "subagent_id",
+        ] {
+            if let Some(value) = r.environment.parameters.get(field) {
+                entry[field] = value.clone();
+            }
+        }
+        if let Some(c) = r.commit {
+            entry["commit"] = c.into();
+        }
+        if !r.metrics.is_empty() {
+            entry["metrics"] = serde_json::json!(r.metrics);
+        }
+        entries.push(entry);
+    }
+    Ok(serde_json::json!({ "runs": entries, "count": runs.len() }))
 }
 
 /// Ingest evaluation results from JSON. Expected shape: {"metrics": {"name": number, ...}}.
@@ -81,6 +233,7 @@ pub fn record_eval_metrics(
 /// `text`, allowing callers to attach structured data (tool names, file paths,
 /// etc.) without Morph needing to understand the semantics.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConversationMessage {
     pub role: String,
     pub content: String,
@@ -91,7 +244,7 @@ pub struct ConversationMessage {
 }
 
 /// Record a single prompt/response session as a Run with a Trace (no files).
-/// Uses the identity pipeline. Call this from the IDE so the agent can pass its own response text.
+/// Stores the submitted prompt separately from the execution.
 pub fn record_session(
     store: &dyn Store,
     prompt: &str,
@@ -99,7 +252,31 @@ pub fn record_session(
     model_name: Option<&str>,
     agent_id: Option<&str>,
 ) -> Result<Hash, MorphError> {
-    let messages = vec![
+    record_session_with_parameters(
+        store,
+        prompt,
+        response,
+        model_name,
+        agent_id,
+        BTreeMap::new(),
+    )
+}
+
+pub fn record_session_with_parameters(
+    store: &dyn Store,
+    prompt: &str,
+    response: &str,
+    model_name: Option<&str>,
+    agent_id: Option<&str>,
+    parameters: BTreeMap<String, serde_json::Value>,
+) -> Result<Hash, MorphError> {
+    let messages = prompt_response(prompt, response);
+    record_conversation_with_parameters(store, &messages, model_name, agent_id, parameters)
+}
+
+/// The shorthand uses the same capture contract as structured messages.
+pub fn prompt_response(prompt: &str, response: &str) -> Vec<ConversationMessage> {
+    vec![
         ConversationMessage {
             role: "user".into(),
             content: prompt.to_string(),
@@ -112,8 +289,7 @@ pub fn record_session(
             metadata: BTreeMap::new(),
             timestamp: None,
         },
-    ];
-    record_conversation(store, &messages, model_name, agent_id)
+    ]
 }
 
 /// Record a full multi-turn conversation as a Run with a Trace.
@@ -125,6 +301,52 @@ pub fn record_conversation(
     model_name: Option<&str>,
     agent_id: Option<&str>,
 ) -> Result<Hash, MorphError> {
+    record_conversation_with_parameters(store, messages, model_name, agent_id, BTreeMap::new())
+}
+
+/// As `record_conversation`, with agent-provided session parameters (e.g. usage).
+pub fn record_conversation_with_parameters(
+    store: &dyn Store,
+    messages: &[ConversationMessage],
+    model_name: Option<&str>,
+    agent_id: Option<&str>,
+    parameters: BTreeMap<String, serde_json::Value>,
+) -> Result<Hash, MorphError> {
+    record_delivery(store, None, messages, model_name, agent_id, parameters)
+}
+
+/// A live delivery has a local recorder. Preserve supplier timestamps verbatim
+/// and keep the identity of each delivery off the shared trace and pipeline.
+pub(crate) fn record_delivery(
+    store: &dyn Store,
+    morph_dir: Option<&Path>,
+    messages: &[ConversationMessage],
+    model_name: Option<&str>,
+    agent_id: Option<&str>,
+    mut parameters: BTreeMap<String, serde_json::Value>,
+) -> Result<Hash, MorphError> {
+    if messages
+        .iter()
+        .any(|m| !m.content.is_empty() && crate::capture::withheld(&m.metadata, "text"))
+    {
+        return Err(MorphError::Other(
+            "withheld text must have empty content".into(),
+        ));
+    }
+    if messages.iter().any(|m| {
+        m.metadata
+            .keys()
+            .any(|key| key != "withheld" && crate::capture::withheld(&m.metadata, key))
+    }) {
+        return Err(MorphError::Other(
+            "withheld fields must not include their values".into(),
+        ));
+    }
+    if messages.iter().any(|m| m.metadata.contains_key("text")) {
+        return Err(MorphError::Serialization(
+            "message metadata.text is reserved for content".into(),
+        ));
+    }
     let now = now_rfc3339_utc();
 
     let events: Vec<TraceEvent> = messages
@@ -132,10 +354,9 @@ pub fn record_conversation(
         .enumerate()
         .map(|(i, msg)| {
             let mut payload = msg.metadata.clone();
-            payload.insert(
-                "text".into(),
-                serde_json::Value::String(msg.content.clone()),
-            );
+            if !crate::capture::withheld(&payload, "text") {
+                payload.insert("text".into(), msg.content.clone().into());
+            }
             let ts = msg.timestamp.as_deref().unwrap_or(&now).to_string();
             TraceEvent {
                 id: format!("evt_{}", i),
@@ -147,34 +368,28 @@ pub fn record_conversation(
         })
         .collect();
 
-    let trace = MorphObject::Trace(Trace { events });
-    let trace_hash = store.put(&trace)?;
-
-    let identity = identity_pipeline();
-    let pipeline_hash = store.put(&identity)?;
-
-    let first_prompt = messages
-        .iter()
-        .find(|m| m.role == "user")
-        .map(|m| m.content.as_str())
-        .unwrap_or("");
-    let last_response = messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "assistant")
-        .map(|m| m.content.as_str())
-        .unwrap_or("");
-
-    let prompt_blob = MorphObject::Blob(Blob {
-        kind: "prompt".to_string(),
-        content: serde_json::json!({
-            "text": first_prompt,
-            "response": last_response,
-            "timestamp": now,
-            "message_count": messages.len(),
-        }),
-    });
-    store.put(&prompt_blob)?;
+    crate::capture::CaptureReport {
+        observation_id: (morph_dir.is_some() && !parameters.contains_key("turn_id"))
+            .then(|| uuid::Uuid::new_v4().to_string()),
+        ..Default::default()
+    }
+    .record(store, &mut parameters, &events)?;
+    let version = |key: &str| {
+        parameters
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("unknown")
+            .to_owned()
+    };
+    let agent_version = version("agent_version");
+    let model_version = version("model_version");
+    let instance_id = morph_dir
+        .map(crate::agent::read_instance_id)
+        .transpose()?
+        .flatten();
+    let pipeline_hash = crate::extract::store_session_pipeline(store, &events)?;
+    let trace_hash = store.put(&MorphObject::Trace(Trace { events }))?;
 
     // Link run to HEAD commit if one exists
     let head_commit = crate::commit::resolve_head(store)
@@ -187,8 +402,8 @@ pub fn record_conversation(
         commit: head_commit,
         environment: RunEnvironment {
             model: model_name.unwrap_or("unknown").to_string(),
-            version: "1.0".to_string(),
-            parameters: BTreeMap::new(),
+            version: model_version,
+            parameters,
             toolchain: BTreeMap::new(),
         },
         input_state_hash: "0".repeat(64),
@@ -197,12 +412,12 @@ pub fn record_conversation(
         trace: trace_hash.to_string(),
         agent: AgentInfo {
             id: agent_id.unwrap_or("unknown").to_string(),
-            version: "1.0".to_string(),
+            version: agent_version,
             policy: None,
-            instance_id: None,
+            instance_id,
         },
         contributors: None,
-        morph_version: None,
+        morph_version: Some(env!("CARGO_PKG_VERSION").into()),
     });
 
     let run_hash = store.put(&run)?;
@@ -278,12 +493,12 @@ pub fn record_eval_run(
         trace: trace_hash.to_string(),
         agent: AgentInfo {
             id: "morph-eval-run".into(),
-            version: "1.0".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             policy: None,
             instance_id: None,
         },
         contributors: None,
-        morph_version: None,
+        morph_version: Some(env!("CARGO_PKG_VERSION").into()),
     });
 
     store.put(&run)
@@ -297,6 +512,18 @@ pub struct EvalRunOutcome {
     pub metrics: BTreeMap<String, f64>,
     pub combined_output: String,
     pub exit_code: Option<i32>,
+}
+
+impl EvalRunOutcome {
+    /// A test command can print a passing summary before a later step fails.
+    /// Consumers must check the process outcome independently of the scores.
+    pub fn receipt(&self, store: &dyn Store) -> Result<serde_json::Value, MorphError> {
+        let mut data = session_receipt(store, self.run_hash, false)?;
+        data["success"] = (self.exit_code == Some(0)).into();
+        data["exit_code"] = self.exit_code.into();
+        data["metrics"] = serde_json::json!(self.metrics);
+        Ok(data)
+    }
 }
 
 /// Phase 3b: spawn a test command, capture its stdout+stderr, parse
@@ -356,6 +583,7 @@ pub fn run_test_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::objects::Blob;
     use crate::store::FsStore;
 
     #[test]

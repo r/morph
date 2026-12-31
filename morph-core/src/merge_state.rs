@@ -33,6 +33,7 @@ const MERGE_MSG: &str = "MERGE_MSG";
 const ORIG_HEAD: &str = "ORIG_HEAD";
 const MERGE_PIPELINE: &str = "MERGE_PIPELINE.json";
 const MERGE_SUITE: &str = "MERGE_SUITE";
+const MERGE_COMPARISON: &str = "MERGE_COMPARISON.json";
 const MERGE_RETIRED: &str = "MERGE_RETIRED.json";
 
 const ALL_FILES: &[&str] = &[
@@ -42,6 +43,7 @@ const ALL_FILES: &[&str] = &[
     MERGE_PIPELINE,
     MERGE_SUITE,
     MERGE_RETIRED,
+    MERGE_COMPARISON,
 ];
 
 /// Serialized retirement context written by [`start_merge`] and read by
@@ -150,6 +152,22 @@ pub fn write_merge_suite(morph_dir: &Path, hash: &Hash) -> Result<(), MorphError
 }
 pub fn read_merge_suite(morph_dir: &Path) -> Result<Option<Hash>, MorphError> {
     read_hash(morph_dir, MERGE_SUITE)
+}
+
+pub fn write_comparison(
+    dir: &Path,
+    comp: &crate::measurement::Comparison,
+) -> Result<(), MorphError> {
+    let bytes = serde_json::to_vec(comp).map_err(|e| MorphError::Serialization(e.to_string()))?;
+    write_atomic(&dir.join(MERGE_COMPARISON), &bytes)
+}
+
+pub fn read_comparison(dir: &Path) -> Result<Option<crate::measurement::Comparison>, MorphError> {
+    read_or_none(&dir.join(MERGE_COMPARISON))?
+        .map(|bytes| {
+            serde_json::from_slice(&bytes).map_err(|e| MorphError::Serialization(e.to_string()))
+        })
+        .transpose()
 }
 
 pub fn write_merge_retirement(

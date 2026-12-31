@@ -35,6 +35,8 @@ pub enum Request {
     Hello,
     #[serde(rename = "list-branches")]
     ListBranches,
+    #[serde(rename = "list-certifications")]
+    ListCertifications { tip: Hash },
     #[serde(rename = "list-refs")]
     ListRefs { prefix: String },
     #[serde(rename = "ref-read")]
@@ -85,6 +87,12 @@ pub struct OkResponse {
     /// schema instead of writing incoherent objects into it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_version: Option<String>,
+    /// Optional capability advertised by helpers that enumerate reachable
+    /// certifications without exposing arbitrary annotations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_certifications: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certifications: Option<Vec<Hash>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branches: Option<Vec<RefEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,6 +235,14 @@ pub fn hello_ok(version: &str, protocol: u32, repo_version: &str) -> OkResponse 
         morph_version: Some(version.to_string()),
         protocol_version: Some(protocol),
         repo_version: Some(repo_version.to_string()),
+        supports_certifications: Some(true),
+        ..default_ok()
+    }
+}
+
+pub fn certifications_ok(hashes: Vec<Hash>) -> OkResponse {
+    OkResponse {
+        certifications: Some(hashes),
         ..default_ok()
     }
 }
@@ -305,6 +321,8 @@ fn default_ok() -> OkResponse {
         morph_version: None,
         protocol_version: None,
         repo_version: None,
+        supports_certifications: None,
+        certifications: None,
         branches: None,
         refs: None,
         hash: None,

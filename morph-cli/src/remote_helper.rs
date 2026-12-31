@@ -111,6 +111,12 @@ fn dispatch(
             protocol_version,
             repo_version,
         )),
+        Request::ListCertifications { tip } => {
+            let ids = store
+                .certifications(&tip)
+                .map_err(|e| ssh_proto::from_morph_error(&e))?;
+            Ok(ssh_proto::certifications_ok(ids))
+        }
         Request::ListBranches => {
             let branches = store
                 .list_branches()

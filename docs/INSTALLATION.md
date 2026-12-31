@@ -24,6 +24,12 @@ cargo install --path morph-mcp
 
 This installs to `~/.cargo/bin`, which must be on your PATH.
 
+For an unreleased checkout, run `cargo build --workspace --locked` in the
+source tree. Put that checkout's `target/debug` first on PATH for your
+harness. The workflow here requires 0.52.0 or later. After upgrading,
+refresh the copied agent integrations with their setup commands and run
+`morph install-hooks` in an existing checkout.
+
 Verify with `morph --version` and `morph-mcp --version`. `morph-mcp` with no arguments waits for an IDE on stdio and prints nothing.
 
 ## 2. Initialize the repo
@@ -40,7 +46,9 @@ morph init --no-git-init  # scripts: fail if .git/ is missing
 `morph init` does this, once per clone:
 
 - Creates `.morph/` and adds it to `.git/info/exclude`. Git never tracks it.
-- Installs git hooks. The post-commit hook mirrors every `git commit` into Morph.
+- Installs Git hooks when the private hooks directory is available. Check
+  [project-managed hooks](reference-mode.md#projects-that-manage-their-own-hooks)
+  before relying on automatic mirroring.
 - Writes a relaxed policy: metrics are optional. `morph policy init` tightens it.
 - Sets up Claude Code capture if the project has a `.claude/` directory or a `CLAUDE.md` (skip with `--no-agent-capture`).
 
@@ -65,14 +73,16 @@ Cursor and OpenCode setup write an absolute path to `morph-mcp` into the MCP con
 
 1. Send a prompt and let the agent answer.
 2. Run `morph inspect recent`. It lists the session.
-3. `morph status` shows `Agent sessions: 1 recorded since the last commit (the next commit carries them)`.
+3. `morph status` shows `Agent sessions: 1 pending (see morph session status)`.
 4. Commit with git: `git commit -am "first change"`. `morph show HEAD` shows the mirrored commit, and its `evidence_refs` name the session.
 
 ## 5. Daily use
 
 Keep using git. No Morph command is needed for the record to appear.
 
-`morph commit -m "..."` is optional: it runs `git add -A` and `git commit`, and adds test evidence (it runs `commit.test_command` if one is configured). Do not commit through the MCP tools: `morph_commit` and the other MCP write tools do not call git. See [MORPH-AND-GIT.md](MORPH-AND-GIT.md).
+`morph commit -m "..."` is optional: it runs `git add -A` and `git commit`, and adds test evidence (it runs `commit.test_command` if one is configured). Use `--staged` for the existing Git index. With MCP use `morph_git_stage` and `morph_commit` with `git_staged:true`
+for the Git index. `morph_stage` and the default `morph_commit` operate
+only on the Morph store. See the [harness guide](HARNESSES.md) and [Git workflows](MORPH-AND-GIT.md).
 
 ## 6. Next steps
 

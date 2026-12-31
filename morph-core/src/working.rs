@@ -24,12 +24,15 @@ pub fn find_repo(from: &Path) -> Option<std::path::PathBuf> {
 
 /// Create a prompt Blob from a file path. Reads file as UTF-8; content is {"body": "<contents>"}.
 pub fn blob_from_prompt_file(path: &Path) -> Result<MorphObject, MorphError> {
-    let body = std::fs::read_to_string(path)?;
-    let content = serde_json::json!({ "body": body });
-    Ok(MorphObject::Blob(Blob {
-        kind: "prompt".to_string(),
-        content,
-    }))
+    Ok(prompt_blob(&std::fs::read_to_string(path)?))
+}
+
+/// Canonical source identity shared by authored files and recorded turns.
+pub fn prompt_blob(body: &str) -> MorphObject {
+    MorphObject::Blob(Blob {
+        kind: "prompt".into(),
+        content: serde_json::json!({ "body": body }),
+    })
 }
 
 /// Create a Blob from file with given kind.
@@ -52,13 +55,23 @@ pub fn materialize_blob(store: &dyn Store, hash: &Hash, dest: &Path) -> Result<(
     let obj = store.get(hash)?;
     let bytes: Vec<u8> = match &obj {
         MorphObject::Blob(blob) => {
-            let body_str: std::borrow::Cow<str> =
-                match blob.content.get("body").and_then(|v| v.as_str()) {
-                    Some(s) => std::borrow::Cow::Borrowed(s),
-                    None => std::borrow::Cow::Owned(
-                        serde_json::to_string(&blob.content).unwrap_or_default(),
-                    ),
-                };
+            let body_str: std::borrow::Cow<str> = match blob
+                .content
+                .get("body")
+                .or_else(|| {
+                    if blob.kind == "prompt" {
+                        blob.content.get("text")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+            {
+                Some(s) => std::borrow::Cow::Borrowed(s),
+                None => std::borrow::Cow::Owned(
+                    serde_json::to_string(&blob.content).unwrap_or_default(),
+                ),
+            };
             if blob.content.get("encoding").and_then(|v| v.as_str()) == Some("base64") {
                 BASE64
                     .decode(body_str.as_ref().as_bytes())
@@ -378,37 +391,15 @@ pub fn build_status_json(
     let morph_dir = repo_root.join(".morph");
     let changes = working_status(store, repo_root)?;
     let summary = activity_summary(store, repo_root)?;
-    let merge = crate::merge_progress_summary(store, &morph_dir)
-        .ok()
-        .flatten();
+    let merge = crate::merge_progress_summary(store, repo_root)?;
+    let git = crate::reference::git_status(repo_root)?;
 
     let head_hash = crate::resolve_head(store)?;
     let branch = crate::current_branch(store)?;
-    let head = match &head_hash {
-        Some(h) => {
-            let commit = match store.get(h)? {
-                MorphObject::Commit(c) => Some(c),
-                _ => None,
-            };
-            // PR 1: report `effective_metrics` so a late certification
-            // shows up in `morph_status` immediately, matching `morph
-            // log --json` and the eval-gaps signal.
-            let metrics = match &commit {
-                Some(c) => Some(crate::policy::effective_metrics_for_commit(store, h, c)?),
-                None => None,
-            };
-            let h_str = h.to_string();
-            serde_json::json!({
-                "hash": h_str,
-                "short": short8(&h_str),
-                "message": commit.as_ref().map(|c| c.message.clone()),
-                "author": commit.as_ref().map(|c| c.author.clone()),
-                "timestamp": commit.as_ref().map(|c| c.timestamp.clone()),
-                "metrics": metrics,
-            })
-        }
-        None => serde_json::Value::Null,
-    };
+    let head = head_hash
+        .as_ref()
+        .map(|hash| crate::commit::head_summary(store, hash, branch.as_deref()))
+        .transpose()?;
 
     let mut added: Vec<&str> = Vec::new();
     let mut modified: Vec<&str> = Vec::new();
@@ -459,14 +450,22 @@ pub fn build_status_json(
             .unwrap_or(0),
         None => 0,
     };
+    let hooks = git
+        .as_ref()
+        .map(|_| {
+            crate::reference::hooks::coverage(repo_root, crate::read_repo_submode(&morph_dir)?)
+        })
+        .transpose()?;
     let reference = serde_json::json!({
         "init_at_git_sha": init_at,
+        "hooks": hooks,
         "pending_certifications": pending,
     });
 
     Ok(serde_json::json!({
         "repo": repo_root.display().to_string(),
         "repo_mode": "reference",
+        "git": git,
         "branch": branch,
         "detached": branch.is_none() && head_hash.is_some(),
         "head": head,

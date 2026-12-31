@@ -110,11 +110,18 @@ commit ──► tree ──► file blobs
    └──► evidence_refs ──► runs ──► traces, artifacts
 ```
 
-The server checks that the closure is complete before it moves the
-ref. Either everything lands and the ref moves, or nothing changes.
+The receiver checks the required objects before moving a branch.
+Interrupted transfers can leave unreferenced objects. A later push can reuse
+them. `morph fetch` updates remote-tracking refs and leaves local branches
+alone.
 
-`morph fetch` is the reverse for every branch on the remote. It updates
-`refs/remotes/origin/<branch>` and leaves local branches alone.
+Whole-commit certifications for reachable commits travel even when the tip
+is unchanged. A merge's [original comparison](MEASUREMENTS.md) keeps its
+recorded sources. Notes and annotations on individual events stay local.
+Both sides need support for late certifications. A filesystem remote also
+propagates tombstones. See the [SSH limitation](SECURITY.md#morph-forget).
+
+To share selected runs without the branch, use [session streams](SESSION-STREAM.md).
 
 ### Divergence
 
@@ -148,7 +155,9 @@ If `protocol_version` differs from the client's, the client stops:
 error: Incompatible remote: remote protocol_version=2, local protocol_version=1
 ```
 
-Upgrade the older side.
+Upgrade the older side. A compatible helper can also advertise
+`supports_certifications`. A client fetching from an older helper warns if
+it cannot discover new certifications outside the commit graph.
 
 ### Server-side push gate
 
@@ -194,7 +203,9 @@ Most often you ran `git pull` before `morph sync`. See "Divergence".
 Run `morph branch --set-upstream origin/main`.
 
 **"Incompatible remote: remote protocol_version=2, local protocol_version=1"**
-Upgrade the older side.
+Upgrade the older side. A compatible helper can also advertise
+`supports_certifications`. A client fetching from an older helper warns if
+it cannot discover new certifications outside the commit graph.
 
 **"push gate failed for branch 'main': …"**
 The server gates this branch. Certify the commit and retry.

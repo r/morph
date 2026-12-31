@@ -4,6 +4,7 @@
 //! It specifies which metrics are required, optional thresholds, merge policy,
 //! and a default eval suite for certification.
 
+use crate::measurement::{Certifications, Evidence, Scores, Source, Spec, Status};
 use crate::objects::MorphObject;
 use crate::store::{MorphError, Store};
 use crate::Hash;
@@ -41,12 +42,8 @@ pub struct RepoPolicy {
     #[serde(default)]
     pub push_gated_branches: Vec<String>,
     /// Origins (matching `Commit.morph_origin`) whose commits are
-    /// fully exempt from `gate_check` — they pass the manual gate
-    /// regardless of `required_metrics`, `thresholds`, or
-    /// certification status. The intended use is reference mode
-    /// (`init --reference` populates this with `["git-hook"]`) so
-    /// that bare git-hook commits don't trip CI gates before the
-    /// user has had a chance to certify them. The merge gate is
+    /// exempt before their first certification, so passive Git hooks
+    /// can publish as tests are still running. The merge gate is
     /// unaffected — dominance comparisons still rely on certified
     /// metrics, so an exempt commit lacking metrics will still be
     /// caught when it tries to participate in a merge.
@@ -172,47 +169,133 @@ pub fn certify_commit(
     runner: Option<&str>,
     eval_suite: Option<&str>,
 ) -> Result<CertificationResult, MorphError> {
-    let obj = store.get(commit_hash)?;
-    match &obj {
-        MorphObject::Commit(_) => {}
-        _ => {
-            return Err(MorphError::Serialization(format!(
-                "object {} is not a commit",
-                commit_hash
-            )));
-        }
-    }
+    certify_measurement(
+        store,
+        morph_dir,
+        commit_hash,
+        metrics,
+        runner,
+        eval_suite,
+        None,
+    )
+}
 
-    let policy = read_policy(morph_dir)?;
+/// Certify a new observation against the inputs fixed by this commit.
+pub fn certify_measurement(
+    store: &dyn Store,
+    morph_dir: &Path,
+    commit_hash: &Hash,
+    metrics: &BTreeMap<String, f64>,
+    runner: Option<&str>,
+    eval_suite: Option<&str>,
+    spec: Option<&Spec>,
+) -> Result<CertificationResult, MorphError> {
+    let MorphObject::Commit(c) = store.get(commit_hash)? else {
+        return Err(MorphError::Serialization(format!(
+            "object {commit_hash} is not a commit"
+        )));
+    };
+    let mut source = Source::new("certification");
+    source.runner = runner.map(str::to_owned);
+    let suite_id = eval_suite.unwrap_or(&c.eval_contract.suite);
+    source.suite = Some(suite_id.to_owned());
+    let suite = crate::commit::load_eval_suite(store, suite_id).ok();
+    let evidence = Evidence::record(metrics, spec, suite.as_ref(), source)?.against(
+        c.eval_contract
+            .evidence
+            .as_ref()
+            .and_then(|e| e.comparison.as_ref()),
+    );
+    write_certification(store, morph_dir, commit_hash, &evidence, runner, eval_suite)
+}
+
+/// A commit-time check certifies the actual recorded run or inline score,
+/// preserving its protocol and source in the resulting annotation.
+pub fn certify_inline(
+    store: &dyn Store,
+    morph_dir: &Path,
+    commit_hash: &Hash,
+) -> Result<CertificationResult, MorphError> {
+    let MorphObject::Commit(c) = store.get(commit_hash)? else {
+        return Err(MorphError::Other(format!("{commit_hash} is not a commit")));
+    };
+    if let Some(evidence) = c.eval_contract.evidence {
+        let source = evidence.scores.values().next().map(|s| &s.source);
+        write_certification(
+            store,
+            morph_dir,
+            commit_hash,
+            &evidence,
+            source.and_then(|s| s.runner.as_deref()),
+            source.and_then(|s| s.suite.as_deref()),
+        )
+    } else {
+        certify_commit(
+            store,
+            morph_dir,
+            commit_hash,
+            &c.eval_contract.observed_metrics,
+            None,
+            None,
+        )
+    }
+}
+
+fn policy_failures(policy: &RepoPolicy, scores: &Scores, evidence: &Evidence) -> Vec<String> {
     let mut failures = Vec::new();
-
     for name in &policy.required_metrics {
-        if !metrics.contains_key(name) {
-            failures.push(format!("missing required metric: {}", name));
+        if !scores.contains_key(name) {
+            failures.push(format!("missing required metric: {name}"));
         }
     }
-
     for (name, &threshold) in &policy.thresholds {
-        if let Some(&val) = metrics.get(name) {
+        if let Some(score) = scores.get(name) {
+            let val = score.value;
+            let measured = score.direction.as_deref();
             let dir = policy
                 .directions
                 .get(name)
-                .map(|s| s.as_str())
+                .map(String::as_str)
+                .or(measured)
                 .unwrap_or("maximize");
-            let passes = if dir == "minimize" {
-                val <= threshold
-            } else {
-                val >= threshold
-            };
-            if !passes {
-                let op = if dir == "minimize" { "<=" } else { ">=" };
+            if measured.is_some_and(|d| d != dir) {
                 failures.push(format!(
-                    "metric '{}': {} does not satisfy threshold {} {} (direction: {})",
-                    name, val, op, threshold, dir
+                    "incomparable metric {name} has a conflicting policy direction"
                 ));
+                continue;
+            }
+            let minimize = dir == "minimize";
+            if (minimize && val > threshold) || (!minimize && val < threshold) {
+                let op = if minimize { "<=" } else { ">=" };
+                failures.push(format!("metric '{name}': {val} does not satisfy threshold {op} {threshold} (direction: {dir})"));
             }
         }
     }
+    if let Some(comp) = &evidence.comparison {
+        match comp.status {
+            Status::Incomparable | Status::Regression | Status::Incomplete => {
+                failures.extend(comp.issues.iter().cloned())
+            }
+            Status::Unmeasured if !comp.targets.is_empty() => {
+                failures.push("merge has no measured result".into())
+            }
+            _ => {}
+        }
+    }
+    failures
+}
+
+fn write_certification(
+    store: &dyn Store,
+    morph_dir: &Path,
+    commit_hash: &Hash,
+    evidence: &Evidence,
+    runner: Option<&str>,
+    eval_suite: Option<&str>,
+) -> Result<CertificationResult, MorphError> {
+    let metrics = &evidence.values();
+    let policy = read_policy(morph_dir)?;
+    let failures = policy_failures(&policy, &evidence.scores, evidence);
 
     let passed = failures.is_empty();
 
@@ -226,6 +309,10 @@ pub fn certify_commit(
     };
 
     let mut ann_data = BTreeMap::new();
+    ann_data.insert(
+        "evidence".into(),
+        serde_json::to_value(evidence).map_err(|e| MorphError::Serialization(e.to_string()))?,
+    );
     ann_data.insert(
         "result".to_string(),
         serde_json::to_value(&result).unwrap_or_default(),
@@ -289,21 +376,12 @@ pub fn effective_metrics(
     store: &dyn Store,
     commit_hash: &Hash,
 ) -> Result<BTreeMap<String, f64>, MorphError> {
-    let mut effective = match store.get(commit_hash)? {
-        MorphObject::Commit(c) => c.eval_contract.observed_metrics.clone(),
-        _ => {
-            return Err(MorphError::Serialization(format!(
-                "object {} is not a commit",
-                commit_hash
-            )));
-        }
+    let MorphObject::Commit(c) = store.get(commit_hash)? else {
+        return Err(MorphError::Serialization(format!(
+            "object {commit_hash} is not a commit"
+        )));
     };
-    if let Some(certified) = latest_certification_metrics(store, commit_hash)? {
-        for (k, v) in certified {
-            effective.insert(k, v);
-        }
-    }
-    Ok(effective)
+    effective_metrics_for_commit(store, commit_hash, &c)
 }
 
 /// Like `effective_metrics`, but starting from an already-loaded
@@ -314,17 +392,11 @@ pub fn effective_metrics_for_commit(
     commit_hash: &Hash,
     commit: &crate::objects::Commit,
 ) -> Result<BTreeMap<String, f64>, MorphError> {
-    let mut effective = commit.eval_contract.observed_metrics.clone();
-    if let Some(certified) = latest_certification_metrics(store, commit_hash)? {
-        for (k, v) in certified {
-            effective.insert(k, v);
-        }
-    }
-    Ok(effective)
+    Certifications::load(store)?.effective_metrics(commit_hash, commit)
 }
 
 /// How far back [`latest_scored_metrics`] looks for a score.
-const SCORE_LOOKBACK: usize = 500;
+pub(crate) const SCORE_LOOKBACK: usize = 500;
 
 /// A branch's current score: the effective metrics of `tip`, or, when
 /// the tip has none, of the nearest first-parent ancestor that has
@@ -344,64 +416,16 @@ pub fn latest_scored_metrics(
     tip: &Hash,
     stop_at: Option<&Hash>,
 ) -> Result<BTreeMap<String, f64>, MorphError> {
-    let mut current = *tip;
-    for _ in 0..SCORE_LOOKBACK {
-        if stop_at == Some(&current) {
-            break;
-        }
-        let commit = match store.get(&current)? {
-            MorphObject::Commit(c) => c,
-            _ => break,
-        };
-        let metrics = effective_metrics_for_commit(store, &current, &commit)?;
-        if !metrics.is_empty() {
-            return Ok(metrics);
-        }
-        match commit.parents.first().map(|p| Hash::from_hex(p)) {
-            Some(Ok(parent)) => current = parent,
-            _ => break,
-        }
-    }
-    Ok(BTreeMap::new())
+    Ok(crate::measurement::latest(store, *tip, stop_at.copied())?.values())
 }
 
-/// Most recent certification annotation's metrics, if any.
-/// `None` means "no certification on this commit"; `Some(empty)`
-/// means "certified, but the certification carried no metrics" —
-/// the caller should treat those distinctly only if the difference
-/// matters to them.
-///
-/// "Most recent" is decided by `Annotation.timestamp` (RFC 3339)
-/// because `list_annotations` returns annotations in hash-space
-/// order, not chronological order. Sorting by timestamp keeps the
-/// helper deterministic across stores even when several
-/// certifications stack on the same commit (a flaky-test re-run
-/// followed by a fresh CI run, for instance).
-fn latest_certification_metrics(
+pub fn latest_certification(
     store: &dyn Store,
     commit_hash: &Hash,
-) -> Result<Option<BTreeMap<String, f64>>, MorphError> {
-    let mut annotations = crate::annotate::list_annotations(store, commit_hash, None)?;
-    annotations.retain(|(_, a)| a.kind == "certification");
-    if annotations.is_empty() {
-        return Ok(None);
-    }
-    // RFC 3339 timestamps sort lexicographically the same way they
-    // sort chronologically, so a string compare is enough. We use
-    // `(timestamp, hash)` so two certifications written within the
-    // same second get a stable tiebreaker (the bigger hash wins).
-    annotations.sort_by(|(ah, a), (bh, b)| {
-        a.timestamp
-            .cmp(&b.timestamp)
-            .then_with(|| ah.to_string().cmp(&bh.to_string()))
-    });
-    let (_, latest) = annotations.last().expect("non-empty after retain");
-    if let Some(metrics_val) = latest.data.get("metrics") {
-        if let Ok(metrics) = serde_json::from_value::<BTreeMap<String, f64>>(metrics_val.clone()) {
-            return Ok(Some(metrics));
-        }
-    }
-    Ok(Some(BTreeMap::new()))
+) -> Result<Option<crate::objects::Annotation>, MorphError> {
+    Ok(Certifications::load(store)?
+        .annotation(commit_hash)
+        .cloned())
 }
 
 // ── gate ─────────────────────────────────────────────────────────────
@@ -411,90 +435,66 @@ fn latest_certification_metrics(
 /// Checks (using `effective_metrics` so late certifications count):
 /// 1. All `policy.required_metrics` are present.
 /// 2. All `policy.thresholds` are satisfied (direction-aware).
-/// 3. The commit has at least one passing certification annotation.
+/// 3. The latest certification passed.
 pub fn gate_check(
     store: &dyn Store,
     morph_dir: &Path,
     commit_hash: &Hash,
 ) -> Result<GateResult, MorphError> {
-    let metrics = effective_metrics(store, commit_hash)?;
-
-    let policy = read_policy(morph_dir)?;
-    let mut reasons = Vec::new();
-
-    // Origin-based carve-out: if the commit's morph_origin matches
-    // one listed in policy.exempt_origins, the manual gate passes
-    // regardless of metrics or certification. See `RepoPolicy.exempt_origins`
-    // for rationale (reference mode git-hook commits).
-    let origin = match store.get(commit_hash)? {
-        MorphObject::Commit(c) => c.morph_origin.clone(),
-        _ => None,
+    let MorphObject::Commit(commit) = store.get(commit_hash)? else {
+        return Err(MorphError::Serialization(format!(
+            "object {commit_hash} is not a commit"
+        )));
     };
-    if let Some(origin) = origin.as_deref() {
-        if policy.exempt_origins.iter().any(|o| o == origin) {
-            return Ok(GateResult {
-                passed: true,
-                commit: commit_hash.to_string(),
-                reasons: Vec::new(),
-            });
-        }
-    }
-
-    for name in &policy.required_metrics {
-        if !metrics.contains_key(name) {
-            reasons.push(format!("missing required metric: {}", name));
-        }
-    }
-
-    for (name, &threshold) in &policy.thresholds {
-        if let Some(&val) = metrics.get(name) {
-            let dir = policy
-                .directions
-                .get(name)
-                .map(|s| s.as_str())
-                .unwrap_or("maximize");
-            let passes = if dir == "minimize" {
-                val <= threshold
-            } else {
-                val >= threshold
-            };
-            if !passes {
-                let op = if dir == "minimize" { "<=" } else { ">=" };
-                reasons.push(format!(
-                    "metric '{}': {} does not satisfy threshold {} {} (direction: {})",
-                    name, val, op, threshold, dir
-                ));
-            }
-        }
-    }
-
-    if !has_passing_certification(store, commit_hash)? {
-        reasons.push(
-            "commit is not certified (no passing certification annotation found)".to_string(),
-        );
-    }
-
-    let passed = reasons.is_empty();
-    Ok(GateResult {
-        passed,
-        commit: commit_hash.to_string(),
-        reasons,
-    })
+    Ok(review(store, &read_policy(morph_dir)?, commit_hash, &commit)?.gate)
 }
 
-/// Check whether a commit has at least one passing certification annotation.
-fn has_passing_certification(store: &dyn Store, commit_hash: &Hash) -> Result<bool, MorphError> {
-    let annotations = crate::annotate::list_annotations(store, commit_hash, None)?;
-    for (_hash, ann) in &annotations {
-        if ann.kind == "certification" {
-            if let Some(passed) = ann.data.get("passed") {
-                if passed.as_bool() == Some(true) {
-                    return Ok(true);
-                }
+/// One read of the current policy and certification set for both
+/// the operator-facing status and the enforced decision.
+pub struct Review {
+    pub gate: GateResult,
+    pub certification: Option<crate::objects::Annotation>,
+    pub evidence: Evidence,
+    pub metrics: BTreeMap<String, f64>,
+}
+
+pub fn review(
+    store: &dyn Store,
+    policy: &RepoPolicy,
+    commit_hash: &Hash,
+    commit: &crate::objects::Commit,
+) -> Result<Review, MorphError> {
+    let snapshot = Certifications::load(store)?;
+    let latest = snapshot.annotation(commit_hash);
+    let (evidence, scores) = snapshot.observations(store, commit_hash, commit)?;
+    let exempt = latest.is_none()
+        && commit
+            .morph_origin
+            .as_ref()
+            .is_some_and(|o| policy.exempt_origins.contains(o));
+    let mut reasons = vec![];
+    if !exempt {
+        reasons = policy_failures(policy, &scores, &evidence);
+        match latest {
+            None => reasons
+                .push("commit is not certified (no passing certification annotation found)".into()),
+            Some(ann) if ann.data.get("passed").and_then(|v| v.as_bool()) != Some(true) => {
+                reasons.push("commit is not certified (latest certification failed)".into())
             }
+            _ => {}
         }
     }
-    Ok(false)
+    let gate = GateResult {
+        passed: reasons.is_empty(),
+        commit: commit_hash.to_string(),
+        reasons,
+    };
+    Ok(Review {
+        gate,
+        certification: latest.cloned(),
+        evidence,
+        metrics: scores.into_iter().map(|(k, s)| (k, s.value)).collect(),
+    })
 }
 
 // ── Push gating (PR 6 stage F) ────────────────────────────────────────
@@ -1276,6 +1276,34 @@ mod tests {
     }
 
     // ── effective_metrics (PR 1: unified certification model) ────────
+
+    #[test]
+    fn certification_snapshot_is_consistent_and_rejects_contradictions() {
+        let (dir, store) = setup_repo();
+        let store = store.as_ref();
+        let morph_dir = dir.path().join(".morph");
+        let h = make_commit(store, &dir, BTreeMap::new());
+        let MorphObject::Commit(c) = store.get(&h).unwrap() else {
+            panic!()
+        };
+        let first = BTreeMap::from([("value".into(), 0.1)]);
+        let second = BTreeMap::from([("value".into(), 0.2)]);
+        certify_commit(store, &morph_dir, &h, &first, None, None).unwrap();
+        let snapshot = crate::measurement::Certifications::load(store).unwrap();
+        certify_commit(store, &morph_dir, &h, &second, None, None).unwrap();
+        assert_eq!(snapshot.effective_metrics(&h, &c).unwrap(), first);
+        assert_eq!(effective_metrics(store, &h).unwrap(), second);
+        // Simulate an inconsistent annotation delivered with a transfer.
+        let mut latest = latest_certification(store, &h).unwrap().unwrap();
+        latest
+            .data
+            .insert("metrics".into(), serde_json::json!({"value":1}));
+        latest.timestamp = "2098-01-01T00:00:00Z".into();
+        store.put(&MorphObject::Annotation(latest)).unwrap();
+        assert!(gate_check(store, &morph_dir, &h).is_err());
+        assert!(crate::measurement::audit(store, &h).is_err());
+        assert!(effective_metrics(store, &h).is_err());
+    }
 
     #[test]
     fn effective_metrics_returns_inline_when_no_certification() {

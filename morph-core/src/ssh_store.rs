@@ -349,6 +349,7 @@ impl Spawn for LocalSpawn {
 /// `Spawn`.
 pub struct SshStore {
     inner: Mutex<Connection>,
+    supports_certifications: bool,
 }
 
 /// PR 6 stage E: client side of the schema handshake.
@@ -380,6 +381,7 @@ impl SshStore {
                 validate_hello(&ok, ssh_proto::MORPH_PROTOCOL_VERSION)?;
                 Ok(Self {
                     inner: Mutex::new(conn),
+                    supports_certifications: ok.supports_certifications.unwrap_or(false),
                 })
             }
             RawResponse::Err(e) => Err(ssh_proto::to_morph_error(&e)),
@@ -423,6 +425,18 @@ impl Store for SshStore {
         })?;
         resp.has
             .ok_or_else(|| MorphError::Serialization("has: missing has field".into()))
+    }
+
+    fn certifications(&self, tip: &Hash) -> Result<Vec<Hash>, MorphError> {
+        if !self.supports_certifications {
+            eprintln!("warning: remote helper cannot list late certifications. Update Morph on the remote for complete evidence");
+            return Ok(vec![]);
+        }
+        self.call(&Request::ListCertifications { tip: *tip })?
+            .certifications
+            .ok_or_else(|| {
+                MorphError::Serialization("missing certifications in helper response".into())
+            })
     }
 
     fn list(&self, _type_filter: crate::ObjectType) -> Result<Vec<Hash>, MorphError> {
@@ -789,6 +803,7 @@ mod tests {
             tree: Some(tree_h.to_string()),
             pipeline: pipe_h.to_string(),
             eval_contract: crate::objects::EvalContract {
+                evidence: None,
                 suite: suite_h.to_string(),
                 observed_metrics: Default::default(),
             },

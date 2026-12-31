@@ -31,7 +31,7 @@ impl RepoContext {
         let store = self.open_store()?;
         let head = morph_core::resolve_head(store.as_ref()).ok().flatten();
         let current_branch = morph_core::current_branch(store.as_ref()).unwrap_or(None);
-        let branches = list_branch_names(&store)?;
+        let branches = store.list_branches()?;
         let commit_count = match head {
             Some(_) => log_from(store.as_ref(), "HEAD")
                 .map(|v| v.len())
@@ -55,15 +55,15 @@ impl RepoContext {
     pub fn list_branches(&self) -> Result<BranchListResponse, MorphError> {
         let store = self.open_store()?;
         let current = morph_core::current_branch(store.as_ref())?;
-        let names = list_branch_names(&store)?;
-        let mut branches = Vec::with_capacity(names.len());
-        for name in names {
-            let head = store.ref_read(&format!("heads/{}", name))?;
-            branches.push(BranchInfo {
+        let mut branches: Vec<_> = store
+            .list_branches()?
+            .into_iter()
+            .map(|(name, h)| BranchInfo {
                 name,
-                head: head.map(|h| h.to_string()),
-            });
-        }
+                head: Some(h.to_string()),
+            })
+            .collect();
+        branches.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(BranchListResponse { branches, current })
     }
 
@@ -72,20 +72,25 @@ impl RepoContext {
     pub fn list_commits(&self, ref_name: &str) -> Result<CommitListResponse, MorphError> {
         let store = self.open_store()?;
         let hashes = log_from(store.as_ref(), ref_name)?;
+        let snapshot = morph_core::measurement::Certifications::load(store.as_ref())?;
         let mut commits = Vec::with_capacity(hashes.len());
         for h in &hashes {
             let obj = store.get(h)?;
             if let MorphObject::Commit(c) = &obj {
-                let certified = has_certification(store.as_ref(), h);
+                let certified = snapshot
+                    .annotation(h)
+                    .is_some_and(|a| a.data.get("passed").and_then(|v| v.as_bool()) == Some(true));
+                let metric_count = snapshot.effective_metrics(h, c)?.len();
                 commits.push(CommitSummary {
                     hash: h.to_string(),
+                    evidence_refs: c.evidence_refs.clone().unwrap_or_default(),
                     message: c.message.clone(),
                     author: c.author.clone(),
                     timestamp: c.timestamp.clone(),
                     parents: c.parents.clone(),
                     has_tree: c.tree.is_some(),
                     morph_version: c.morph_version.clone(),
-                    metric_count: c.eval_contract.observed_metrics.len(),
+                    metric_count,
                     is_merge: c.parents.len() > 1,
                     certified,
                 });
@@ -97,7 +102,7 @@ impl RepoContext {
     pub fn commit_detail(&self, hash_str: &str) -> Result<CommitDetailResponse, MorphError> {
         let hash = parse_hash(hash_str)?;
         let store = self.open_store()?;
-        let obj = store.get(&hash)?;
+        let obj = store.get_filtered(&hash, |_| true)?;
         let commit = match obj {
             MorphObject::Commit(c) => c,
             _ => {
@@ -109,7 +114,7 @@ impl RepoContext {
         };
 
         let behavioral_status =
-            derive_behavioral_status(store.as_ref(), &self.morph_dir, &hash, &commit);
+            derive_behavioral_status(store.as_ref(), &self.morph_dir, &hash, &commit)?;
 
         let contributors = commit.contributors.as_ref().map(|cs| {
             cs.iter()
@@ -129,7 +134,10 @@ impl RepoContext {
             pipeline: commit.pipeline,
             tree: commit.tree,
             morph_version: commit.morph_version,
+            git_origin_sha: commit.git_origin_sha,
+            morph_origin: commit.morph_origin,
             eval_contract: EvalContractView {
+                evidence: commit.eval_contract.evidence,
                 suite: commit.eval_contract.suite,
                 observed_metrics: commit.eval_contract.observed_metrics,
             },
@@ -144,17 +152,32 @@ impl RepoContext {
 
     pub fn list_runs(&self) -> Result<RunListResponse, MorphError> {
         let store = self.open_store()?;
-        let hashes = store.list(ObjectType::Run)?;
+        let hashes = morph_core::record::list_sessions(store.as_ref(), &self.morph_dir)?;
+        let queue: std::collections::HashSet<_> =
+            morph_core::capture::read_pending_sessions(&self.morph_dir)?
+                .into_iter()
+                .collect();
         let mut runs = Vec::with_capacity(hashes.len());
         for h in hashes {
             let obj = store.get(&h)?;
             if let MorphObject::Run(r) = &obj {
+                let params = &r.environment.parameters;
+                let id = |key: &str| params.get(key)?.as_str().map(str::to_owned);
                 runs.push(RunSummary {
                     hash: h.to_string(),
+                    queued: queue.contains(&h),
+                    session_id: id("session_id"),
+                    turn_id: id("turn_id"),
+                    revision: params.get("revision").and_then(|n| n.as_u64()),
                     trace: r.trace.clone(),
                     pipeline: r.pipeline.clone(),
                     agent: format!("{} {}", r.agent.id, r.agent.version),
                     metric_count: r.metrics.len(),
+                    capture_status: params
+                        .get("capture")
+                        .and_then(|c| c.get("status")?.as_str())
+                        .map(str::to_owned),
+                    previous_run: id("previous_run"),
                 });
             }
         }
@@ -164,7 +187,7 @@ impl RepoContext {
     pub fn run_detail(&self, hash_str: &str) -> Result<RunDetailResponse, MorphError> {
         let hash = parse_hash(hash_str)?;
         let store = self.open_store()?;
-        let obj = store.get(&hash)?;
+        let obj = store.get_filtered(&hash, |_| true)?;
         let run = match obj {
             MorphObject::Run(r) => r,
             _ => {
@@ -211,7 +234,7 @@ impl RepoContext {
     pub fn trace_detail(&self, hash_str: &str) -> Result<TraceDetailResponse, MorphError> {
         let hash = parse_hash(hash_str)?;
         let store = self.open_store()?;
-        let obj = store.get(&hash)?;
+        let obj = store.get_filtered(&hash, |_| true)?;
         let trace = match obj {
             MorphObject::Trace(t) => t,
             _ => {
@@ -245,7 +268,7 @@ impl RepoContext {
     pub fn pipeline_detail(&self, hash_str: &str) -> Result<PipelineDetailResponse, MorphError> {
         let hash = parse_hash(hash_str)?;
         let store = self.open_store()?;
-        let obj = store.get(&hash)?;
+        let obj = store.get_filtered(&hash, |_| true)?;
         let pipeline = match obj {
             MorphObject::Pipeline(p) => p,
             _ => {
@@ -313,7 +336,7 @@ impl RepoContext {
     pub fn raw_object(&self, hash_str: &str) -> Result<serde_json::Value, MorphError> {
         let hash = parse_hash(hash_str)?;
         let store = self.open_store()?;
-        let obj = store.get(&hash)?;
+        let obj = store.get_filtered(&hash, |_| true)?;
         serde_json::to_value(&obj).map_err(|e| MorphError::Serialization(e.to_string()))
     }
 
@@ -384,7 +407,7 @@ impl RepoContext {
     pub fn gate_status(&self, hash_str: &str) -> Result<GateStatusResponse, MorphError> {
         let hash = parse_hash(hash_str)?;
         let store = self.open_store()?;
-        let obj = store.get(&hash)?;
+        let obj = store.get_filtered(&hash, |_| true)?;
         let commit = match &obj {
             MorphObject::Commit(c) => c,
             _ => {
@@ -395,14 +418,15 @@ impl RepoContext {
             }
         };
 
-        let result = core_policy::gate_check(store.as_ref(), &self.morph_dir, &hash)?;
         let repo_policy = core_policy::read_policy(&self.morph_dir)?;
+        let review = core_policy::review(store.as_ref(), &repo_policy, &hash, commit)?;
+        let result = review.gate;
 
         Ok(GateStatusResponse {
             passed: result.passed,
             commit: hash.to_string(),
             reasons: result.reasons,
-            metrics: commit.eval_contract.observed_metrics.clone(),
+            metrics: review.metrics,
             policy: repo_policy_to_view(&repo_policy),
         })
     }
@@ -414,73 +438,40 @@ fn parse_hash(s: &str) -> Result<Hash, MorphError> {
     Hash::from_hex(s)
 }
 
-fn list_branch_names(store: &dyn Store) -> Result<Vec<String>, MorphError> {
-    let heads_dir = store.refs_dir().join("heads");
-    if !heads_dir.exists() {
-        return Ok(Vec::new());
+fn certification_detail(a: &morph_core::objects::Annotation) -> CertificationView {
+    let passed = a
+        .data
+        .get("passed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let runner = a
+        .data
+        .get("runner")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let eval_suite = a
+        .data
+        .get("eval_suite")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let metrics = a
+        .data
+        .get("metrics")
+        .and_then(|v| serde_json::from_value::<BTreeMap<String, f64>>(v.clone()).ok())
+        .unwrap_or_default();
+    let failures = a
+        .data
+        .get("result")
+        .and_then(|v| v.get("failures"))
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+        .unwrap_or_default();
+    CertificationView {
+        passed,
+        runner,
+        eval_suite,
+        metrics,
+        failures,
     }
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(&heads_dir)? {
-        let entry = entry?;
-        if let Some(name) = entry.file_name().to_str() {
-            names.push(name.to_string());
-        }
-    }
-    names.sort();
-    Ok(names)
-}
-
-fn has_certification(store: &dyn Store, commit_hash: &Hash) -> bool {
-    let annotations = morph_core::list_annotations(store, commit_hash, None).unwrap_or_default();
-    annotations.iter().any(|(_, a)| {
-        a.kind == "certification"
-            && a.data
-                .get("passed")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-    })
-}
-
-fn find_certification_detail(store: &dyn Store, commit_hash: &Hash) -> Option<CertificationView> {
-    let annotations = morph_core::list_annotations(store, commit_hash, None).unwrap_or_default();
-    for (_, a) in annotations.iter().rev() {
-        if a.kind == "certification" {
-            let passed = a
-                .data
-                .get("passed")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let runner = a
-                .data
-                .get("runner")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            let eval_suite = a
-                .data
-                .get("eval_suite")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            let metrics = a
-                .data
-                .get("metrics")
-                .and_then(|v| serde_json::from_value::<BTreeMap<String, f64>>(v.clone()).ok())
-                .unwrap_or_default();
-            let failures = a
-                .data
-                .get("result")
-                .and_then(|v| v.get("failures"))
-                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
-                .unwrap_or_default();
-            return Some(CertificationView {
-                passed,
-                runner,
-                eval_suite,
-                metrics,
-                failures,
-            });
-        }
-    }
-    None
 }
 
 /// List ALL annotations targeting a hash (including those with target_sub set).
@@ -507,65 +498,102 @@ fn derive_behavioral_status(
     morph_dir: &Path,
     hash: &Hash,
     commit: &morph_core::objects::Commit,
-) -> BehavioralStatus {
-    let certified = has_certification(store, hash);
-    let certification = find_certification_detail(store, hash);
-
-    let gate_result = core_policy::gate_check(store, morph_dir, hash).ok();
-    let gate_passed = gate_result.as_ref().map(|g| g.passed);
-    let gate_reasons = gate_result
-        .as_ref()
-        .map(|g| g.reasons.clone())
-        .unwrap_or_default();
-
+) -> Result<BehavioralStatus, MorphError> {
+    let review = core_policy::review(store, &core_policy::read_policy(morph_dir)?, hash, commit)?;
+    let certification = review.certification.as_ref().map(certification_detail);
+    let certified = certification.as_ref().is_some_and(|c| c.passed);
+    let gate_passed = Some(review.gate.passed);
+    let gate_reasons = review.gate.reasons;
     let is_merge = commit.parents.len() > 1;
-    let merge_status = if is_merge && commit.parents.len() >= 2 {
-        derive_merge_status(store, commit)
+    let evidence = Some(review.evidence);
+    let merge_status = if commit.parents.len() == 2 {
+        evidence
+            .as_ref()
+            .and_then(|e| derive_merge_status(store, morph_dir, commit, e))
     } else {
         None
     };
 
-    BehavioralStatus {
+    Ok(BehavioralStatus {
+        evidence,
         certified,
         certification,
         gate_passed,
         gate_reasons,
         is_merge,
         merge_status,
-    }
+    })
 }
 
 fn derive_merge_status(
     store: &dyn Store,
+    morph_dir: &Path,
     commit: &morph_core::objects::Commit,
+    evidence: &morph_core::measurement::Evidence,
 ) -> Option<MergeStatusView> {
+    use morph_core::measurement::{Comparison, Status};
     let parent_a = &commit.parents[0];
     let parent_b = &commit.parents[1];
-
-    let pa_metrics = load_commit_metrics(store, parent_a);
-    let pb_metrics = load_commit_metrics(store, parent_b);
-    let merged_metrics = commit.eval_contract.observed_metrics.clone();
-
-    let dominates_a = if !pa_metrics.is_empty() && !merged_metrics.is_empty() {
-        Some(
-            pa_metrics
-                .iter()
-                .all(|(k, v)| merged_metrics.get(k).map(|mv| mv >= v).unwrap_or(false)),
-        )
+    let preview;
+    let comparison = if let Some(c) = &evidence.comparison {
+        c
     } else {
-        None
-    };
-
-    let dominates_b = if !pb_metrics.is_empty() && !merged_metrics.is_empty() {
-        Some(
-            pb_metrics
+        // Keep legacy API metric previews available. Never expose this
+        // reconstruction as a historical comparison or a verified result.
+        let a = parse_hash(parent_a).ok()?;
+        let b = parse_hash(parent_b).ok()?;
+        let base = morph_core::objmerge::merge_base(store, &a, &b).ok()?;
+        let suite = morph_core::commit::load_eval_suite(store, &commit.eval_contract.suite).ok()?;
+        let mut retired = vec![];
+        if let Ok(MorphObject::Pipeline(p)) = store.get(&parse_hash(&commit.pipeline).ok()?) {
+            for n in p
+                .graph
+                .nodes
                 .iter()
-                .all(|(k, v)| merged_metrics.get(k).map(|mv| mv >= v).unwrap_or(false)),
-        )
-    } else {
-        None
+                .filter(|n| n.kind == "review" && n.id.starts_with("review-retirement-"))
+            {
+                if let Some(names) = n.params.get("retired_metrics").and_then(|v| v.as_array()) {
+                    retired.extend(names.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+                }
+            }
+        }
+        preview = Comparison::parents(store, a, b, base).ok()?.plan(
+            &suite,
+            &core_policy::read_policy(morph_dir).ok()?.directions,
+            &retired,
+        );
+        &preview
     };
-
+    let pa_metrics = comparison.head.values();
+    let pb_metrics = comparison.other.values();
+    let merged_metrics = evidence.values();
+    let retired: Vec<_> = comparison
+        .retirements
+        .iter()
+        .map(|r| r.metric.clone())
+        .collect();
+    let dominates = |bar: &BTreeMap<String, f64>| {
+        if bar.keys().all(|k| retired.contains(k))
+            || merged_metrics.is_empty()
+            || comparison.status == Status::Incomparable
+        {
+            return None;
+        }
+        Some(
+            morph_core::merge::regressions_against(
+                &merged_metrics,
+                "merged",
+                bar,
+                "parent",
+                &comparison.directions,
+                &retired,
+                morph_core::merge::MissingScores::AreRegressions,
+            )
+            .is_empty(),
+        )
+    };
+    let dominates_a = dominates(&pa_metrics);
+    let dominates_b = dominates(&pb_metrics);
     Some(MergeStatusView {
         parent_a: parent_a.clone(),
         parent_b: parent_b.clone(),
@@ -575,17 +603,6 @@ fn derive_merge_status(
         dominates_a,
         dominates_b,
     })
-}
-
-fn load_commit_metrics(store: &dyn Store, hash_str: &str) -> BTreeMap<String, f64> {
-    let hash = match Hash::from_hex(hash_str) {
-        Ok(h) => h,
-        Err(_) => return BTreeMap::new(),
-    };
-    match store.get(&hash) {
-        Ok(MorphObject::Commit(c)) => c.eval_contract.observed_metrics,
-        _ => BTreeMap::new(),
-    }
 }
 
 fn repo_policy_to_view(p: &RepoPolicy) -> RepoPolicyView {

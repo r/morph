@@ -178,6 +178,7 @@ pub struct Commit {
     /// Hashes of supporting Run and Trace objects (paper Definition 5.1).
     #[serde(default)]
     pub evidence_refs: Option<Vec<String>>,
+    /// Version of the producing binary. Some older clients recorded the store version.
     #[serde(default)]
     pub morph_version: Option<String>,
     /// PR 6 stage B: stable per-machine `agent.instance_id` of the
@@ -199,12 +200,8 @@ pub struct Commit {
     /// from "git committed and we caught up".
     #[serde(default)]
     pub morph_origin: Option<String>,
-    /// Reference-mode: the git commit SHA this Morph commit was
-    /// synthesized from. Set for `morph_origin == Some("git-hook")`
-    /// commits; `None` for commits authored directly through Morph.
-    /// Used by `morph reference-sync` to detect already-synced
-    /// commits and by `morph status` to compute pending-certification
-    /// counts.
+    /// Corresponding Git commit, including explicit reference commits,
+    /// merges and passive mirrors. Absent for standalone objects.
     #[serde(default)]
     pub git_origin_sha: Option<String>,
     /// Mixed-authorship attribution: paths whose committed content
@@ -248,6 +245,10 @@ pub struct CommitContributor {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvalContract {
+    /// Pinned measurements and (for merges) the comparison used at publication.
+    /// Preserve the canonical encoding of older commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Box<crate::measurement::Evidence>>,
     pub suite: String,
     pub observed_metrics: BTreeMap<String, f64>,
 }
@@ -498,6 +499,7 @@ mod tests {
             author: "Raffi <r@e.com>".into(),
             contributors: None,
             eval_contract: EvalContract {
+                evidence: None,
                 suite: "0".repeat(64),
                 observed_metrics: BTreeMap::new(),
             },
@@ -564,6 +566,7 @@ mod tests {
             author: "Raffi <r@e.com>".into(),
             contributors: None,
             eval_contract: EvalContract {
+                evidence: None,
                 suite: "0".repeat(64),
                 observed_metrics: BTreeMap::new(),
             },

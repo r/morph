@@ -1,0 +1,580 @@
+# Attach exactly the selected receipts, including ordinary Git and hook retries.
+- name: session_attribution_two_harnesses_share_a_checkout
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, os, pathlib, subprocess
+        def m(*args):
+            return json.loads(subprocess.check_output(['morph',*args]))
+        def record(agent,turn):
+            return m('session','record','--session-id',agent,'--turn-id',turn,'--prompt',turn,'--response','ok','--json')
+        def pending():
+            return [s['run'] for s in m('session','status','--json')['pending']]
+        def audit(r):
+            return m('session','status',r['run'][:14],'--json')
+        def commit(*flags):
+            return m('commit','--no-auto-run','--allow-empty-metrics','--json','-m','selected',*flags)
+        a,b,c=record('A','a'),record('B','b'),record('A','c')
+        assert pending()==[r['run'] for r in (a,b,c)]
+        for name in ('mine','theirs'): pathlib.Path(name).write_text(name)
+        subprocess.check_call(['git','add','mine'])
+        # A bad selection must fail before either the index or HEAD changes.
+        invalid=subprocess.run(['morph','commit','-m','oops','--allow-empty-metrics','--session',a['trace']],capture_output=True)
+        assert invalid.returncode!=0 and subprocess.run(['git','rev-parse','--verify','HEAD'],capture_output=True).returncode
+        first=commit('--session',a['run'][:12],'--session',c['run'],'--staged')
+        assert subprocess.check_output(['git','ls-tree','-r','--name-only','HEAD']).splitlines()==[b'mine']
+        assert [p['text'] for p in m('prompt','show','HEAD','--json')]==['a','c']
+        assert pending()==[b['run']] and audit(b)['queued']
+        assert any(x['hash']==first['hash'] for x in audit(c)['commits']) and not audit(c)['queued']
+        commit('--no-sessions','--staged')
+        assert m('prompt','show','HEAD','--json')==[] and pending()==[b['run']]
+        stale=subprocess.run(['morph','commit','-m','oops','--allow-empty-metrics','--session',c['run']],capture_output=True)
+        assert stale.returncode!=0 and pending()==[b['run']]
+        d=record('C','d')
+        subprocess.check_call(['git','commit','-qm','other','--allow-empty'],env=dict(os.environ,MORPH_SESSIONS=b['run']))
+        assert pending()==[d['run']] and [p['text'] for p in m('prompt','show','HEAD','--json')]==['b']
+        subprocess.check_call(['git','commit','-qm','skip','--allow-empty'],env=dict(os.environ,MORPH_SESSIONS='none'))
+        assert pending()==[d['run']]
+        subprocess.check_call(['git','commit','-qm','last','--allow-empty'])
+        assert pending()==[] and m('prompt','show','HEAD','--json')[0]['text']=='d'
+        PY
+
+- name: session_attribution_recovers_after_git_publication_and_failed_mirror
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, os, pathlib, subprocess, shutil
+        def m(*args):
+            return json.loads(subprocess.check_output(['morph',*args]))
+        def record(p):
+            return m('session','record','--prompt',p,'--response','ok','--json')
+        def status(r):
+            return m('session','status',r['run'],'--json')
+        a,b=record('first'), record('second')
+        # Stop after Git has published HEAD but before Morph can read the commit.
+        wrapper=pathlib.Path('.git/test-bin').resolve()
+        wrapper.mkdir()
+        stub=wrapper/'git'
+        stub.write_text('#!/bin/sh\nif [ "$1" = log ]; then exit 1; fi\nexec "'+shutil.which('git')+'" "$@"\n')
+        stub.chmod(0o700)
+        subprocess.check_call(['git','commit','--allow-empty','-qm','one'],
+          env=dict(os.environ,MORPH_INTERNAL='1'))
+        failure=subprocess.run(['morph','hook','post-commit'],capture_output=True,
+          env=dict(os.environ,PATH=str(wrapper)+':'+os.environ['PATH'],MORPH_SESSIONS=a['run']))
+        assert failure.returncode!=0 and b'git log failed' in failure.stderr, failure
+        sha=subprocess.check_output(['git','rev-parse','HEAD']).decode().strip()
+        assert status(a)['queued'] and status(a)['reserved_for']==sha
+        assert status(b)['queued'] and not status(b)['reserved_for']
+        # Retry with a later HEAD. The older reserved run can only go to its own commit.
+        subprocess.check_call(['git','commit','--allow-empty','-qm','two'])
+        assert [p['text'] for p in m('prompt','show','HEAD~1','--json')]==['first']
+        assert [p['text'] for p in m('prompt','show','HEAD','--json')]==['second']
+        assert not status(a)['queued'] and not status(b)['queued']
+        assert {c['git_sha'] for c in status(a)['commits']}=={sha}
+        subprocess.check_call(['morph','reference-sync'])
+        assert m('session','status','--json')['pending']==[]
+        PY
+
+- name: session_attribution_resume_after_pre_hook_exit_before_mirroring
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, os, subprocess
+        def m(*args):
+            return json.loads(subprocess.check_output(['morph',*args]))
+        a=m('session','record','--prompt','recover','--response','ok','--json')
+        subprocess.check_call(['git','commit','--allow-empty','-qm','lost callback'],env=dict(os.environ,MORPH_INTERNAL='1'))
+        assert m('session','status',a['run'],'--json')['queued']
+        for _ in range(2):
+            subprocess.check_call(['morph','reference-sync','--session',a['run']])
+        assert [p['text'] for p in m('prompt','show','HEAD','--json')]==['recover']
+        assert not m('session','status',a['run'],'--json')['queued']
+        PY
+
+- name: session_attribution_amend_rebase_keep_source_without_stale_scores
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def git(*args):
+            return subprocess.check_output(['git',*args]).decode().strip()
+        def m(*args):
+            return json.loads(subprocess.check_output(['morph',*args]))
+        def record(text):
+            return m('session','record','--prompt',text,'--response','ok','--json')
+        def prompts(ref):
+            return [p['text'] for p in m('prompt','show',ref,'--json')]
+        git('commit','--allow-empty','-qm','base')
+        branch=git('branch','--show-current')
+        git('checkout','-qb','topic')
+        a=record('original')
+        pathlib.Path('topic.txt').write_text('a')
+        m('commit','-m','topic','--metrics','{"score":1}','--json')
+        record('amend')
+        git('commit','-q','--amend','--allow-empty','-m','amended')
+        assert prompts('HEAD')==['original','amend']
+        assert m('show','HEAD')['eval_contract']['observed_metrics']=={}
+        record('second')
+        pathlib.Path('topic.txt').write_text('ab')
+        git('commit','-qam','part2')
+        git('checkout','-q',branch)
+        pathlib.Path('base.txt').write_text('base')
+        git('add','base.txt')
+        git('commit','-qm','advance')
+        git('checkout','-q','topic')
+        waiting=record('later')
+        git('rebase',branch)
+        assert prompts('HEAD')==['second']
+        assert prompts('HEAD~1')==['original','amend']
+        assert m('session','status',waiting['run'],'--json')['queued']
+        current=git('rev-parse','HEAD~1')
+        assert current in [c['git_sha'] for c in m('session','status',a['run'],'--json')['commits']]
+        PY
+
+- name: session_attribution_queue_ack_recovers_after_ref_advanced
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, pathlib, subprocess
+        def m(*args):
+            return json.loads(subprocess.check_output(['morph',*args]))
+        r=m('session','record','--session-id','j','--turn-id','one','--prompt','first','--response','ok','--json')
+        subprocess.check_call(['git','commit','--allow-empty','-qm','one'])
+        sha=m('show','HEAD')['git_origin_sha']
+        # Recreate the disk state between ref publication and queue acknowledgment.
+        folder=pathlib.Path('.morph')
+        (folder/'PENDING_SESSIONS').write_text(r['run']+'\n')
+        (folder/'PENDING_BINDINGS.json').write_text(json.dumps({sha:[r['run']]}))
+        later=m('session','record','--session-id','j','--turn-id','two','--prompt','later','--response','ok','--json')
+        subprocess.check_call(['morph','reference-sync'])
+        assert [s['run'] for s in m('session','status','--json')['pending']]==[later['run']]
+        assert (folder/'PENDING_SESSIONS').read_text().splitlines()==[later['run']]
+        assert m('session','status',r['run'],'--json')['commits'][0]['git_sha']==sha
+        subprocess.check_call(['git','commit','--allow-empty','-qm','two'])
+        assert [x['text'] for x in m('prompt','show','HEAD','--json')]==['later']
+        PY
+
+- name: session_attribution_explicit_from_run_consumes_once_without_unrelated_sessions
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        def m(*args):
+            return json.loads(subprocess.check_output(['morph',*args]))
+        def record(p):
+            return m('session','record','--prompt',p,'--response','ok','--json')
+        a,b=record('first'),record('later')
+        m('commit','-m','single','--no-sessions','--from-run',a['run'],'--allow-empty-metrics','--json')
+        assert [s['run'] for s in m('session','status','--json')['pending']]==[b['run']]
+        assert m('session','status',a['run'],'--json')['commits']
+        assert [p['text'] for p in m('prompt','show','HEAD','--json')]==['first']
+        PY
+
+- name: session_attribution_invalid_from_run_trace_must_not_change_either_head
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        m('commit','-m','base')
+        base=m('show','HEAD')
+        githead=subprocess.check_output(['git','rev-parse','HEAD'])
+        r=json.loads(m('session','record','--prompt','first','--response','reply','--json'))
+        h=r['trace']
+        p=pathlib.Path('.morph/objects')/h[:2]/(h[2:]+'.json')
+        data=p.read_bytes()
+        p.write_bytes(data.replace(b'reply',b'other'))
+        for flag in ['--from-run','--session']:
+            bad=subprocess.run(['morph','commit','-m','invalid',flag,r['run']],capture_output=True)
+            assert bad.returncode and b'hash mismatch' in bad.stderr,bad
+            assert m('show','HEAD')==base and subprocess.check_output(['git','rev-parse','HEAD'])==githead
+            assert json.loads(m('session','status','--json'))['pending'][0]['run']==r['run']
+        p.write_bytes(data)
+        out=json.loads(m('commit','-m','repair','--from-run',r['run'],'--json'))
+        assert out['sessions']==[r['run']] and m('prompt','show','HEAD')==b'first'
+        assert json.loads(m('session','status','--json'))['pending']==[]
+        PY
+
+- name: session_attribution_resume_after_incomplete_orphan_mirror
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, os, pathlib, subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        def record(msg):
+            return json.loads(m('session','record','--prompt',msg,'--response','ok','--json'))['run']
+        def git(msg,**kw):
+            subprocess.check_call(['git','commit','--allow-empty','-qm',msg],**kw)
+        git('base')
+        ref=pathlib.Path('.morph/refs')/pathlib.Path('.morph/refs/HEAD').read_text().split()[1]
+        base=ref.read_bytes()
+        a,b=record('reserved'),record('later')
+        git('partial',env=dict(os.environ,MORPH_INTERNAL='1'))
+        m('reference-sync')
+        sha=json.loads(m('show','HEAD'))['git_origin_sha']
+        # A mirror for this Git SHA exists on disk without the reserved evidence.
+        # Publication failed before the worktree branch moved.
+        ref.write_bytes(base)
+        pathlib.Path('.morph/PENDING_BINDINGS.json').write_text(json.dumps({sha:[a]}))
+        git('latest')
+        assert m('prompt','show','HEAD')==b'later'
+        assert m('prompt','show','HEAD~1')==b'reserved'
+        assert [x['git_sha'] for x in json.loads(m('session','status',a,'--json'))['commits']]==[sha]
+        assert json.loads(m('session','status','--json'))['pending']==[]
+        PY
+
+- name: session_attribution_protect_private_store_even_with_overridden_ignore
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        pathlib.Path('.gitignore').write_text('!.morph/\n!.morph/**\n')
+        pathlib.Path('result').write_text('ok')
+        r=json.loads(m('session','record','--prompt','private','--response','ok','--json'))
+        m('commit','-m','new')
+        files=subprocess.check_output(['git','ls-tree','-r','--name-only','HEAD']).splitlines()
+        assert b'result' in files and not any(f.startswith(b'.morph/') for f in files),files
+        assert m('prompt','show','HEAD')==b'private'
+        PY
+
+- name: session_attribution_trace_validation_includes_reformatted_objects
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        r=json.loads(subprocess.check_output(['morph','session','record','--prompt','a','--response','b','--json']))
+        h=r['trace']
+        p=pathlib.Path('.morph/objects')/h[:2]/(h[2:]+'.json')
+        trace=p.read_bytes()
+        pretty=json.dumps(json.loads(trace),indent=2)
+        p.write_text(pretty.replace('"b"','"edited"'))
+        args=['morph','commit','--session',r['run'],'-m','check']
+        bad=subprocess.run(args,capture_output=True)
+        assert bad.returncode and b'hash mismatch' in bad.stderr,bad
+        p.write_text(pretty)
+        subprocess.check_call(args)
+        assert subprocess.check_output(['morph','prompt','show','HEAD'])==b'a'
+        PY
+
+- name: session_attribution_add_dot_and_previously_staged_private_data
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        def g(*a):
+            return subprocess.check_output(['git',*a])
+        pathlib.Path('.gitignore').write_text('!.morph/\n!.morph/**\n')
+        pathlib.Path('ok').write_text('expected')
+        r=json.loads(m('session','record','--prompt','private','--response','ok','--json'))
+        m('add','.')
+        files=g('ls-files').splitlines()
+        assert b'ok' in files and not any(f.startswith(b'.morph/') for f in files),files
+        h=r['trace']
+        g('add','-f','.morph/objects/'+h[:2]+'/'+h[2:]+'.json')
+        attempt=subprocess.run(['morph','commit','--staged','-m','unintended'],capture_output=True)
+        assert attempt.returncode and b'.morph' in attempt.stderr,attempt
+        assert json.loads(m('session','status',r['run'],'--json'))['queued']
+        PY
+
+- name: session_attribution_batch_matches_delayed_git_commits_in_order
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,os,pathlib,subprocess
+        def m(*args, body=None):
+            raw=None if body is None else json.dumps(body).encode()
+            return json.loads(subprocess.check_output(['morph',*args,'--json'],input=raw))
+        def record(name):
+            return m('session','record','--prompt',name,'--response','ok')['run']
+        def outside(msg):
+            subprocess.check_call(['git','-c','core.hooksPath=/dev/null','commit','-qm',msg,'--allow-empty'])
+            return subprocess.check_output(['git','rev-parse','HEAD']).decode().strip()
+        def prompts(ref):
+            return [r['text'] for r in m('prompt','show',ref)]
+        a,b,c,d=map(record,['first','second','third','leave queued'])
+        one,middle,last=map(outside,['agent one','unrelated','agent two'])
+        batch=[dict(git_sha=one,sessions=[b,a]),dict(git_sha=middle,sessions=[]),dict(git_sha=last,sessions=[c])]
+        opts=['reference-sync','--bindings','-']
+        answer=m(*opts,body=batch)
+        assert answer['created']==3 and answer['git_origin_sha']==last and not answer['already_synced']
+        assert answer['hash']==m('head')['hash']
+        for i,row in enumerate(batch):
+            ref='HEAD~'+str(len(batch)-1-i)
+            h=json.loads(subprocess.check_output(['morph','show',ref]))
+            ack=answer['bindings'][i]
+            assert ack['git_sha']==row['git_sha']==h['git_origin_sha'] and ack['sessions']==row['sessions']
+            assert json.loads(subprocess.check_output(['morph','show',ack['hash']]))==h
+        assert prompts('HEAD~2')==['second','first'] and prompts('HEAD~1')==[] and prompts('HEAD')==['third']
+        path=pathlib.Path('.git/bindings.json')
+        path.write_text(json.dumps(batch))
+        again=m('reference-sync','--bindings',str(path))
+        assert again['already_synced'] and again['created']==0 and again['bindings']==answer['bindings']
+        assert again['hash']==answer['hash']
+        for run,sha in [(a,one),(b,one),(c,last)]:
+            state=m('session','status',run)
+            assert state['commits'][0]['git_sha']==sha and not state['queued'] and not state['reserved_for']
+        assert [p['run'] for p in m('session','status')['pending']]==[d]
+        final=outside('agent three')
+        more=m(*opts,body=batch+[dict(git_sha=final,sessions=[d])])
+        assert more['bindings'][:3]==answer['bindings'] and more['created']==1
+        assert prompts('HEAD')==['leave queued'] and not m('session','status')['pending']
+        assert m('reference-sync')['hash']==more['hash']
+        PY
+
+- name: session_attribution_batch_rejects_stale_or_unrelated_commits_before_reserving
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,os,pathlib,subprocess
+        def m(*a):
+            return json.loads(subprocess.check_output(['morph',*a,'--json']))
+        def record(text):
+            return m('session','record','--prompt',text,'--response','yes')['run']
+        def git(*args):
+            return subprocess.check_output(['git',*args],env=dict(os.environ,MORPH_INTERNAL='1')).decode().strip()
+        old=m('commit','--staged','-m','base')
+        a,b,c=map(record,['a','b','c'])
+        git('commit','--allow-empty','-qm','one')
+        one=git('rev-parse','HEAD')
+        other=git('commit-tree','HEAD^{tree}','-m','unrelated')
+        git('commit','--allow-empty','-qm','two')
+        two=git('rev-parse','HEAD')
+        def binding(sha,*runs):
+            return dict(git_sha=sha,sessions=list(runs))
+        def deliver(rows):
+            return subprocess.run(['morph','reference-sync','--bindings','-','--json'],
+                                  input=json.dumps(rows).encode(),capture_output=True)
+        first,last=binding(one,a),binding(two,b)
+        before=m('session','status')
+        for batch in [[],[first],[last,first],[binding(other,a),last],
+                      [binding(old['git_origin_sha'],a),last],[first,binding(two,a)],
+                      [first,binding(two,'f'*64)],[first,binding(two,b,b)],
+                      [first,dict(last,unknown=True)],[binding(one[:8],a),last]]:
+            refusal=deliver(batch)
+            assert refusal.returncode and not refusal.stdout, refusal
+            assert m('session','status')==before and m('head')['hash']==old['hash']
+        ok=deliver([first,last])
+        assert ok.returncode==0,ok
+        tip=m('head')
+        assert deliver([first,binding(two,c)]).returncode
+        assert m('head')==tip and m('session','status',c)['queued']
+        PY
+
+- name: session_attribution_batch_recovers_all_reservations_after_interruption
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,os,pathlib,shutil,subprocess
+        def m(*args):
+            return json.loads(subprocess.check_output(['morph',*args,'--json']))
+        def record(text):
+            return m('session','record','--prompt',text,'--response','done')['run']
+        a,b,late=map(record,['step one','step two','next'])
+        batch=[]
+        for run in [a,b]:
+            subprocess.check_call(['git','commit','-qm','external','--allow-empty'],env=dict(os.environ,MORPH_INTERNAL='1'))
+            sha=subprocess.check_output(['git','rev-parse','HEAD']).decode().strip()
+            batch.append(dict(git_sha=sha,sessions=[run]))
+        # Interrupt after writing the first mirror, before publishing the branch.
+        stub=pathlib.Path('.git/bin/git').resolve()
+        stub.parent.mkdir()
+        stub.write_text('#!/bin/sh\nif [ "$1" = log ] && [ -f .git/seen ]; then exit 1; fi\n'
+                        'if [ "$1" = log ]; then touch .git/seen; fi\nexec "'+shutil.which('git')+'" "$@"\n')
+        stub.chmod(0o700)
+        cmd=['morph','reference-sync','--bindings','-','--json']
+        data=json.dumps(batch).encode()
+        p=subprocess.run(cmd,input=data,env=dict(os.environ,PATH=str(stub.parent)+':'+os.environ['PATH']),capture_output=True)
+        assert p.returncode and b'git log failed' in p.stderr,p
+        for row in batch:
+            state=m('session','status',row['sessions'][0])
+            assert state['queued'] and not state['commits'] and state['reserved_for']==row['git_sha']
+        conflict=[batch[0],dict(batch[1],sessions=[late])]
+        assert subprocess.run(cmd,input=json.dumps(conflict).encode(),capture_output=True).returncode
+        final=json.loads(subprocess.check_output(cmd,input=data))
+        assert len(final['bindings'])==2 and final['hash']==m('head')['hash']
+        assert final['sessions_attached']==2,final
+        assert [p['run'] for p in m('session','status')['pending']]==[late]
+        assert m('prompt','show','HEAD~1')[0]['text']=='step one'
+        assert m('prompt','show','HEAD')[0]['text']=='step two'
+        PY
+
+- name: session_attribution_batch_never_claims_success_without_a_git_commit
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        run=subprocess.check_output(['morph','session','record','--prompt','unassigned','--response','ok']).decode().strip()
+        result=subprocess.run(['morph','reference-sync','--session',run],capture_output=True)
+        assert result.returncode and not result.stdout and b'HEAD' in result.stderr,result
+        state=json.loads(subprocess.check_output(['morph','session','status',run,'--json']))
+        assert state['queued'] and not state['reserved_for'] and state['commits']==[]
+        PY
+
+- name: session_attribution_integrity_protect_normal_git_add_and_upgrade_legacy_ignores
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import pathlib,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        pathlib.Path('.gitignore').write_text('!.morph/\n!.morph/**\n')
+        pathlib.Path('output').write_text('ok')
+        nested=pathlib.Path('.morph/.gitignore')
+        m('session','record','--prompt','private','--response','also private')
+        for old in [None,'/objects/\n','']:
+            if old is not None:
+                if old:
+                    nested.write_text(old)
+                else:
+                    nested.unlink()
+                m('install-hooks')
+            subprocess.check_call(['git','add','-A'])
+            files=subprocess.check_output(['git','ls-files']).splitlines()
+            assert b'output' in files and not any(f.startswith(b'.morph/') for f in files),files
+        nested.write_text('# my own rules\n*\n')
+        m('install-hooks')
+        assert nested.read_text()=='# my own rules\n*\n'
+        nested.unlink()
+        nested.symlink_to('../output')
+        m('install-hooks')
+        assert nested.is_symlink() and pathlib.Path('output').read_text()=='ok'
+        PY
+
+- name: session_attribution_integrity_validate_source_before_read_or_publish
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        def reject(*args):
+            bad=subprocess.run(['morph',*args],capture_output=True)
+            assert bad.returncode and b'hash mismatch' in bad.stderr and not bad.stdout,bad
+        m('commit','-m','base')
+        head=subprocess.check_output(['git','rev-parse','HEAD'])
+        r=json.loads(m('session','record','--prompt','proof','--response','reply','--json'))
+        src=r['prompts'][0]
+        for h,value in [(src,b'proof'),(r['pipeline'],src.encode())]:
+            p=pathlib.Path('.morph/objects')/h[:2]/(h[2:]+'.json')
+            original=p.read_bytes()
+            assert value in original
+            p.write_bytes(original.replace(value,b'f'*len(value)))
+            reject('prompt','show',h)
+            reject('prompt','show',r['pipeline'])
+            for flag in ['--session','--from-run','--pipeline']:
+                target=r['pipeline'] if flag=='--pipeline' else r['run']
+                reject('commit','--staged','-m','invalid',flag,target)
+                assert subprocess.check_output(['git','rev-parse','HEAD'])==head
+            p.write_bytes(original)
+            assert json.loads(m('session','status',r['run'],'--json'))['queued']
+        m('commit','--session',r['run'],'-m','repair')
+        assert m('prompt','show','HEAD')==b'proof'
+        PY
+
+- name: session_attribution_integrity_retries_require_the_original_evidence
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        args=['morph','session','record','--session-id','s','--turn-id','t','--prompt','proof','--response','reply','--json']
+        receipt=json.loads(subprocess.check_output(args))
+        subprocess.check_call(['git','-c','core.hooksPath=/dev/null','commit','-qm','holder','--allow-empty'])
+        sha=subprocess.check_output(['git','rev-parse','HEAD']).decode().strip()
+        sync=['morph','reference-sync','--bindings','-','--json']
+        data=json.dumps([dict(git_sha=sha,sessions=[receipt['run']])]).encode()
+        for published in [False,True]:
+            for h in [receipt['trace'],receipt['prompts'][0],receipt['pipeline']]:
+                p=pathlib.Path('.morph/objects')/h[:2]/(h[2:]+'.json')
+                contents=p.read_bytes()
+                p.unlink()
+                for cmd in [args,sync]:
+                    bad=subprocess.run(cmd,input=data,capture_output=True)
+                    assert bad.returncode and not bad.stdout,bad
+                p.write_bytes(contents)
+            replay=json.loads(subprocess.check_output(args))
+            assert replay['replayed'] and replay['queued']==(not published)
+            ok=json.loads(subprocess.check_output(sync,input=data))
+            assert ok['already_synced']==published and ok['sessions_attached']==int(not published)
+        PY
+
+- name: session_attribution_consistent_explicit_retry_requires_the_same_sequence
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        def rec(s):
+            return json.loads(m('session','record','--prompt',s,'--response','ok','--json'))
+        a,b=rec('first'),rec('second')
+        subprocess.check_call(['git','-c','core.hooksPath=/dev/null','commit','-qm','holder','--allow-empty'])
+        def cmd(*receipts):
+            return ['morph','reference-sync','--json']+[v for x in receipts for v in ['--session',x['run']]]
+        before=json.loads(subprocess.check_output(cmd(a,b)))
+        assert json.loads(subprocess.check_output(cmd(a,b)))['hash']==before['hash']
+        for order in [(b,a),(a,a),(b,)]:
+            result=subprocess.run(cmd(*order),capture_output=True)
+            assert result.returncode and not result.stdout,result
+        h=a['trace']
+        f=pathlib.Path('.morph/objects')/h[:2]/(h[2:]+'.json')
+        f.unlink()
+        assert subprocess.run(cmd(a,b),capture_output=True).returncode
+        PY
+
+- name: session_attribution_consistent_corrupt_pending_run_stays_unacknowledged
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        def rec(s):
+            return json.loads(m('session','record','--prompt',s,'--response','ok','--json'))
+        def pending():
+            return [r['run'] for r in json.loads(m('session','status','--json'))['pending']]
+        a,b,c=map(rec,['first','second','third'])
+        files={}
+        for h,word in [(a['prompts'][0],b'first'),(c['trace'],b'third')]:
+            f=pathlib.Path('.morph/objects')/h[:2]/(h[2:]+'.json')
+            files[f]=f.read_bytes()
+            f.write_bytes(files[f].replace(word,b'wrong'))
+        subprocess.check_call(['git','commit','-qm','only intact','--allow-empty'])
+        assert pending()==[a['run'],c['run']]
+        assert m('prompt','show','HEAD')==b'second'
+        for f,data in files.items(): f.write_bytes(data)
+        m('commit','-m','recovered')
+        assert pending()==[] and [x['text'] for x in json.loads(m('prompt','show','HEAD','--json'))]==['first','third']
+        PY
+
+- name: session_attribution_consistent_duplicate_writes_cannot_confirm_a_damaged_copy
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def m(*a,**kw):
+            return subprocess.check_output(['morph',*a],**kw)
+        def reject(*a,body=None):
+            bad=subprocess.run(['morph',*a],input=body,capture_output=True)
+            assert bad.returncode and not bad.stdout and b'hash mismatch' in bad.stderr,bad
+        msg=json.dumps([dict(role='user',content='stable',timestamp='t'),dict(role='assistant',content='reply',timestamp='t')]).encode()
+        record=['session','record','--messages','-','--json']
+        a=json.loads(m(*record,input=msg))
+        data=m('session','export','--mode','jsonl','--run',a['run'])
+        for h,word in [(a['prompts'][0],b'stable'),(a['trace'],b'reply'),(a['pipeline'],a['prompts'][0].encode()),(a['run'],a['trace'].encode())]:
+            f=pathlib.Path('.morph/objects')/h[:2]/(h[2:]+'.json')
+            original=f.read_bytes()
+            assert word in original
+            f.write_bytes(original.replace(word,b'a'*len(word)))
+            if h!=a['run']: reject(*record,body=msg)
+            else: reject('session','show',h,'--with-trace','--json')
+            reject('session','import','--jsonl','-','--json',body=data)
+            f.write_bytes(original)
+        assert [r['run'] for r in json.loads(m('session','status','--json'))['pending']]==[a['run']]
+        assert json.loads(m('session','import','--jsonl','-','--json',input=data))['runs'][0]['run']==a['run']
+        PY

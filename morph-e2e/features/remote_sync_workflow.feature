@@ -43,7 +43,7 @@ Feature: Remote sync workflow (Phase 5)
     And the last command succeeded
     When I run "morph commit -m local-commit"
     And the last command succeeded
-    And a file "remote.txt" in directory "remote" with content "remote content"
+    Given a file "remote.txt" in directory "remote" with content "remote content"
     When I run "morph add remote.txt" in directory "remote"
     And the last command succeeded
     When I run "morph commit -m remote-commit" in directory "remote"

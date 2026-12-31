@@ -10,7 +10,9 @@
 //! - commit.tree and all tree entries recursively (blobs, sub-trees)
 //! - commit.pipeline → Pipeline, plus its prompts, eval_suite, provenance refs
 //! - commit.eval_contract.suite → EvalSuite
+//! - commit.eval_contract.evidence → pinned parent certifications
 //! - commit.evidence_refs → Runs, Traces
+//! - reachable certification annotations, including after the ref stops moving
 //!   - For Runs: run.trace → Trace, run.pipeline, run.output_artifacts
 //! - commit.parents → recursively (stopping at objects the destination already has)
 //!
@@ -221,6 +223,21 @@ fn collect_refs(obj: &MorphObject, queue: &mut VecDeque<Hash>) {
             }
             enqueue(queue, &c.pipeline);
             enqueue(queue, &c.eval_contract.suite);
+            if let Some(comparison) = c
+                .eval_contract
+                .evidence
+                .as_ref()
+                .and_then(|e| e.comparison.as_ref())
+            {
+                for parent in [&comparison.head, &comparison.other] {
+                    queue.extend(
+                        parent
+                            .scores
+                            .values()
+                            .filter_map(|s| s.source.certification),
+                    );
+                }
+            }
             if let Some(refs) = &c.evidence_refs {
                 for r in refs {
                     enqueue(queue, r);
@@ -330,6 +347,9 @@ pub fn push_branch(
 
     if let Some(remote_tip) = remote_store.ref_read(&local_ref)? {
         if remote_tip == local_tip {
+            // Late certifications and retirements never change the commit.
+            transfer_certifications(local_store, remote_store, &local_tip)?;
+            transfer_tombstones(local_store, remote_store)?;
             return Ok(local_tip);
         }
         if !is_ancestor(local_store, &remote_tip, &local_tip)? {
@@ -460,9 +480,71 @@ pub fn pull_branch(
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
+/// Only certification annotations travel with branch history. Personal
+/// notes, comments on sub-objects, and unreachable targets stay local.
+pub(crate) fn certifications<S: Store + ?Sized>(
+    store: &S,
+    tip: &Hash,
+) -> Result<Vec<Hash>, MorphError> {
+    let ids = store.list(crate::ObjectType::Annotation)?;
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut commits = HashSet::new();
+    let mut pending = vec![*tip];
+    while let Some(h) = pending.pop() {
+        if commits.contains(&h) || store.is_forgotten(&h)? {
+            continue;
+        }
+        if let MorphObject::Commit(c) = store.get(&h)? {
+            commits.insert(h);
+            pending.extend(c.parents.iter().filter_map(|p| Hash::from_hex(p).ok()));
+        }
+    }
+    let mut matches = vec![];
+    for id in ids {
+        if let MorphObject::Annotation(ann) = store.get(&id)? {
+            if ann.kind == "certification"
+                && ann.target_sub.is_none()
+                && Hash::from_hex(&ann.target).is_ok_and(|h| commits.contains(&h))
+            {
+                matches.push(id);
+            }
+        }
+    }
+    Ok(matches)
+}
+
+fn transfer_certifications(
+    source: &dyn Store,
+    dest: &dyn Store,
+    tip: &Hash,
+) -> Result<(), MorphError> {
+    for id in source.certifications(tip)? {
+        if dest.has(&id)? || dest.is_forgotten(&id)? {
+            continue;
+        }
+        let obj = source.get(&id)?;
+        if !matches!(&obj,MorphObject::Annotation(ann) if ann.kind=="certification" && ann.target_sub.is_none())
+            || dest.hash_object(&obj)? != id
+        {
+            return Err(MorphError::Other(format!(
+                "invalid certification {id} during transfer"
+            )));
+        }
+        if dest.put(&obj)? != id {
+            return Err(MorphError::Other(format!(
+                "certification hash changed during transfer for {id}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Transfer all objects reachable from `tip` that the destination lacks.
 fn transfer_objects(source: &dyn Store, dest: &dyn Store, tip: &Hash) -> Result<(), MorphError> {
-    let missing = collect_reachable_objects(source, tip, &|h| dest.has(h))?;
+    let missing =
+        collect_reachable_objects(source, tip, &|h| Ok(dest.has(h)? || dest.is_forgotten(h)?))?;
     for hash in &missing {
         let obj = source.get(hash)?;
         let stored = dest.put(&obj)?;
@@ -474,7 +556,7 @@ fn transfer_objects(source: &dyn Store, dest: &dyn Store, tip: &Hash) -> Result<
             )));
         }
     }
-    Ok(())
+    transfer_certifications(source, dest, tip)
 }
 
 /// Open a Store for a remote Morph repository at the given path.

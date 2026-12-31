@@ -226,7 +226,16 @@ pub fn merge_commits(
         // are identical there's nothing to do. If either side's pipeline
         // hash doesn't resolve to a stored Pipeline (e.g. placeholder hash
         // in tests) we fall back to the legacy stub conflict.
-        if head_commit.pipeline != other_commit.pipeline {
+        if let Some(named) = crate::named::between(store, base, &head_commit, &other_commit)? {
+            if named.clean() {
+                union_pipeline = Some(named.pipeline(store)?);
+            } else {
+                conflicts.push(ObjConflict::Structural {
+                    kind: StructuralKind::PipelineDivergent,
+                    message: named.description(),
+                });
+            }
+        } else if head_commit.pipeline != other_commit.pipeline {
             match resolve_pipeline_merge(store, &head_commit, &other_commit, base.as_ref()) {
                 Ok(out) => {
                     if out.conflicts.is_empty() {
@@ -372,64 +381,13 @@ fn reconcile_suites(
     let other_suite = load_suite_for_commit(store, other)
         .map_err(|e| structural(StructuralKind::SuiteIncompatible, format!("other: {}", e)))?;
 
-    let head_suite = match head_suite {
-        Some(s) => s,
-        None => return Ok(other_suite),
-    };
-    let other_suite = match other_suite {
-        Some(s) => s,
-        None => return Ok(Some(head_suite)),
-    };
-
-    // Apply retirement first so that a retired metric never produces a
-    // SuiteIncompatible conflict for differing thresholds.
-    let head_retired = match retire {
-        Some(r) if !r.is_empty() => {
-            let r_vec: Vec<String> = r.to_vec();
-            // Only retire metrics that actually exist in this side's suite.
-            let to_retire: Vec<String> = r_vec
-                .iter()
-                .filter(|name| head_suite.metrics.iter().any(|m| &m.name == *name))
-                .cloned()
-                .collect();
-            if to_retire.is_empty() {
-                head_suite
-            } else {
-                crate::metrics::retire_metrics(&head_suite, &to_retire).map_err(|e| {
-                    structural(
-                        StructuralKind::SuiteIncompatible,
-                        format!("retire (head): {}", e),
-                    )
-                })?
-            }
-        }
-        _ => head_suite,
-    };
-    let other_retired = match retire {
-        Some(r) if !r.is_empty() => {
-            let r_vec: Vec<String> = r.to_vec();
-            let to_retire: Vec<String> = r_vec
-                .iter()
-                .filter(|name| other_suite.metrics.iter().any(|m| &m.name == *name))
-                .cloned()
-                .collect();
-            if to_retire.is_empty() {
-                other_suite
-            } else {
-                crate::metrics::retire_metrics(&other_suite, &to_retire).map_err(|e| {
-                    structural(
-                        StructuralKind::SuiteIncompatible,
-                        format!("retire (other): {}", e),
-                    )
-                })?
-            }
-        }
-        _ => other_suite,
-    };
-
-    let union = crate::metrics::union_suites(&head_retired, &other_retired)
-        .map_err(|e| structural(StructuralKind::SuiteIncompatible, e.to_string()))?;
-    Ok(Some(union))
+    let surviving = |s| crate::metrics::without_retired(s, retire.unwrap_or_default());
+    match (head_suite.map(surviving), other_suite.map(surviving)) {
+        (Some(a), Some(b)) => crate::metrics::union_suites(&a, &b)
+            .map(Some)
+            .map_err(|e| structural(StructuralKind::SuiteIncompatible, e.to_string())),
+        (a, b) => Ok(a.or(b)),
+    }
 }
 
 fn structural(kind: StructuralKind, message: String) -> ObjConflict {
@@ -561,6 +519,7 @@ mod tests {
             author: "test".to_string(),
             contributors: None,
             eval_contract: EvalContract {
+                evidence: None,
                 suite: suite.unwrap_or(&zero).to_string(),
                 observed_metrics: BTreeMap::new(),
             },

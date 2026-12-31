@@ -21,7 +21,7 @@ pub struct CommitProvenance {
 
 /// Load a stored Run by hash and derive commit provenance from it.
 ///
-/// Validates that the object is a Run and that its trace resolves to a Trace.
+/// Validates the run, its trace, the source pipeline and each prompt.
 /// Returns deterministic evidence_refs (run hash, then trace hash),
 /// env_constraints mapped from Run.environment, and contributors from
 /// Run.agent + Run.contributors.
@@ -29,8 +29,50 @@ pub fn resolve_provenance_from_run(
     store: &dyn Store,
     run_hash: &Hash,
 ) -> Result<CommitProvenance, MorphError> {
-    let obj = store.get(run_hash)?;
-    let run = match obj {
+    let run = verified_run(store, run_hash)?;
+    let mut evidence_refs = vec![run_hash.to_string(), run.trace];
+    evidence_refs.dedup();
+
+    let mut env_constraints = BTreeMap::new();
+    env_constraints.insert("model".into(), run.environment.model.into());
+    env_constraints.insert("version".into(), run.environment.version.into());
+    env_constraints.insert(
+        "parameters".into(),
+        serde_json::to_value(run.environment.parameters).unwrap_or_default(),
+    );
+    env_constraints.insert(
+        "toolchain".into(),
+        serde_json::to_value(run.environment.toolchain).unwrap_or_default(),
+    );
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut contributors = Vec::new();
+    seen.insert(run.agent.id.clone());
+    contributors.push(CommitContributor {
+        id: run.agent.id,
+        role: Some("primary".into()),
+    });
+    for c in run.contributors.into_iter().flatten() {
+        if seen.insert(c.id.clone()) {
+            contributors.push(CommitContributor {
+                id: c.id,
+                role: c.role,
+            });
+        }
+    }
+    Ok(CommitProvenance {
+        evidence_refs,
+        env_constraints,
+        contributors,
+    })
+}
+
+/// A delivery is usable only while the trace and declared sources are intact.
+pub(crate) fn verified_run(
+    store: &dyn Store,
+    run_hash: &Hash,
+) -> Result<crate::objects::Run, MorphError> {
+    let run = match store.get_verified(run_hash)? {
         MorphObject::Run(r) => r,
         _ => {
             return Err(MorphError::Serialization(format!(
@@ -41,7 +83,7 @@ pub fn resolve_provenance_from_run(
     };
 
     let trace_hash = Hash::from_hex(&run.trace)?;
-    match store.get(&trace_hash)? {
+    match store.get_filtered(&trace_hash, |_| false)? {
         MorphObject::Trace(_) => {}
         _ => {
             return Err(MorphError::Serialization(format!(
@@ -51,52 +93,13 @@ pub fn resolve_provenance_from_run(
         }
     }
 
-    let mut evidence_refs = vec![run_hash.to_string(), trace_hash.to_string()];
-    evidence_refs.dedup();
-
-    let mut env_constraints = BTreeMap::new();
-    env_constraints.insert(
-        "model".into(),
-        serde_json::Value::String(run.environment.model.clone()),
-    );
-    env_constraints.insert(
-        "version".into(),
-        serde_json::Value::String(run.environment.version.clone()),
-    );
-    env_constraints.insert(
-        "parameters".into(),
-        serde_json::to_value(&run.environment.parameters).unwrap_or_default(),
-    );
-    env_constraints.insert(
-        "toolchain".into(),
-        serde_json::to_value(&run.environment.toolchain).unwrap_or_default(),
-    );
-
-    let mut seen = std::collections::BTreeSet::new();
-    let mut contributors = Vec::new();
-
-    seen.insert(run.agent.id.clone());
-    contributors.push(CommitContributor {
-        id: run.agent.id.clone(),
-        role: Some("primary".into()),
-    });
-
-    if let Some(run_contribs) = &run.contributors {
-        for c in run_contribs {
-            if seen.insert(c.id.clone()) {
-                contributors.push(CommitContributor {
-                    id: c.id.clone(),
-                    role: c.role.clone(),
-                });
-            }
-        }
+    // Legacy imported evidence used the all-zero ID for a trace-only run.
+    // Every other ID is a real dependency, even if the file is missing.
+    let pipeline = Hash::from_hex(&run.pipeline)?;
+    if pipeline.as_bytes() != &[0; 32] {
+        crate::prompt::validate_pipeline(store, pipeline)?;
     }
-
-    Ok(CommitProvenance {
-        evidence_refs,
-        env_constraints,
-        contributors,
-    })
+    Ok(run)
 }
 
 /// Extract the agent's claimed content for a `file_edit` trace event.
@@ -150,7 +153,12 @@ pub fn compute_human_edits(
         Ok(h) => h,
         Err(_) => return Ok(Vec::new()),
     };
-    let trace = match store.get(&trace_hash)? {
+    let trace = match store.get_filtered(&trace_hash, |event| {
+        matches!(
+            event.kind.as_str(),
+            "file_edit" | "edit_file" | "write_file" | "file_write"
+        )
+    })? {
         MorphObject::Trace(t) => t,
         _ => return Ok(Vec::new()),
     };
@@ -163,12 +171,6 @@ pub fn compute_human_edits(
     // content to compare the staged blob against.
     let mut agent_edits: BTreeMap<String, Option<String>> = BTreeMap::new();
     for ev in &trace.events {
-        if !matches!(
-            ev.kind.as_str(),
-            "file_edit" | "edit_file" | "write_file" | "file_write"
-        ) {
-            continue;
-        }
         let path = match ev.payload.get("path").and_then(|v| v.as_str()) {
             Some(p) => p.to_string(),
             None => continue,
@@ -220,7 +222,7 @@ pub fn compute_human_edits(
 /// Resolve a parent commit hash to its flattened tree, if it has
 /// one. Returns `None` for missing/invalid parents and for commits
 /// that pre-date the tree-bearing object schema.
-fn load_parent_tree(
+pub(crate) fn load_parent_tree(
     store: &dyn Store,
     parent_hash_str: Option<&str>,
 ) -> Result<Option<BTreeMap<String, String>>, MorphError> {
@@ -301,6 +303,58 @@ pub fn current_branch(store: &dyn Store) -> Result<Option<String>, MorphError> {
     Ok(None)
 }
 
+/// Keep source and evidence links identical in the CLI and MCP history,
+/// HEAD and status views. Resolve late certifications from one snapshot.
+pub fn summary(
+    store: &dyn Store,
+    snapshot: &crate::measurement::Certifications,
+    hash: &Hash,
+) -> Result<serde_json::Value, MorphError> {
+    let MorphObject::Commit(c) = store.get(hash)? else {
+        return Err(MorphError::Other(format!("{hash} is not a commit")));
+    };
+    let metrics = snapshot.effective_metrics(hash, &c)?;
+    Ok(serde_json::json!({
+        "hash": hash,
+        "short": hash.short(),
+        "message": c.message,
+        "author": c.author,
+        "timestamp": c.timestamp,
+        "git_origin_sha": c.git_origin_sha,
+        "morph_origin": c.morph_origin,
+        "pipeline": c.pipeline,
+        "evidence_refs": c.evidence_refs.as_deref().unwrap_or_default(),
+        "parents": c.parents,
+        "morph_version": c.morph_version,
+        "has_tree": c.tree.is_some(),
+        "metrics": metrics,
+    }))
+}
+
+pub fn head_summary(
+    store: &dyn Store,
+    hash: &Hash,
+    branch: Option<&str>,
+) -> Result<serde_json::Value, MorphError> {
+    let mut body = summary(
+        store,
+        &crate::measurement::Certifications::load(store)?,
+        hash,
+    )?;
+    body["branch"] = branch.into();
+    body["detached"] = branch.is_none().into();
+    Ok(body)
+}
+
+pub fn log_summary(store: &dyn Store, hashes: &[Hash]) -> Result<serde_json::Value, MorphError> {
+    let snapshot = crate::measurement::Certifications::load(store)?;
+    let commits = hashes
+        .iter()
+        .map(|h| summary(store, &snapshot, h))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(serde_json::json!({"count": commits.len(), "commits": commits}))
+}
+
 /// Create a commit and update the current branch (or create refs/heads/main if first commit).
 pub fn create_commit(
     store: &dyn Store,
@@ -324,6 +378,7 @@ pub fn create_commit(
         author: author.clone(),
         contributors: None,
         eval_contract: EvalContract {
+            evidence: None,
             suite: eval_suite_hash.to_string(),
             observed_metrics,
         },
@@ -386,7 +441,62 @@ pub fn create_tree_commit_with_provenance(
     morph_version: Option<&str>,
     provenance: Option<&CommitProvenance>,
 ) -> Result<Hash, MorphError> {
+    create_tree_commit_with_sessions(
+        store,
+        repo_root,
+        pipeline_hash,
+        eval_suite_hash,
+        observed_metrics,
+        message,
+        author,
+        morph_version,
+        provenance,
+        None,
+        Default::default(),
+    )
+}
+
+/// Commit with optional receipt selection. Passing an empty selection
+/// suppresses automatic association for this commit.
+#[allow(clippy::too_many_arguments)]
+pub fn create_tree_commit_with_sessions(
+    store: &dyn Store,
+    repo_root: &Path,
+    pipeline_hash: Option<&Hash>,
+    eval_suite_hash: Option<&Hash>,
+    observed_metrics: BTreeMap<String, f64>,
+    message: String,
+    author: Option<String>,
+    morph_version: Option<&str>,
+    provenance: Option<&CommitProvenance>,
+    selection: Option<&[Hash]>,
+    measurement: crate::measurement::Input<'_>,
+) -> Result<Hash, MorphError> {
+    // Legacy callers can pass a placeholder for the suite. Only an actual
+    // suite supplies declarations about direction and aggregation.
+    let declared =
+        eval_suite_hash.filter(|h| matches!(store.get(h), Ok(MorphObject::EvalSuite(_))));
+    let evidence = crate::measurement::for_commit(
+        store,
+        &observed_metrics,
+        measurement.spec,
+        declared,
+        measurement.run,
+    )?;
     let morph_dir = repo_root.join(".morph");
+    let mut pending = crate::capture::Pending::open(store, &morph_dir)?;
+    if selection.is_none() {
+        crate::capture::flush_open_sessions(
+            store,
+            &morph_dir,
+            &crate::reference::path_spellings(repo_root),
+            morph_version,
+        );
+    }
+    let mut claimed = pending.select(store, selection)?;
+    if let Some(run) = provenance.and_then(|p| p.evidence_refs.first()) {
+        pending.include_run(&mut claimed, Hash::from_hex(run)?)?;
+    }
     let index = crate::index::read_index(&morph_dir)?;
     let canonical_root = repo_root
         .canonicalize()
@@ -457,7 +567,7 @@ pub fn create_tree_commit_with_provenance(
         _ => None,
     };
 
-    let commit = MorphObject::Commit(Commit {
+    let mut commit = Commit {
         tree: Some(tree_hash.to_string()),
         pipeline: prog_hash,
         parents: parent_list,
@@ -466,6 +576,7 @@ pub fn create_tree_commit_with_provenance(
         author,
         contributors,
         eval_contract: EvalContract {
+            evidence,
             suite: suite_hash,
             observed_metrics,
         },
@@ -476,11 +587,52 @@ pub fn create_tree_commit_with_provenance(
         morph_origin: None,
         git_origin_sha: None,
         human_edits,
-    });
-    let hash = store.put(&commit)?;
-
-    let branch = current_branch(store)?.unwrap_or_else(|| DEFAULT_BRANCH.to_string());
-    store.ref_write(&format!("heads/{}", branch), &hash)?;
+    };
+    let hash = {
+        let mut runs = claimed.clone();
+        if let Some(run) = commit.evidence_refs.as_ref().and_then(|refs| refs.first()) {
+            let hash = Hash::from_hex(run)?;
+            if !runs.contains(&hash) {
+                runs.push(hash);
+            }
+        }
+        let sessions = crate::capture::session_evidence(store, &runs);
+        let inherited = if pipeline_hash.is_none() {
+            crate::named::inherited(store, &commit.parents)?
+        } else {
+            None
+        };
+        if let Some(hash) = inherited {
+            commit.pipeline = hash.to_string();
+        } else if pipeline_hash.is_none() && !sessions.prompts.is_empty() {
+            commit.pipeline = store
+                .put(&MorphObject::Pipeline(crate::extract::source_pipeline(
+                    sessions.prompts,
+                )))?
+                .to_string();
+        }
+        if !claimed.is_empty() && !sessions.evidence_refs.is_empty() {
+            let mut refs = sessions.evidence_refs;
+            for r in commit.evidence_refs.unwrap_or_default() {
+                if !refs.contains(&r) {
+                    refs.push(r);
+                }
+            }
+            commit.evidence_refs = Some(refs);
+            let contributors = commit.contributors.get_or_insert_with(Vec::new);
+            for c in sessions.contributors {
+                if !contributors.iter().any(|existing| existing.id == c.id) {
+                    contributors.push(c);
+                }
+            }
+        }
+        let hash = store.put(&MorphObject::Commit(commit))?;
+        let branch = current_branch(store)?.unwrap_or_else(|| DEFAULT_BRANCH.to_string());
+        pending.reserve(&format!("morph:{hash}"), &claimed)?;
+        store.ref_write(&format!("heads/{}", branch), &hash)?;
+        pending.published(store, hash)?;
+        hash
+    };
 
     crate::index::clear_index(&morph_dir)?;
 
@@ -652,141 +804,24 @@ pub fn create_merge_commit_with_retirement(
     morph_version: Option<&str>,
     retired_metrics: Option<&[String]>,
 ) -> Result<Hash, MorphError> {
-    let head_hash =
-        resolve_head(store)?.ok_or_else(|| MorphError::Serialization("no HEAD commit".into()))?;
-    let other_ref = if other_branch.starts_with("heads/") {
-        other_branch.to_string()
-    } else {
-        format!("heads/{}", other_branch)
-    };
-    let other_hash = store
-        .ref_read(&other_ref)?
-        .ok_or_else(|| MorphError::NotFound(other_branch.into()))?;
-
-    let head_commit = match store.get(&head_hash)? {
-        MorphObject::Commit(c) => c,
-        _ => return Err(MorphError::Serialization("HEAD is not a commit".into())),
-    };
-    let other_commit = match store.get(&other_hash)? {
-        MorphObject::Commit(c) => c,
-        _ => {
-            return Err(MorphError::Serialization(
-                "other ref is not a commit".into(),
-            ))
-        }
-    };
-
-    let suite_hash_str = match eval_suite_hash {
-        Some(h) => {
-            if !crate::check_dominance(
-                &merged_observed_metrics,
-                &head_commit.eval_contract.observed_metrics,
-            ) {
-                return Err(MorphError::Serialization(
-                    "merge rejected: merged metrics do not dominate current branch".into(),
-                ));
-            }
-            if !crate::check_dominance(
-                &merged_observed_metrics,
-                &other_commit.eval_contract.observed_metrics,
-            ) {
-                return Err(MorphError::Serialization(
-                    "merge rejected: merged metrics do not dominate other branch".into(),
-                ));
-            }
-            h.to_string()
-        }
-        None => {
-            let head_suite = load_eval_suite(store, &head_commit.eval_contract.suite)?;
-            let other_suite = load_eval_suite(store, &other_commit.eval_contract.suite)?;
-            let raw_union = crate::metrics::union_suites(&head_suite, &other_suite)?;
-
-            let union = match retired_metrics {
-                Some(retired) if !retired.is_empty() => {
-                    crate::metrics::retire_metrics(&raw_union, retired)?
-                }
-                _ => raw_union,
-            };
-
-            if !crate::metrics::check_dominance_with_suite(
-                &merged_observed_metrics,
-                &head_commit.eval_contract.observed_metrics,
-                &union,
-            ) {
-                return Err(MorphError::Serialization(
-                    "merge rejected: merged metrics do not dominate current branch".into(),
-                ));
-            }
-            if !crate::metrics::check_dominance_with_suite(
-                &merged_observed_metrics,
-                &other_commit.eval_contract.observed_metrics,
-                &union,
-            ) {
-                return Err(MorphError::Serialization(
-                    "merge rejected: merged metrics do not dominate other branch".into(),
-                ));
-            }
-
-            let union_obj = MorphObject::EvalSuite(union);
-            store.put(&union_obj)?.to_string()
-        }
-    };
-
-    let tree_hash = if let Some(root) = repo_root {
-        let morph_dir = root.join(".morph");
-        let index = crate::index::read_index(&morph_dir)?;
-        let cr = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let ig = crate::morphignore::load_ignore_rules(&cr);
-        let filtered: std::collections::BTreeMap<String, String> = index
-            .entries
-            .into_iter()
-            .filter(|(rel, _)| !crate::morphignore::is_rel_path_ignored(ig.as_ref(), rel, false))
-            .collect();
-        let h = crate::tree::build_tree(store, &filtered)?;
-        crate::index::clear_index(&morph_dir)?;
-        Some(h.to_string())
-    } else {
-        None
-    };
-
-    let merged_contributors = merge_contributors(&head_commit, &other_commit);
-
-    let parents = vec![head_hash.to_string(), other_hash.to_string()];
-    let timestamp = now_rfc3339_utc();
-    let author = author.unwrap_or_else(|| "morph".to_string());
-    let commit = MorphObject::Commit(Commit {
-        tree: tree_hash,
-        pipeline: merged_pipeline_hash.to_string(),
-        parents,
+    let mut plan =
+        crate::merge::prepare_merge(store, other_branch, eval_suite_hash, retired_metrics)?;
+    if let Some(root) = repo_root {
+        plan = plan.with_directions(&crate::policy::read_policy(&root.join(".morph"))?.directions);
+    }
+    crate::merge::execute_merge(
+        store,
+        &plan,
+        merged_pipeline_hash,
+        merged_observed_metrics,
         message,
-        timestamp,
         author,
-        contributors: merged_contributors,
-        eval_contract: EvalContract {
-            suite: suite_hash_str,
-            observed_metrics: merged_observed_metrics,
-        },
-        env_constraints: None,
-        evidence_refs: None,
-        morph_version: morph_version.map(String::from),
-        morph_instance: repo_root.and_then(|r| {
-            crate::agent::read_instance_id(&r.join(".morph"))
-                .ok()
-                .flatten()
-        }),
-        morph_origin: None,
-        git_origin_sha: None,
-        human_edits: None,
-    });
-    let hash = store.put(&commit)?;
-
-    let branch = current_branch(store)?.unwrap_or_else(|| DEFAULT_BRANCH.to_string());
-    store.ref_write(&format!("heads/{}", branch), &hash)?;
-
-    Ok(hash)
+        repo_root,
+        morph_version,
+    )
 }
 
-/// Collect unique contributors from both parent commits' authors and contributor lists.
+/// Keep the contributors and authors of both parents.
 pub fn merge_contributors(head: &Commit, other: &Commit) -> Option<Vec<CommitContributor>> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
@@ -875,22 +910,16 @@ pub fn rollup(
 
 fn resolve_ref(store: &dyn Store, ref_str: &str) -> Result<Option<Hash>, MorphError> {
     if ref_str == "HEAD" {
-        resolve_head(store)
-    } else if ref_str.len() == 64 && ref_str.chars().all(|c| c.is_ascii_hexdigit()) {
-        let h = Hash::from_hex(ref_str)?;
-        if store.has(&h)? {
-            Ok(Some(h))
-        } else {
-            Ok(None)
-        }
-    } else {
-        let p = if ref_str.starts_with("heads/") {
-            ref_str.to_string()
-        } else {
-            format!("heads/{}", ref_str)
-        };
-        store.ref_read(&p)
+        return resolve_head(store);
     }
+    // The empty history of an unknown named branch is supported. Invalid
+    // parent selectors, ambiguous IDs and missing Git mirrors are errors.
+    let is_id = ref_str.len() >= 4 && ref_str.bytes().all(|c| c.is_ascii_hexdigit());
+    if !is_id && !ref_str.starts_with("git:") && !ref_str.contains(['~', '^']) {
+        return crate::revision::named(store, ref_str);
+    }
+    let h = crate::resolve_revision(store, ref_str)?;
+    Ok(store.has(&h)?.then_some(h))
 }
 
 /// List commit hashes from a starting ref (e.g. HEAD or heads/main), following parents.

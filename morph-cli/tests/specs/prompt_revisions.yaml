@@ -1,0 +1,82 @@
+# Auditors can start from a Git log. Agent tools use the same revision parser.
+- name: prompt_revisions_git_ids_and_parent_selectors
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        def m(*args,**kw):
+            return subprocess.check_output(['morph',*args],**kw)
+        def commit(subject):
+            h=m('prompt','write','-',input=json.dumps([dict(name='intro',text=subject)]).encode()).decode().strip()
+            m('commit','-m',subject,'--pipeline',h)
+            return json.loads(m('show','HEAD'))['git_origin_sha']
+        base=commit('base')
+        m('branch','feature/prompt')
+        m('checkout','feature/prompt')
+        feature=commit('feature')
+        m('checkout','main')
+        ours=commit('base')
+        m('merge','feature/prompt')
+        for revision,value in [('HEAD^2',feature), ('HEAD^1',ours),('HEAD^2~',base),
+                               ('HEAD~2',base),('git:'+feature[:12],feature),(base,base),('feature/prompt^0',feature)]:
+            assert json.loads(m('show',revision))['git_origin_sha']==value
+            expected='feature' if value==feature else 'base'
+            assert json.loads(m('prompt','show',revision,'--json'))[0]['text']==expected
+            row=json.loads(m('log',revision,'--json'))['commits'][0]
+            assert row['git_origin_sha']==value and 'pipeline' in row
+        assert not json.loads(m('prompt','diff','HEAD^2','HEAD','--json'))['changed']
+        for bad in ['HEAD^3','HEAD^-1','HEAD~1^wat','HEAD~99','git:xyz','git:','~2','HEAD~18446744073709551616']:
+            assert subprocess.run(['morph','show',bad],capture_output=True).returncode!=0, bad
+        PY
+
+- name: prompt_revisions_ambiguous_git_ids_refuse_to_guess
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,os,subprocess
+        env=dict(os.environ, GIT_AUTHOR_DATE='2026-08-02T00:00:00+00:00',GIT_COMMITTER_DATE='2026-08-02T00:00:00+00:00')
+        def m(*a,**kw):
+            return subprocess.check_output(['morph',*a],env=env,**kw)
+        def commit(text):
+            m('session','record','--prompt',text,'--response','ok')
+            m('commit','-m','same')
+            return json.loads(m('show','HEAD'))['git_origin_sha']
+        commit('base')
+        m('branch','feature')
+        m('checkout','feature')
+        h=commit('theirs')
+        m('checkout','main')
+        assert h==commit('ours')
+        for rev in [h,'git:'+h,'git:'+h[:8]]:
+            r=subprocess.run(['morph','prompt','show',rev],capture_output=True)
+            assert r.returncode and b'ambiguous' in r.stderr
+        assert m('prompt','show','feature')==b'theirs' and m('prompt','show','main')==b'ours'
+        PY
+
+- name: prompt_revisions_recorded_comparison_preserves_conversation_under_named_source
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def m(*args,**kw):
+            return subprocess.check_output(['morph',*args],**kw)
+        pipeline=m('prompt','write','-',input=b'[{"name":"rules","text":"stable"}]').decode().strip()
+        for turn in ('first','second'):
+            receipt=json.loads(m('session','record','--prompt',turn,'--response','ok','--json'))
+            m('commit','-m',turn,'--pipeline',pipeline,'--session',receipt['run'])
+        assert not json.loads(m('prompt','diff','--json'))['changed']
+        d=json.loads(m('prompt','diff','--recorded','--json'))
+        assert d['from'][0]['text']=='first' and d['to'][0]['text']=='second'
+        assert d['changes'][0]['kind']=='modified'
+        assert d['to'][0]['trace']==receipt['trace']
+        assert json.loads(m('prompt','show',receipt['trace'],'--json'))[0]['text']=='second'
+        h=receipt['trace']
+        path=pathlib.Path('.morph/objects')/h[:2]/(h[2:]+'.json')
+        old=path.read_bytes()
+        assert b'second' in old
+        path.write_bytes(old.replace(b'second',b'tamper'))
+        # Never trust a corrupt recording, even if the prompt projection is tiny.
+        for target in [receipt['run'],h,'HEAD']:
+            bad=subprocess.run(['morph','prompt','show',target,'--recorded','--json'],capture_output=True)
+            assert bad.returncode and not bad.stdout and b'hash mismatch' in bad.stderr
+        PY

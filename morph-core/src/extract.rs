@@ -4,12 +4,76 @@
 //! deterministic graph structure, attribution, and provenance.
 
 use crate::objects::{
-    ActorRef, AttributionEntry, Blob, MorphObject, Pipeline, PipelineEdge, PipelineGraph,
-    PipelineNode, Provenance,
+    ActorRef, AttributionEntry, MorphObject, Pipeline, PipelineEdge, PipelineGraph, PipelineNode,
+    Provenance, TraceEvent,
 };
 use crate::store::{MorphError, Store};
 use crate::Hash;
 use std::collections::BTreeMap;
+
+/// The source of a session is the ordered sequence of user instructions.
+/// Keep repeated uses of a prompt, but share its blob across runs. Only
+/// the trace records how a particular execution responded.
+fn prompt_pipeline(store: &dyn Store, events: &[TraceEvent]) -> Result<Pipeline, MorphError> {
+    let mut prompts = Vec::new();
+    for event in events
+        .iter()
+        .filter(|e| matches!(e.kind.as_str(), "prompt" | "user"))
+    {
+        if let Some(text) = event.payload.get("text").and_then(|v| v.as_str()) {
+            prompts.push(store.put(&crate::working::prompt_blob(text))?.to_string());
+        }
+    }
+    Ok(source_pipeline(prompts))
+}
+
+/// The same prompt sequence gives the same pipeline, whether it came from
+/// one conversation or several sessions attached to a Git commit.
+pub fn source_pipeline(prompts: Vec<String>) -> Pipeline {
+    let mut nodes: Vec<PipelineNode> = Vec::with_capacity(prompts.len());
+    let mut edges = Vec::new();
+    for hash in &prompts {
+        let id = if let Some(previous) = nodes.last() {
+            let id = format!("generate_{}", nodes.len() + 1);
+            edges.push(PipelineEdge {
+                from: previous.id.clone(),
+                to: id.clone(),
+                kind: "control".into(),
+            });
+            id
+        } else {
+            "generate".into()
+        };
+        nodes.push(PipelineNode {
+            id,
+            kind: "prompt_call".into(),
+            ref_: Some(hash.clone()),
+            params: BTreeMap::new(),
+            env: None,
+        });
+    }
+    Pipeline {
+        graph: PipelineGraph { nodes, edges },
+        prompts,
+        eval_suite: None,
+        attribution: None,
+        provenance: None,
+    }
+}
+
+/// Store the source pipeline for a recording, or identity for a segment without user input.
+pub fn store_session_pipeline(
+    store: &dyn Store,
+    events: &[TraceEvent],
+) -> Result<Hash, MorphError> {
+    let pipeline = prompt_pipeline(store, events)?;
+    if pipeline.prompts.is_empty() {
+        // A segment can start mid-turn, after the prompt was committed.
+        store.put(&crate::identity_pipeline())
+    } else {
+        store.put(&MorphObject::Pipeline(pipeline))
+    }
+}
 
 /// Extract a Pipeline from a stored Run.
 ///
@@ -42,32 +106,21 @@ pub fn extract_pipeline_from_run(store: &dyn Store, run_hash: &Hash) -> Result<H
         }
     };
 
-    let prompt_event = trace
-        .events
-        .iter()
-        .find(|e| e.kind == "prompt" || e.kind == "user")
-        .ok_or_else(|| {
-            MorphError::Serialization("unsupported trace shape: no prompt/user event found".into())
-        })?;
-
+    let mut pipeline = prompt_pipeline(store, &trace.events)?;
+    let last = pipeline.graph.nodes.last().ok_or_else(|| {
+        MorphError::Serialization("unsupported trace shape: no prompt/user event found".into())
+    })?;
     let response_event = trace
         .events
         .iter()
         .rev()
-        .find(|e| e.kind == "response" || e.kind == "assistant")
-        .unwrap_or(prompt_event);
-
-    let prompt_text = prompt_event
-        .payload
-        .get("text")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-
-    let prompt_blob = MorphObject::Blob(Blob {
-        kind: "prompt".to_string(),
-        content: serde_json::json!({ "text": prompt_text }),
-    });
-    let prompt_blob_hash = store.put(&prompt_blob)?;
+        .find(|e| {
+            matches!(
+                e.kind.as_str(),
+                "response" | "assistant" | "prompt" | "user"
+            )
+        })
+        .expect("a prompt pipeline has at least one prompt");
 
     let mut node_env = BTreeMap::new();
     node_env.insert(
@@ -91,14 +144,6 @@ pub fn extract_pipeline_from_run(store: &dyn Store, run_hash: &Hash) -> Result<H
         );
     }
 
-    let generate_node = PipelineNode {
-        id: "generate".to_string(),
-        kind: "prompt_call".to_string(),
-        ref_: Some(prompt_blob_hash.to_string()),
-        params: BTreeMap::new(),
-        env: Some(node_env),
-    };
-
     let review_node = PipelineNode {
         id: "review".to_string(),
         kind: "review".to_string(),
@@ -108,7 +153,7 @@ pub fn extract_pipeline_from_run(store: &dyn Store, run_hash: &Hash) -> Result<H
     };
 
     let edge = PipelineEdge {
-        from: "generate".to_string(),
+        from: last.id.clone(),
         to: "review".to_string(),
         kind: "data".to_string(),
     };
@@ -121,15 +166,18 @@ pub fn extract_pipeline_from_run(store: &dyn Store, run_hash: &Hash) -> Result<H
 
     let mut attribution = BTreeMap::new();
 
-    attribution.insert(
-        "generate".to_string(),
-        AttributionEntry {
-            agent_id: run.agent.id.clone(),
-            agent_version: Some(run.agent.version.clone()),
-            instance_id: run.agent.instance_id.clone(),
-            actors: Some(vec![primary_actor.clone()]),
-        },
-    );
+    for node in &mut pipeline.graph.nodes {
+        node.env = Some(node_env.clone());
+        attribution.insert(
+            node.id.clone(),
+            AttributionEntry {
+                agent_id: run.agent.id.clone(),
+                agent_version: Some(run.agent.version.clone()),
+                instance_id: run.agent.instance_id.clone(),
+                actors: Some(vec![primary_actor.clone()]),
+            },
+        );
+    }
 
     let review_actors: Vec<ActorRef> = if let Some(ref contribs) = run.contributors {
         let reviewers: Vec<&_> = contribs
@@ -174,19 +222,11 @@ pub fn extract_pipeline_from_run(store: &dyn Store, run_hash: &Hash) -> Result<H
         method: "extracted".to_string(),
     };
 
-    let pipeline = MorphObject::Pipeline(Pipeline {
-        graph: PipelineGraph {
-            nodes: vec![generate_node, review_node],
-            edges: vec![edge],
-        },
-        prompts: vec![prompt_blob_hash.to_string()],
-        eval_suite: None,
-        attribution: Some(attribution),
-        provenance: Some(provenance),
-    });
-
-    let pipeline_hash = store.put(&pipeline)?;
-    Ok(pipeline_hash)
+    pipeline.graph.nodes.push(review_node);
+    pipeline.graph.edges.push(edge);
+    pipeline.attribution = Some(attribution);
+    pipeline.provenance = Some(provenance);
+    store.put(&MorphObject::Pipeline(pipeline))
 }
 
 #[cfg(test)]

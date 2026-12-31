@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "morph-cli"
-version = "0.50.4"
+version = "0.52.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1106,13 +1106,14 @@ dependencies = [
 
 [[package]]
 name = "morph-core"
-version = "0.50.4"
+version = "0.52.0"
 dependencies = [
  "base64",
  "chrono",
  "hex",
  "ignore",
  "proptest",
+ "schemars",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1126,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "morph-e2e"
-version = "0.50.4"
+version = "0.52.0"
 dependencies = [
  "assert_cmd",
  "cucumber",
@@ -1138,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "morph-mcp"
-version = "0.50.4"
+version = "0.52.0"
 dependencies = [
  "morph-core",
  "rmcp",
@@ -1151,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "morph-serve"
-version = "0.50.4"
+version = "0.52.0"
 dependencies = [
  "axum",
  "http-body-util",

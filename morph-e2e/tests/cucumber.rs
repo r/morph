@@ -14,6 +14,8 @@ use tempfile::TempDir;
 pub struct MorphWorld {
     /// Temp directory for the current scenario (morph repo root).
     pub temp_dir: Option<TempDir>,
+    /// A remote is an independent checkout, outside the project's Git index.
+    pub remotes: HashMap<String, TempDir>,
     /// Canonicalized path (resolves symlinks like /var/folders → /private/var/folders on macOS).
     pub canon_path: Option<std::path::PathBuf>,
     /// Last command stdout.
@@ -26,8 +28,8 @@ pub struct MorphWorld {
     pub captures: HashMap<String, String>,
     /// After a concurrent step: exit codes from each agent.
     pub concurrent_exit_codes: Vec<i32>,
-    /// PID of a background morph serve process.
-    pub serve_pid: Option<u32>,
+    /// Only stop the server started by this scenario.
+    pub server: Option<std::process::Child>,
     /// Port the server is listening on.
     pub serve_port: Option<u16>,
     /// Last HTTP response body (JSON).
@@ -36,7 +38,20 @@ pub struct MorphWorld {
     pub last_http_status: Option<u16>,
 }
 
+impl Drop for MorphWorld {
+    fn drop(&mut self) {
+        stop_server(self);
+    }
+}
+
 impl MorphWorld {
+    fn directory(&self, name: &str) -> std::path::PathBuf {
+        self.remotes.get(name).map_or_else(
+            || self.repo_root().join(name),
+            |dir| dir.path().to_path_buf(),
+        )
+    }
+
     /// Return the canonicalized repo root path (or fall back to temp_dir path).
     fn repo_root(&self) -> &std::path::Path {
         self.canon_path
@@ -51,8 +66,13 @@ fn split_cli_args(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quote = false;
-    for c in cmd.chars() {
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
         match (c, in_quote) {
+            ('\\', _) if chars.peek() == Some(&'"') => {
+                chars.next();
+                cur.push('"');
+            }
             ('"', _) => in_quote = !in_quote,
             (c, true) => cur.push(c),
             (c, false) if c.is_ascii_whitespace() => {
@@ -120,9 +140,8 @@ fn given_morph_repo(w: &mut MorphWorld) {
 
 #[given(regex = r#"a second morph repo at "([^"]+)""#)]
 fn given_second_repo(w: &mut MorphWorld, subdir: String) {
-    let root = w.temp_dir.as_ref().expect("given a morph repo first");
-    let remote_path = root.path().join(&subdir);
-    std::fs::create_dir_all(&remote_path).expect("create subdir");
+    let remote = tempfile::tempdir().expect("remote temp dir");
+    let remote_path = remote.path().canonicalize().expect("remote path");
     morph_cmd()
         .arg("init")
         .arg("--git-init")
@@ -130,6 +149,7 @@ fn given_second_repo(w: &mut MorphWorld, subdir: String) {
         .arg(&remote_path)
         .assert()
         .success();
+    w.remotes.insert(subdir.clone(), remote);
     w.captures
         .insert(subdir, remote_path.to_string_lossy().to_string());
 }
@@ -146,8 +166,7 @@ fn given_file(w: &mut MorphWorld, path: String, content: String) {
 
 #[given(regex = r#"a file "([^"]+)" in directory "([^"]+)" with content "([^"]*)""#)]
 fn given_file_in_dir(w: &mut MorphWorld, path: String, subdir: String, content: String) {
-    let root = w.temp_dir.as_ref().expect("given a morph repo first");
-    let full = root.path().join(&subdir).join(&path);
+    let full = w.directory(&subdir).join(&path);
     if let Some(parent) = full.parent() {
         std::fs::create_dir_all(parent).expect("create parent");
     }
@@ -176,7 +195,7 @@ fn given_suite_with_old_metric(w: &mut MorphWorld) {
     std::fs::write(evals_dir.join("e.json"), eval).expect("write e.json");
 }
 
-#[when(regex = r#"^I run "([^"]+)"$"#)]
+#[when(regex = r#"^I run "((?:[^"\\]|\\.)+)"$"#)]
 fn when_run(w: &mut MorphWorld, cmd: String) {
     let root = w.repo_root().to_path_buf();
     let cmd = substitute_placeholders(&cmd, &w.captures);
@@ -198,8 +217,7 @@ fn when_run(w: &mut MorphWorld, cmd: String) {
 
 #[when(regex = r#"^I run "([^"]+)" in directory "([^"]+)"$"#)]
 fn when_run_in_dir(w: &mut MorphWorld, cmd: String, subdir: String) {
-    let root = w.temp_dir.as_ref().expect("given a morph repo first");
-    let dir = root.path().join(&subdir);
+    let dir = w.directory(&subdir);
     let cmd = substitute_placeholders(&cmd, &w.captures);
     let parts = split_cli_args(&cmd);
     let (bin, args) = parts.split_first().expect("non-empty command");
@@ -766,53 +784,40 @@ fn then_file_contains(w: &mut MorphWorld, path: String, needle: String) {
 
 // --- Hosted service steps (Phase 7) ---
 
-#[when(regex = r#"I start the morph server on port "(\d+)""#)]
-fn when_start_server(w: &mut MorphWorld, port: u16) {
-    let root = w.temp_dir.as_ref().expect("given a morph repo first");
-    // Kill any leftover process on this port from a previous test run
-    let _ = std::process::Command::new("sh")
-        .args([
-            "-c",
-            &format!("lsof -ti tcp:{} | xargs kill -9 2>/dev/null", port),
-        ])
-        .output();
-    std::thread::sleep(std::time::Duration::from_millis(200));
+#[when(expr = "I start the morph server on a free loopback port")]
+fn when_start_server(w: &mut MorphWorld) {
+    use std::io::{BufRead, BufReader};
 
-    // Background server: we track it by PID and stop it later via `kill`,
-    // so we deliberately drop the Child handle here.
-    #[allow(clippy::zombie_processes)]
-    let child = std::process::Command::new(morph_e2e::morph_bin())
-        .args([
-            "serve",
-            "--port",
-            &port.to_string(),
-            "--interface",
-            "127.0.0.1",
-        ])
+    let root = w.temp_dir.as_ref().expect("given a morph repo first");
+    // The listener itself owns port selection. The readiness message is
+    // emitted only after bind, so concurrent runs cannot race for a port.
+    let mut child = std::process::Command::new(morph_e2e::morph_bin())
+        .args(["serve", "--port", "0", "--interface", "127.0.0.1"])
         .current_dir(root.path())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(Stdio::piped())
         .spawn()
         .expect("start morph serve");
-    w.serve_pid = Some(child.id());
-    w.serve_port = Some(port);
-    let url = format!("http://127.0.0.1:{}/api/repos", port);
-    for _ in 0..60 {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        let probe = std::process::Command::new("curl")
-            .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", &url])
-            .output();
-        if let Ok(out) = probe {
-            let code = String::from_utf8_lossy(&out.stdout);
-            if code.trim() == "200" {
-                return;
+    let output = child.stdout.take().unwrap();
+    w.server = Some(child);
+
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if let Some((_, addr)) = line.split_once("morph serve at http://127.0.0.1:") {
+                let port = addr
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u16>().ok());
+                let _ = send.send(port);
             }
         }
-    }
-    panic!(
-        "morph serve did not become ready on port {} within 9 seconds",
-        port
-    );
+    });
+    let port = receive
+        .recv_timeout(std::time::Duration::from_secs(9))
+        .expect("morph serve did not report its listening address")
+        .filter(|port| *port != 0)
+        .expect("expected a bound loopback port");
+    w.serve_port = Some(port);
 }
 
 #[when(regex = r#"I query the server at "([^"]+)""#)]
@@ -821,7 +826,17 @@ fn when_query_server(w: &mut MorphWorld, path: String) {
     let path = substitute_placeholders(&path, &w.captures);
     let url = format!("http://127.0.0.1:{}{}", port, path);
     let output = std::process::Command::new("curl")
-        .args(["-s", "-w", "\n%{http_code}", &url])
+        .args([
+            "-q",
+            "--noproxy",
+            "127.0.0.1",
+            "--max-time",
+            "9",
+            "-s",
+            "-w",
+            "\n%{http_code}",
+            &url,
+        ])
         .output()
         .expect("curl must be available");
     let raw = String::from_utf8_lossy(&output.stdout);
@@ -884,11 +899,10 @@ fn then_json_response_code(w: &mut MorphWorld, code: u16) {
 #[when(expr = "I stop the morph server")]
 #[then(expr = "I stop the morph server")]
 fn stop_server(w: &mut MorphWorld) {
-    if let Some(pid) = w.serve_pid.take() {
-        let _ = std::process::Command::new("kill")
-            .arg(pid.to_string())
-            .output();
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    w.serve_port = None;
+    if let Some(mut server) = w.server.take() {
+        let _ = server.kill();
+        let _ = server.wait();
     }
 }
 
@@ -905,5 +919,8 @@ fn json_path<'a>(val: &'a serde_json::Value, path: &str) -> Option<&'a serde_jso
 async fn main() {
     // Features live in morph-e2e/features; cwd is workspace root when running cargo test.
     let features_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("features");
-    MorphWorld::run(features_path.to_string_lossy().as_ref()).await;
+    MorphWorld::cucumber()
+        .fail_on_skipped()
+        .run_and_exit(features_path)
+        .await;
 }

@@ -1,0 +1,112 @@
+# Harnesses must be able to tell when stock Git can carry their receipts.
+- name: git_hook_coverage_respects_a_project_managed_directory
+  init: false
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def run(*a):
+            return subprocess.check_output(a)
+        def coverage():
+            return json.loads(run('morph','status','--json'))['reference']['hooks']
+        run('git','init','-qb','main')
+        hooks=pathlib.Path('managed hooks')
+        hooks.mkdir()
+        existing=hooks/'post-commit'
+        existing.write_text('#!/bin/sh\necho ran >>.git/calls\n')
+        existing.chmod(0o755)
+        run('git','config','core.hooksPath',str(hooks))
+        assert b'core.hooksPath' in run('morph','init','--no-agent-capture')
+        assert b'core.hooksPath' in run('morph','status')
+        assert coverage()['custom_path'] and 'post-commit' in coverage()['managed']
+        assert not coverage()['installed'] and not pathlib.Path('.git/hooks/post-commit').exists()
+        assert sorted(hooks.iterdir())==[existing]
+        cfg=pathlib.Path('.morph/config.json')
+        before=cfg.read_bytes()
+        blocked=subprocess.run(['morph','install-hooks','--solo'],capture_output=True)
+        assert blocked.returncode and b'core.hooksPath' in blocked.stderr
+        assert cfg.read_bytes()==before
+        r=json.loads(run('morph','session','record','--prompt','task','--response','ok','--json'))
+        run('morph','commit','--staged','--no-auto-run','--session',r['run'],'-m','checkpoint')
+        assert run('morph','prompt','show','HEAD')==b'task'
+        assert pathlib.Path('.git/calls').read_text()=='ran\n'
+        run('git','config','--unset','core.hooksPath')
+        assert 'post-commit' in coverage()['missing']
+        assert b'morph install-hooks' in run('morph','status')
+        run('morph','install-hooks')
+        assert set(coverage()['installed'])=={'post-commit','post-checkout','post-merge','post-rewrite'}
+        assert not coverage()['missing']
+        PY
+
+- name: git_hook_coverage_keeps_existing_scripts_and_never_follows_hook_links
+  init: false
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        def run(*a):
+            return subprocess.check_output(a)
+        run('git','init','-qb','main')
+        hooks=pathlib.Path('.git/hooks')
+        hooks.mkdir(exist_ok=True)
+        text='#!/bin/sh\n# custom scripts can mention morph hook or morph reference-sync\necho mine >>.git/calls\n'
+        for name in ['post-commit','pre-commit','pre-merge-commit']:
+            (hooks/name).write_text(text)
+            (hooks/name).chmod(0o755)
+        (hooks/'post-merge').symlink_to('post-commit')
+        (hooks/'post-checkout').symlink_to('absent')
+        old=run('morph','init','--no-agent-capture')
+        assert b'kept your existing post-commit' in old and b'morph commit' in old,old
+        run('morph','install-hooks','--stowaway')
+        for name in ['post-commit','pre-commit','pre-merge-commit']:
+            assert (hooks/name).read_text()==text
+        assert not (hooks/'absent').exists()
+        status=json.loads(run('morph','status','--json'))['reference']['hooks']
+        assert set(status['managed'])=={'post-commit','post-checkout','post-merge'},status
+        assert status['installed']==['post-rewrite']
+        run('git','commit','--allow-empty','-qm','ordinary')
+        assert pathlib.Path('.git/calls').read_text().splitlines()==['mine','mine']
+        PY
+
+- name: git_hook_coverage_recognizes_known_upgrades_and_repairs_execute_bit
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,os,pathlib,subprocess
+        def m(*a):
+            return subprocess.check_output(['morph',*a])
+        def status():
+            return json.loads(m('status','--json'))['reference']['hooks']
+        hooks=pathlib.Path('.git/hooks')
+        p=hooks/'post-commit'
+        q=hooks/'post-checkout'
+        original=p.read_text()
+        p.write_text(original.replace('[ -f .morph/config.json ] || exit 0\n',''))
+        q.chmod(0o644)
+        assert set(status()['outdated'])=={'post-commit','post-checkout'}
+        m('install-hooks')
+        assert not status()['outdated'] and os.access(q,os.X_OK)
+        assert p.read_text()==original
+        p.write_text(original+'echo mine\n')
+        m('install-hooks')
+        assert status()['managed']==['post-commit'] and p.read_text().endswith('echo mine\n')
+        PY
+
+- name: git_hook_coverage_refuses_a_conflicting_solo_gate_before_init
+  init: false
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import pathlib,subprocess
+        subprocess.check_call(['git','init','-qb','main'])
+        hooks=pathlib.Path('.git/hooks')
+        hooks.mkdir(exist_ok=True)
+        p=hooks/'pre-merge-commit'
+        p.write_text('#!/bin/sh\nexit 0\n')
+        result=subprocess.run(['morph','init','--solo'],capture_output=True)
+        assert result.returncode and b'pre-merge-commit' in result.stderr
+        assert not pathlib.Path('.morph').exists() and not (hooks/'post-commit').exists()
+        p.write_text('#!/bin/sh\nexit 0\n')
+        subprocess.check_call(['morph','init','--no-agent-capture'])
+        assert p.exists()
+        PY

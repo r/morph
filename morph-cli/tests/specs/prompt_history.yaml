@@ -1,0 +1,325 @@
+# One source identity per exact prompt, independently of the execution.
+- name: prompt_history_preserves_order_repetition_and_source_across_git_and_sync
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, pathlib, subprocess
+        def morph(*args, cwd='.'):
+            return subprocess.check_output(['morph', *args], cwd=cwd).decode()
+        def show(h):
+            return json.loads(morph('show', h))
+        def record(reply):
+            messages = [{"role":"user", "content":p} for p in prompts]
+            messages.append({"role":"assistant", "content":reply})
+            return morph('session', 'record', '--messages', json.dumps(messages)).strip()
+        prompts = ['  build it\n', 'fix μ\n\n', '  build it\n']
+        expected = []
+        for p in prompts:
+            pathlib.Path('.git/source').write_text(p)
+            expected.append(morph('prompt', 'create', '.git/source').strip())
+        run = record('first output')
+        pipeline = show(run)['pipeline']
+        assert show(pipeline)['prompts'] == expected
+        assert morph('pipeline','from-trace',show(run)['trace']).strip() == pipeline
+        assert show(record('different output'))['pipeline'] == pipeline
+        extracted = show(morph('pipeline', 'extract', '--from-run', run).strip())
+        assert extracted['prompts'] == expected
+        assert [n['ref'] for n in extracted['graph']['nodes'] if n['kind']=='prompt_call'] == expected
+        morph('prompt','materialize',expected[1],'-o','.git/recovered')
+        assert pathlib.Path('.git/recovered').read_text() == prompts[1]
+        subprocess.check_call(['git','commit','--allow-empty','-qm','feature'])
+        history = json.loads(morph('prompt','show','HEAD','--json'))
+        assert [item['text'] for item in history] == prompts * 2
+        assert [item['hash'] for item in history] == expected * 2
+        assert morph('prompt','show',run) == prompts[-1]
+        morph('init','--bare','server')
+        morph('remote','add','team',str(pathlib.Path('server').resolve()))
+        branch = subprocess.check_output(['git','branch','--show-current']).decode().strip()
+        morph('push','team',branch)
+        morph('init','--git-init','peer')
+        morph('remote','add','team',str(pathlib.Path('server').resolve()),cwd='peer')
+        morph('fetch','team',cwd='peer')
+        assert json.loads(morph('prompt','show',show('HEAD')['evidence_refs'][0],'--json',cwd='peer')) == history[:3]
+        assert json.loads(morph('show',expected[1],cwd='peer'))['content']['body'] == prompts[1]
+        morph('forget',expected[1],'--yes','--force')
+        morph('push','team',branch)
+        morph('fetch','team',cwd='peer')
+        assert pathlib.Path('peer/.morph/forgotten',expected[1]+'.txt').is_file()
+        assert not pathlib.Path('peer/.morph/prompts',expected[1]+'.json').exists()
+        PY
+
+- name: prompt_history_stdin_and_json_trace_roundtrip
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, subprocess
+        text = '  α\n' * 50000 + 'last character →'
+        messages = [{'role':role, 'content':text} for role in ['user','tool_call','tool_result','assistant']]
+        run = subprocess.check_output(['morph','session','record','--messages','-'],input=json.dumps(messages).encode()).strip()
+        result = json.loads(subprocess.check_output(['morph','session','show',run,'--with-trace','--json']))
+        assert result['trace_data'] == {k:v for k,v in json.loads(subprocess.check_output(['morph','show',result['trace']])).items() if k!='type'}
+        assert [e['payload']['text'] for e in result['trace_data']['events']] == [text]*4
+        PY
+
+- name: prompt_history_claude_preserves_complete_inputs_and_results
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, pathlib, subprocess
+        text = "é"*20000 + "\nEND"
+        tool = {"type":"tool_use","name":"Write","id":"id1","input":{"file_path":"test","content":text}}
+        output = [{"type":"text","text":text},{"type":"text","text":"tail"}]
+        result = {"type":"tool_result","tool_use_id":"id1","is_error":True,"content":output}
+        path = pathlib.Path('.git/test.jsonl').resolve()
+        with path.open('w') as f:
+            for role, content in [('user',text),('assistant',[tool]),('user',[result]),('assistant',text)]:
+                print(json.dumps({'type':role,'message':{'content':content}}),file=f)
+        payload = json.dumps({'session_id':'s','transcript_path':str(path),'hook_event_name':'Stop'})
+        run = subprocess.check_output(['morph','capture','claude-code','--strict'],input=payload.encode()).strip()
+        def show(h):
+            return json.loads(subprocess.check_output(['morph','show',h]))
+        u, c, r, a = [e['payload'] for e in show(show(run)['trace'])['events']]
+        assert json.loads(c['input']) == tool['input']
+        assert u['text'] == a['text'] == c['new_content'] == text
+        assert c['call_id'] == r['call_id'] == 'id1'
+        assert r['content'] == output and r['error'] == r['text'] == text + '\ntail'
+        assert show(show(show(run)['pipeline'])['prompts'][0])['content']['body'] == text
+        PY
+
+- name: prompt_history_cursor_response_and_stop_preserve_large_tools_and_partial_turns
+  steps:
+    - morph: [setup, cursor]
+    - shell: |
+        python3 - <<'PY'
+        import json, pathlib, subprocess
+        repo = pathlib.Path.cwd()
+        def hook(name, **data):
+            subprocess.run(['bash','.cursor/morph-record-'+name+'.sh'],input=json.dumps(dict(data,workspace_roots=[str(repo)],conversation_id=key)).encode(),check=True)
+        text = 'α' * 70000 + '\nEND'
+        args = {'old_string':'old','new_string':text, 'path':'mod.rs'}
+        output = [{'type':'text','text':text}, {'type':'text','text':'last'}]
+        for key in ('response','stop'):
+            hook('prompt', prompt=text, model='test')
+            path = repo/'.git'/key
+            with path.open('w') as f:
+                for role,block in [('assistant',{'type':'tool_use','id':'use','name':'StrReplace','input':args}),
+                                   ('user',{'type':'tool_result','tool_use_id':'use','content':output,'is_error':True})]:
+                    print(json.dumps({'message':{'role':role,'content':[block]}}),file=f)
+            hook(key, transcript_path=str(path), text=text, input_tokens=42)
+            run = (repo/'.morph/PENDING_SESSIONS').read_text().splitlines()[-1]
+            def show(h):
+                return json.loads(subprocess.check_output(['morph','show',h]))
+            assert show(run)['environment']['parameters']['input_tokens']==42
+            events = show(show(run)['trace'])['events']
+            assert [e['kind'] for e in events] == ['user','file_edit','tool_result','assistant']
+            u, c, r, a = [e['payload'] for e in events]
+            assert u['text'] == a['text'] == text
+            assert json.loads(c['input']) == args
+            assert c['call_id'] == r['call_id'] == 'use'
+            assert r['is_error'] and r['content']==output and text in r['text']
+        PY
+
+- name: harness_json_receipt_and_paddock_export_directory
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json, pathlib, subprocess
+        def morph(*args, data=None):
+            return json.loads(subprocess.check_output(['morph',*args],input=data))
+        def dump(name, data):
+            (folder/name).write_text(json.dumps(data))
+        text = "user prompt\n" * 20000
+        data = json.dumps([{"role":"user", "content":text}]).encode()
+        receipt = morph('session','record','--messages','-','--json','--session-id','job42',data=data)
+        assert receipt['queued'] and len(receipt['prompts']) == 1
+        assert morph('show',receipt['prompts'][0])['content']['body']==text
+        [row] = morph('session','list','--json')['runs']
+        assert row['session_id']=='job42' and row['trace']==receipt['trace']
+        folder = pathlib.Path('.git/export')
+        folder.mkdir()
+        run = morph('show',receipt['run'])
+        run.update(pipeline=None, trace=None)
+        run['environment']['parameters']['suite']={'turn':'turn1','asks':[{'tool':'Bash','ended':'denied'}]}
+        trace = morph('show', receipt['trace'])
+        index = dict(format='morph', made_by='suite-trace', content=True, runs=[
+            dict(run='1.run.json',trace='1.trace.json',events=1),dict(run='2.run.json',trace='2.trace.json',events=1)])
+        dump('index.json', index)
+        for i in (1,2):
+            dump(f'{i}.run.json',run)
+            if i==2:
+                trace['events'][0]['payload']={'bytes':85}
+            dump(f'{i}.trace.json',trace)
+        history = morph('session','import',str(folder),'--json')
+        assert history==morph('session','import',str(folder),'--json')
+        a,b = history['runs']
+        assert not a['queued'] and a['prompts']==receipt['prompts'] and b['prompts']==[]
+        assert morph('show',a['run'])['environment']==run['environment']
+        assert pathlib.Path('.morph/PENDING_SESSIONS').read_text().splitlines()==[receipt['run']]
+        assert json.loads((folder/'1.run.json').read_text())==run
+        subprocess.check_call(['git','commit','--allow-empty','-qm','first'])
+        commit = morph('commit','--allow-empty-commit','--allow-empty-metrics','--no-auto-run','--from-run',a['run'],'-m','imported','--json')
+        assert morph('show',commit['hash'])['pipeline']==a['pipeline']
+        for bad in ['../source', '/etc/passwd', 'link']:
+            if bad=='link':
+                (folder/bad).symlink_to('1.run.json')
+            index['runs'][0]['run']=bad
+            dump('index.json',index)
+            assert subprocess.run(['morph','session','import',str(folder)]).returncode!=0
+        PY
+
+- name: prompt_history_commit_pipeline_and_audit
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        def m(*args):
+            return subprocess.check_output(['morph',*args]).decode()
+        def get(*args):
+            return json.loads(m(*args))
+        def record(text):
+            return get('session','record','--prompt',text,'--response','ok','--json')
+        def commit(name):
+            subprocess.check_call(['git','commit','--allow-empty','-qm',name])
+            return get('show','HEAD')
+        a,b = record('old\n'), record('same')
+        one=commit('first')
+        assert get('show',one['pipeline'])['prompts']==a['prompts']+b['prompts']
+        commit('no session')
+        c=record('new\n')
+        assert commit('second')['pipeline']==c['pipeline']
+        log=get('prompt','log','--json')
+        assert [e['message'].strip() for e in log['commits']]==['second','first']
+        assert log['commits'][1]['prompts']==get('prompt','show','HEAD~2','--json')
+        assert len(get('prompt','log','-n','1','--json')['commits'])==1
+        d=get('prompt','diff','HEAD~2','--json')
+        assert d['changed'] and d['from'][0]['text']=='old\n' and d['to'][0]['text']=='new\n'
+        assert not get('prompt','diff',c['run'],'HEAD','--json')['changed']
+        diff=m('prompt','diff','HEAD~2','HEAD')
+        assert '-old' in diff and '+new' in diff
+        PY
+
+- name: prompt_history_export_complete_events_and_context
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess
+        def m(*args,data=None):
+            return json.loads(subprocess.check_output(['morph',*args],input=data))
+        big = 'λ'*10000+' last'
+        messages=[
+          dict(role='tool_call',content='cmd',metadata=dict(tool_use_id='i',input={'body':big})),
+          dict(role='tool_result',content=big,metadata=dict(tool_use_id='i',is_error=True)),
+          dict(role='system',content='prologue'),
+          dict(role='user',content=big), dict(role='assistant',content=big),
+          dict(role='file_edit',content='edit',metadata=dict(path='f',new_content=big)),
+          dict(role='user',content='second'), dict(role='assistant',content='done')]
+        r=m('session','record','--messages','-','--json',data=json.dumps(messages).encode())
+        events=m('show',r['trace'])['events']
+        cases=m('session','export','--mode','agentic')
+        assert [{k:e[k] for k in events[0]} for c in cases for e in c['events']]==events
+        tc=cases[0]['tool_calls'][0]
+        assert tc['id']=='i' and json.loads(tc['input'])=={'body':big}
+        assert tc['error']==tc['output']==big
+        assert cases[-1]['context'].count(big)>=4
+        assert m('session','export','--mode','with-context')[-1]['context'].count(big)>=4
+        PY
+
+- name: prompt_history_concurrent_hooks_keep_prompt_and_message_ids
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess,pathlib,concurrent.futures
+        path = pathlib.Path('.git/transcript').resolve()
+        def write(role,txt):
+            return json.dumps(dict(type=role,promptId='p1',message={'id':role+'-msg','content':txt}))+'\n'
+        path.write_text(write('user','test')+write('assistant','reply'))
+        def capture(i):
+            payload=dict(transcript_path=str(path),session_id='job',hook_event_name='Stop',prompt_id='p1')
+            return subprocess.check_output(['morph','capture','claude-code','--strict'],input=json.dumps(payload).encode()).strip()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            recorded=list(filter(bool,pool.map(capture,range(6))))
+        assert len(recorded)==1,recorded
+        run=json.loads(subprocess.check_output(['morph','session','show',recorded[0],'--with-trace','--json']))
+        assert run['environment']['parameters']['prompt_id']=='p1'
+        assert [e['payload']['message_id'] for e in run['trace_data']['events']]==['user-msg','assistant-msg']
+        PY
+
+- name: prompt_history_forgotten_and_private
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import pathlib, subprocess, json
+        def m(*args):
+            return subprocess.check_output(['morph',*args]).decode()
+        def record(text):
+            return json.loads(m('session','record','--prompt',text,'--response','reply','--json'))
+        keep=record("keep")
+        forget=record("withdraw")
+        m("forget",forget['prompts'][0],"--yes")
+        assert m("prompt","show","latest")=='keep'
+        m("forget",forget['trace'],"--yes")
+        assert m("prompt","show","latest")=='keep'
+        pending=pathlib.Path('.morph/PENDING_SESSIONS')
+        before=pending.read_bytes()
+        again=subprocess.run(['morph','session','record','--prompt','withdraw','--response','other'],capture_output=True)
+        assert again.returncode and b'forgotten' in again.stderr, again
+        assert pending.read_bytes()==before
+        assert not pathlib.Path('.morph/prompts',forget['prompts'][0]+'.json').exists()
+        for label,h in [('runs',keep['run']),('prompts',keep['prompts'][0]),('traces',keep['trace'])]:
+            path=pathlib.Path('.morph')/label/(h+'.json')
+            assert path.stat().st_mode & 0o077 == 0, path
+        PY
+
+- name: prompt_history_automatic_hooks_have_one_recorder_and_no_synthetic_prompts
+  steps:
+    - morph: [setup, aoe]
+    - shell: |
+        python3 - <<'PY'
+        import pathlib
+        rules = pathlib.Path('.cursor/rules/morph-record.mdc').read_text()
+        assert "MUST call" not in rules
+        config = pathlib.Path('.agent-of-empires/config.toml').read_text()
+        assert 'session record --prompt' not in config
+        assert config.count("session record --messages") == 2
+        PY
+
+- name: prompt_history_harness_refuses_silent_data_loss
+  steps:
+    - shell: |
+        python3 - <<'PY'
+        import json,subprocess,pathlib
+        for extra in [{'tool_calls':[{'name':'write'}]}, {'metadata':{'text':'lost'}}]:
+            payload=json.dumps([dict(role='assistant',content='reply',**extra)])
+            result=subprocess.run(['morph','session','record','--messages',payload,'--json'])
+            assert result.returncode!=0
+        assert not pathlib.Path('.morph/PENDING_SESSIONS').exists()
+        PY
+
+- name: prompt_history_cursor_records_appended_events_once_including_a_repeated_prompt
+  steps:
+    - morph: [setup, cursor]
+    - shell: |
+        python3 - <<'PY'
+        import json,pathlib,subprocess
+        root=pathlib.Path.cwd()
+        path=root/'.git/transcript'
+        def hook(name, **kw):
+            payload=dict(kw,workspace_roots=[str(root)],conversation_id='demo',transcript_path=str(path))
+            subprocess.run(['bash','.cursor/morph-record-'+name+'.sh'],input=json.dumps(payload).encode(),check=True)
+        previous=None
+        for n,answer in enumerate(('one','two','three')):
+            hook('prompt', prompt='again')
+            # Last iteration rewrites the file. A size-only cursor would lose the new turn.
+            with path.open('w' if n==2 else 'a') as f:
+                for role,text in [('user','again'),('assistant',answer)]:
+                    print(json.dumps(dict(role=role,content=text)),file=f)
+            hook('response', text=answer)
+            hook('stop')
+            runs=(root/'.morph/PENDING_SESSIONS').read_text().splitlines()
+            assert len(runs)==n+1
+            data=json.loads(subprocess.check_output(['morph','session','show',runs[-1],'--with-trace','--json']))
+            assert [e['payload']['text'] for e in data['trace_data']['events']]==['again',answer]
+            if n==1:
+                assert data['environment']['parameters']['previous_run']==previous
+            previous=runs[-1]
+        PY
